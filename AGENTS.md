@@ -1,0 +1,28 @@
+# TourikOS
+
+TourikOS turns a stock Ubuntu LTS server into a machine where coding agents are the only daily user.
+The goals, principles, and phases are in the [roadmap](.plans/2026-10-28-roadmap.md).
+
+This file is what you follow. `CLAUDE.md` only points here.
+
+## How development works
+
+Plans have three levels. Each level is written only when work reaches it, so no plan goes stale
+before it's used.
+
+1. **Roadmap** (`.plans/2026-10-28-roadmap.md`): goals, principles, and each phase in a few lines,
+   with its exit criteria and status.
+2. **Phase file**, for example `.plans/2026-10-28-phase-0-measure.md`: the phase's goal, its steps
+   in a few lines each, and its exit criteria. Write it when the phase before it is nearly done.
+3. **Step plan**, for example `.plans/2026-11-02-phase-0-transcript-miner.md`: the detailed plan for
+   one step. Write it when the step starts.
+
+Rules:
+
+- Keep the levels in sync. When a step's results change its phase file or the roadmap, update them
+  on the same branch. Example: the rig shows ZFS is fastest, so the Phase 1 file and the roadmap's
+  targets change too.
+- Keep the `Status:` lines current: `planned`, `next`, `in progress`, `done`.
+- A phase is done only when its exit criteria are met, measured by the benchmark rig or the
+  transcript miner.
+- Plans are flat files in `.plans/`. Temporary notes go in `.plans/scratch/`, which git ignores.
