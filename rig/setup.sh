@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NODES=(
+  "20.20.2 df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d"
+  "22.23.4 1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce"
+  "24.22.2 48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75"
+)
+PACKAGE_MANAGERS=(pnpm@11.26.0 pnpm@12.4.1 yarn@4.3.1 pnpm@10.34.9)
+POSTGRES_IMAGE=postgres:12.15-alpine3.18
+APT_PACKAGES=(
+  openjdk-21-jdk-headless docker.io postgresql-client eatmydata xvfb xauth
+  libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxtst6
+)
+export COREPACK_HOME=/opt/corepack
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+
+[[ $(id -u) -eq 0 ]] || { echo "run as root: sudo $0" >&2; exit 1; }
+
+apt-get -o DPkg::Lock::Timeout=600 update -q
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q "${APT_PACKAGES[@]}"
+
+for entry in "${NODES[@]}"; do
+  read -r version sha <<<"$entry"
+  dir=/opt/node-${version%%.*}
+  if [[ $("$dir/bin/node" --version 2>/dev/null) != "v$version" ]]; then
+    tarball=/tmp/node-v$version-linux-x64.tar.xz
+    curl -fsSL -o "$tarball" "https://nodejs.org/dist/v$version/node-v$version-linux-x64.tar.xz"
+    echo "$sha  $tarball" | sha256sum -c -
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    tar -xJf "$tarball" -C "$dir" --strip-components=1 --no-same-owner
+    rm "$tarball"
+  fi
+  "$dir/bin/node" "$dir/bin/corepack" enable --install-directory "$dir/bin" pnpm yarn
+done
+
+mkdir -p "$COREPACK_HOME"
+for manager in "${PACKAGE_MANAGERS[@]}"; do
+  /opt/node-24/bin/node /opt/node-24/bin/corepack install -g "$manager"
+done
+chown -R vagrant:vagrant "$COREPACK_HOME"
+
+usermod -aG docker vagrant
+docker pull -q "$POSTGRES_IMAGE"
+loginctl enable-linger vagrant
+
+/opt/node-24/bin/node --version
+java -version 2>&1 | head -1
+docker image inspect --format '{{index .RepoDigests 0}}' "$POSTGRES_IMAGE"
+df -h /

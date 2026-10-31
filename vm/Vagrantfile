@@ -1,0 +1,31 @@
+VM_NAME = "tourikos-test"
+DATA_DISK_MB = 16384
+
+machine_folder = `VBoxManage list systemproperties`[/^Default machine folder:\s+(.+)$/, 1]
+vm_folder = File.join(machine_folder, VM_NAME)
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-26.04"
+  config.vm.box_version = "202606.01.0"
+  config.vm.box_check_update = false
+  config.vm.synced_folder "..", "/vagrant"
+  config.vm.allow_fstab_modification = false
+
+  config.vm.provider "virtualbox" do |vb|
+    vb.name = VM_NAME
+    vb.cpus = 8
+    vb.memory = 16384
+
+    (1..3).each do |port|
+      disk = File.join(vm_folder, "bench#{port}.vdi")
+      # Attach only on the first up: attaching again after a snapshot would replace
+      # the snapshot's differencing image with this frozen original.
+      next if File.exist?(disk)
+      vb.customize ["createmedium", "disk", "--filename", disk, "--size", DATA_DISK_MB]
+      vb.customize ["storageattach", :id, "--storagectl", "VirtIO Controller", "--port", port,
+                    "--device", 0, "--type", "hdd", "--medium", disk]
+    end
+  end
+
+  config.vm.provision "shell", path: "provision.sh"
+end
