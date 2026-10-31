@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -eu
+
+wait_for() {
+  until [[ -e $1 ]]; do
+    kill -0 "$2" 2> /dev/null || return 1
+    sleep 0.01
+  done
+}
+
+if [[ ${1:-} == --inside ]]; then
+  shift
+  world=/tmp/tourikos-worlds/$TOURIKOS_WORLD_ID
+  ip link set lo up
+  mount --bind "$world/resolv.conf" /etc/resolv.conf
+  : > "$world/ready"
+  wait_for "$world/go" "$PPID"
+  drop=(setpriv --inh-caps=-all --ambient-caps=-all --)
+  mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
+  if [[ ${TOURIKOS_WORLD_DISPLAY:-} == xvfb ]]; then
+    exec 3< <(exec "${drop[@]}" Xvfb -displayfd 1 -nolisten tcp < /dev/null 2> "$world/xvfb.log")
+    read -r number <&3 || { cat "$world/xvfb.log" >&2; exit 1; }
+    exec 3<&-
+    export DISPLAY=:$number
+  fi
+  exec "${drop[@]}" "$@"
+fi
+
+read -r cgroup < /proc/self/cgroup
+cgroup=${cgroup#0::}
+mapfile -t procs < "/sys/fs/cgroup$cgroup/cgroup.procs"
+unit=${cgroup##*/}
+
+if (( ${#procs[@]} != 1 )); then
+  exec systemd-run --user --scope --quiet --collect --expand-environment=no \
+    --unit="tourikos-world-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')" -- "$0" "$@"
+fi
+
+systemctl --user set-property --runtime "$unit" "MemoryMax=${TOURIKOS_WORLD_MEMORY_MAX:-8G}" \
+  "CPUQuota=${TOURIKOS_WORLD_CPU_QUOTA:-}"
+case $unit in
+  tourikos-world-*) id=${unit#tourikos-world-} ;;
+  *) id=${T3CODE_THREAD_ID:-$unit} ;;
+esac
+export TOURIKOS_WORLD_ID=${id%.scope}
+world=/tmp/tourikos-worlds/$TOURIKOS_WORLD_ID
+
+cleanup() {
+  local pids pid try
+  for try in {1..50}; do
+    mapfile -t pids < "/sys/fs/cgroup$cgroup/cgroup.procs"
+    (( ${#pids[@]} > 1 )) || break
+    for pid in "${pids[@]}"; do
+      [[ $pid == "$$" ]] || kill -KILL "$pid" 2> /dev/null || true
+    done
+    # a scope that systemd stops gets TERM in every process, this sleep too
+    sleep 0.02 || true
+  done
+  rm -rf "$world"
+}
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+rm -rf "$world"
+mkdir -p -m 700 /tmp/tourikos-worlds "$world/tmp"
+export TMPDIR=$world/tmp TMP=$world/tmp TEMP=$world/tmp CLAUDE_CODE_TMPDIR=$world/tmp
+
+unshare=/usr/local/lib/tourikos/unshare
+[[ -x $unshare ]] || unshare=unshare
+dns=169.254.1.1
+{ echo "nameserver $dns"; grep -E '^(search|options)' /etc/resolv.conf || true; } > "$world/resolv.conf"
+# bash makes background jobs ignore INT and QUIT, and the command would inherit that
+env --default-signal=INT,QUIT -- "$unshare" --user --map-current-user --net --mount --propagation slave \
+  --keep-caps -- "$0" --inside "$@" 0<&0 &
+child=$!
+if ! wait_for "$world/ready" "$child" ||
+  ! "${TOURIKOS_PASTA:-pasta}" --quiet --config-net --dns-forward "$dns" \
+    -t none -u none -U none -T "${TOURIKOS_HOST_PORTS:-none}" "$child" < /dev/null >&2; then
+  cleanup
+  exit 1
+fi
+: > "$world/go"
+
+trap 'kill -TERM "$child" 2> /dev/null || true' TERM
+trap 'kill -INT "$child" 2> /dev/null || true' INT
+trap 'kill -HUP "$child" 2> /dev/null || true' HUP
+while :; do
+  code=0
+  wait "$child" || code=$?
+  kill -0 "$child" 2> /dev/null || break
+done
+cleanup
+exit "$code"
