@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+assert "systemd sets the governor at boot" cmp "$MODULE_DIR/tmpfiles.conf" /etc/tmpfiles.d/tourikos-cpu.conf
+governors=(/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor)
+if [[ ! -e ${governors[0]} ]]; then
+  skip "every CPU runs the performance governor" "no cpufreq on this machine"
+else
+  assert "every CPU runs the performance governor" bash -c '! grep -Hvx performance "$@"' check "${governors[@]}"
+fi
+
+finish

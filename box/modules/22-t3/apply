@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+T3_VERSION=0.1.5
+
+bin=$TOURIKOS_HOME/.local/bin
+
+ensure_linger
+
+if ! as_user "$bin/t3" --version >/dev/null 2>&1; then
+  as_user bash -c "set -o pipefail; curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION=$T3_VERSION sh" >&2
+  as_user "$bin/t3" --version >/dev/null || die "the T3 installer left no working $bin/t3"
+  changed "installed t3 $T3_VERSION"
+fi
+
+if [[ $(user_systemctl is-enabled t3code.service 2>/dev/null || true) != enabled ]] ||
+  ! user_systemctl is-active --quiet t3code.service; then
+  as_user "$bin/t3" service install >&2
+  changed "installed t3code.service"
+fi
+
+ensure_instructions

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+git config -f "$MODULE_DIR/gitconfig" --list | while IFS='=' read -r key value; do
+  ensure_git_config "$key" "$value"
+done

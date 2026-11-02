@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+MODULE=install
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
+shopt -s lastpipe
+
+LOCK=/run/lock/tourikos-install.lock
+
+_select_modules "$@"
+
+# A module changed what the user manager reads only when it starts, and T3 may already run under it.
+refresh_user_manager() {
+  local assignments=() line
+  [[ -e $_USER_MANAGER_STALE ]] || return 0
+  if systemctl is-active --quiet "user@$TOURIKOS_UID.service"; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+        assignments+=("${BASH_REMATCH[1]}=$(_unquote "${BASH_REMATCH[2]}")")
+      fi
+    done </etc/environment
+    user_systemctl daemon-reexec
+    user_systemctl set-environment "${assignments[@]}" "SHELL=$(getent passwd "$TOURIKOS_USER" | cut -d: -f7)"
+    note "refreshed the user manager of $TOURIKOS_USER"
+    if user_systemctl is-active --quiet t3code.service; then
+      user_systemctl restart t3code.service
+      note "restarted t3code.service"
+    fi
+  fi
+  rm -f "$_USER_MANAGER_STALE"
+}
+
+exec 8<>"$LOCK"
+if ! flock -n 8; then
+  echo "tourikos: waiting for another install: $(cat "$LOCK")" >&2
+  flock -w 600 8 || die "the other install still runs after 10 minutes"
+fi
+echo "pid $$ since $(date -u +%FT%TZ): box/install $*" >"$LOCK"
+
+started=$(_now)
+changes=0
+for index in "${!MODULES[@]}"; do
+  name=${MODULES[index]}
+  module_started=$(_now)
+  count=0
+  header=no
+  if "$BOX_DIR/modules/$name/apply" </dev/null 8>&- 2>&1 | while IFS= read -r line; do
+    if [[ $header == no ]]; then
+      echo "== $name"
+      header=yes
+    fi
+    printf '%s\n' "$line"
+    if [[ $line == "changed: "* ]]; then
+      count=$((count + 1))
+    fi
+  done; then
+    status=0
+  else
+    status=${PIPESTATUS[0]}
+  fi
+  if [[ $status -ne 0 ]]; then
+    echo "== $name: FAILED (exit $status) after $(_seconds_since "$module_started") s"
+    refresh_user_manager
+    echo "tourikos: stopped at $name; $(_count "$index" module) applied, $((${#MODULES[@]} - index - 1)) not run"
+    exit 1
+  fi
+  changes=$((changes + count))
+  echo "== $name: $(_count "$count" change), $(_seconds_since "$module_started") s"
+done
+refresh_user_manager
+echo "tourikos: $(_count "${#MODULES[@]}" module), $(_count "$changes" change), $(_seconds_since "$started") s"

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+CLAUDE_FILE=/etc/claude-code/CLAUDE.md
+CODEX_FILE=/etc/codex/requirements.toml
+FRAGMENTS=/etc/tourikos/instructions.d
+MAX_BYTES=4096
+
+owned_by_root_644() {
+  local file
+  for file in "$@"; do
+    [[ $(stat -c '%a %u:%g' "$file") == '644 0:0' ]] || { echo "$file is not root-owned mode 644"; return 1; }
+  done
+}
+
+toml_equals_text() {
+  python3 -I -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as toml, open(sys.argv[2], encoding="utf-8", newline="") as text:
+    value = tomllib.load(toml).get("additional_developer_instructions")
+    if value != text.read():
+        sys.exit("additional_developer_instructions differs from " + sys.argv[2])
+' "$CODEX_FILE" "$CLAUDE_FILE"
+}
+
+small_enough() {
+  local bytes
+  bytes=$(wc -c <"$CLAUDE_FILE")
+  [[ $bytes -le $MAX_BYTES ]] || { echo "$bytes bytes, the limit is $MAX_BYTES"; return 1; }
+}
+
+fragments_match_modules() {
+  local fragment module stale=()
+  for fragment in "$FRAGMENTS"/*.md; do
+    module=${fragment##*/}
+    module=${module%.md}
+    cmp -s "$fragment" "$BOX_DIR/modules/$module/instructions.md" || stale+=("$fragment")
+  done
+  [[ ${#stale[@]} -eq 0 ]] || { printf 'stale: %s\n' "${stale[*]}"; return 1; }
+}
+
+text_is_current() {
+  instructions_text | cmp - "$CLAUDE_FILE"
+}
+
+claude_loads_both_files() {
+  local config_dir=$1 marker=$2 log=$1/requests.jsonl
+  echo "User marker $marker" | as_user tee "$config_dir/CLAUDE.md" >/dev/null
+  claude_probe "$config_dir" true "$log" >/dev/null
+  python3 -I -c '
+import json, sys
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+
+first_request = json.loads(open(sys.argv[1], encoding="utf-8").readline())
+text = "\n".join(strings(first_request["body"]))
+if not all(sys.argv[2:]):
+    sys.exit("an expected line is empty")
+missing = [line for line in sys.argv[2:] if line not in text]
+if missing:
+    sys.exit("Claude Code did not send: " + "; ".join(missing))
+' "$log" "$(sed -n 3p "$CLAUDE_FILE")" "$(tail -n 1 "$CLAUDE_FILE")" "User marker $marker"
+}
+
+codex_loads_both_files() {
+  local codex_home=$1 marker=$2
+  echo "User marker $marker" | as_user tee "$codex_home/AGENTS.md" >/dev/null
+  codex_prompt "$codex_home" | python3 -I -c '
+import json, sys
+
+messages = json.load(sys.stdin)
+
+def texts(role):
+    for message in messages:
+        content = message.get("content")
+        if message.get("role") == role and isinstance(content, list):
+            for part in content:
+                yield part.get("text", "")
+
+text = open(sys.argv[1], encoding="utf-8").read()
+if not any("<managed_developer_instructions>" in t and text in t for t in texts("developer")):
+    sys.exit("no developer message holds the managed instructions")
+if not any(sys.argv[2] in t for t in texts("user")):
+    sys.exit("no user message holds the user marker")
+' "$CLAUDE_FILE" "User marker $marker"
+}
+
+assert 'both instruction files belong to root with mode 644' owned_by_root_644 "$CLAUDE_FILE" "$CODEX_FILE"
+assert 'the Codex string equals the Claude Code file' toml_equals_text
+assert "the text is at most $MAX_BYTES bytes" small_enough
+assert 'every fragment equals its module instructions.md' fragments_match_modules
+assert 'the files equal a fresh build from the fragments' text_is_current
+
+marker=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+if [[ -x $TOURIKOS_HOME/.local/bin/claude ]]; then
+  assert 'Claude Code loads the box file next to the user file' claude_loads_both_files "$(user_tmpdir)" "$marker"
+else
+  skip 'Claude Code loads the box file next to the user file' 'needs 21-harnesses'
+fi
+if [[ -x $TOURIKOS_HOME/.local/bin/codex ]]; then
+  assert 'Codex loads the box text next to the user file' codex_loads_both_files "$(user_tmpdir)" "$marker"
+else
+  skip 'Codex loads the box text next to the user file' 'needs 21-harnesses'
+fi
+
+finish

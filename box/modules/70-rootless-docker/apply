@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+POSTGRES_IMAGE=postgres:12.15-alpine3.18
+ROOT_UNITS=(docker.socket docker.service containerd.service)
+CONFIG=$TOURIKOS_HOME/.config
+USER_SOCKET=/run/user/$TOURIKOS_UID/docker.sock
+
+ensure_subids() {
+  local file=$1 flag=$2 start
+  if grep -qE "^($TOURIKOS_USER|$TOURIKOS_UID):" "$file"; then
+    CHANGED=no
+    return 0
+  fi
+  start=$(awk -F: 'BEGIN { end = 100000 } $2 + $3 > end { end = $2 + $3 } END { print end }' "$file")
+  usermod "$flag" "$start-$((start + 65535))" "$TOURIKOS_USER"
+  changed "$file ($TOURIKOS_USER)"
+}
+
+ensure_packages docker.io docker-compose-v2 docker-buildx rootlesskit uidmap slirp4netns dbus-user-session
+
+for unit in "${ROOT_UNITS[@]}"; do
+  if [[ $(systemctl is-enabled "$unit" 2>/dev/null || true) != masked ]]; then
+    systemctl disable --now --quiet "$unit"
+    systemctl mask --quiet "$unit"
+    changed "masked $unit"
+  fi
+done
+
+ensure_subids /etc/subuid --add-subuids
+ensure_subids /etc/subgid --add-subgids
+
+ensure_file /etc/sysctl.d/90-tourikos-rootless-docker.conf 644 root <<<'net.ipv4.ip_unprivileged_port_start = 80'
+if [[ $CHANGED == yes ]]; then
+  sysctl -q -p /etc/sysctl.d/90-tourikos-rootless-docker.conf
+  note "loaded /etc/sysctl.d/90-tourikos-rootless-docker.conf"
+fi
+
+ensure_file /etc/tmpfiles.d/tourikos-rootless-docker.conf 644 root <<<"L+ /run/docker.sock - - - - $USER_SOCKET"
+if [[ $(readlink /run/docker.sock || true) != "$USER_SOCKET" ]]; then
+  systemd-tmpfiles --create /etc/tmpfiles.d/tourikos-rootless-docker.conf
+  note "linked /run/docker.sock to $USER_SOCKET"
+fi
+
+ensure_linger
+
+for dir in "$CONFIG" "$CONFIG/systemd" "$CONFIG/systemd/user" "$CONFIG/docker"; do
+  [[ -d $dir ]] || ensure_dir "$dir" 755 "$TOURIKOS_USER"
+done
+restart=no
+ensure_file "$CONFIG/systemd/user/docker.service" 644 "$TOURIKOS_USER" <"$MODULE_DIR/docker.service"
+if [[ $CHANGED == yes ]]; then restart=yes; fi
+ensure_file "$CONFIG/docker/daemon.json" 644 "$TOURIKOS_USER" <"$MODULE_DIR/daemon.json"
+if [[ $CHANGED == yes ]]; then restart=yes; fi
+
+if [[ $restart == yes ]]; then
+  user_systemctl daemon-reload
+fi
+if ! user_systemctl is-enabled --quiet docker.service; then
+  user_systemctl enable --quiet docker.service
+  changed "enabled the user service docker.service"
+fi
+if [[ $restart == yes ]] || ! user_systemctl is-active --quiet docker.service; then
+  user_systemctl restart docker.service
+  note "restarted the rootless Docker daemon"
+fi
+
+if ! as_user docker image inspect "$POSTGRES_IMAGE" >/dev/null 2>&1; then
+  as_user docker pull -q "$POSTGRES_IMAGE" >&2
+  changed "docker pull $POSTGRES_IMAGE"
+fi
+
+ensure_instructions

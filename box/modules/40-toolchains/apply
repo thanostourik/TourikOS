@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+NODES=(
+  "20.20.2 df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d"
+  "22.23.4 1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce"
+  "24.22.2 48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75"
+)
+DEFAULT_NODE=/opt/node-24
+MAVEN_VERSION=3.9.16
+MAVEN_SHA512=831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6
+ANT_VERSION=1.10.18
+ANT_SHA512=c510d744876d8da48dabc9495b023b6ec5284a0f18b40ee50d98ce099e791ca5c73e3cd4c80d3c90d3efc03f9620be43aad0a373ed47198284f7e3373e0db2c3
+PACKAGE_MANAGERS=(pnpm@11.26.0 pnpm@12.4.1 yarn@4.3.1 pnpm@10.34.9)
+COREPACK_HOME=/opt/corepack
+DOWNLOADS=/var/tmp/tourikos-toolchains
+
+APT_PACKAGES=(
+  openjdk-21-jdk-headless python3-venv php-cli postgresql-client
+  xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxtst6
+)
+
+ensure_tarball() {
+  local dir=$1 tool=$2 version_flag=$3 expected=$4 url=$5 algorithm=$6 sum=$7 archive probe
+  probe=$("$dir/bin/$tool" "$version_flag" 2>&1 | head -n 1 || true)
+  if [[ $probe == *"$expected"* ]]; then
+    CHANGED=no
+    return 0
+  fi
+  archive=$DOWNLOADS/${url##*/}
+  rm -rf "$DOWNLOADS"
+  mkdir -p "$DOWNLOADS/unpacked"
+  curl -fsSL --retry 3 --connect-timeout 30 -o "$archive" "$url"
+  echo "$sum  $archive" | "${algorithm}sum" --check --status - || die "$url doesn't match its pinned $algorithm checksum"
+  tar -xf "$archive" -C "$DOWNLOADS/unpacked" --strip-components=1 --no-same-owner
+  chmod 755 "$DOWNLOADS/unpacked"
+  rm -rf "$dir"
+  mv "$DOWNLOADS/unpacked" "$dir"
+  rm -rf "$DOWNLOADS"
+  changed "$dir ($expected)"
+}
+
+ensure_corepack_shims() {
+  local dir=$1
+  if [[ -e $dir/bin/pnpm && -e $dir/bin/yarn ]]; then
+    CHANGED=no
+    return 0
+  fi
+  "$dir/bin/node" "$dir/bin/corepack" enable --install-directory "$dir/bin" pnpm yarn
+  changed "corepack shims in $dir/bin"
+}
+
+corepack_cache_complete() {
+  local manager name version
+  local -A default=()
+  for manager in "${PACKAGE_MANAGERS[@]}"; do
+    name=${manager%@*}
+    version=${manager#*@}
+    [[ -d $COREPACK_HOME/v1/$name/$version ]] || return 1
+    default[$name]=$version
+  done
+  for name in "${!default[@]}"; do
+    grep -qF "\"$name\": \"${default[$name]}\"" "$COREPACK_HOME/lastKnownGood.json" 2>/dev/null || return 1
+  done
+  [[ -f $COREPACK_HOME/v1/pnpm/12.4.1/pnpm-native ]]
+}
+
+ensure_packages "${APT_PACKAGES[@]}"
+
+for node in "${NODES[@]}"; do
+  read -r version sha <<<"$node"
+  dir=/opt/node-${version%%.*}
+  ensure_tarball "$dir" node --version "v$version" \
+    "https://nodejs.org/dist/v$version/node-v$version-linux-x64.tar.xz" sha256 "$sha"
+  ensure_corepack_shims "$dir"
+done
+
+ensure_tarball /opt/maven-3 mvn --version "Apache Maven $MAVEN_VERSION" \
+  "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz" \
+  sha512 "$MAVEN_SHA512"
+ensure_tarball /opt/ant-1 ant -version "version $ANT_VERSION" \
+  "https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz" sha512 "$ANT_SHA512"
+
+for name in node npm npx corepack pnpm yarn; do
+  ensure_link "/usr/local/bin/$name" "$DEFAULT_NODE/bin/$name"
+done
+ensure_link /usr/local/bin/mvn /opt/maven-3/bin/mvn
+ensure_link /usr/local/bin/ant /opt/ant-1/bin/ant
+
+ensure_environment COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0
+
+ensure_dir "$COREPACK_HOME" 755 "$TOURIKOS_USER"
+if ! corepack_cache_complete; then
+  for manager in "${PACKAGE_MANAGERS[@]}"; do
+    as_user env COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+      "$DEFAULT_NODE/bin/corepack" install -g "$manager" >&2
+    as_user env COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+      "$DEFAULT_NODE/bin/corepack" "$manager" --version >&2
+  done
+  changed "corepack cache: ${PACKAGE_MANAGERS[*]}"
+fi
+
+ensure_instructions

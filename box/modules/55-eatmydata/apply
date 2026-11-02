@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+ensure_packages eatmydata
+ensure_module_env

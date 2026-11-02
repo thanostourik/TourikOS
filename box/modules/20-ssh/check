@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+config=$(sshd -T -C "user=$TOURIKOS_USER,host=localhost,addr=127.0.0.1")
+
+sshd_sets() {
+  grep -qxF "$1" <<<"$config" || { grep -E "^${1%% *} " <<<"$config"; return 1; }
+}
+
+for setting in "passwordauthentication no" "kbdinteractiveauthentication no" "permitrootlogin no" \
+  "authenticationmethods publickey" "x11forwarding no" "clientaliveinterval 30" "clientalivecountmax 4"; do
+  assert "sshd: $setting" sshd_sets "$setting"
+done
+
+password_refused() {
+  local output status=0
+  output=$(ssh -o BatchMode=yes -o PubkeyAuthentication=no \
+    -o PreferredAuthentications=password,keyboard-interactive -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 "$TOURIKOS_USER@127.0.0.1" true 2>&1) || status=$?
+  [[ $status -eq 255 && $output == *"Permission denied (publickey)"* ]] ||
+    { printf 'exit %s\n%s\n' "$status" "$output"; return 1; }
+}
+
+assert "a password login is refused, and the server offers only keys" password_refused
+assert_match "something listens on port 22" . ss -Hltn 'sport = :22'
+
+finish

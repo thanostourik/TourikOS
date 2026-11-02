@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+keyring=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+
+ensure_dir /etc/apt/keyrings 755 root
+if [[ -f $keyring ]]; then
+  keyring_source=$keyring
+else
+  keyring_source=$(mktemp)
+  curl -fsSL -o "$keyring_source" https://cli.github.com/packages/githubcli-archive-keyring.gpg
+fi
+ensure_file "$keyring" 644 root <"$keyring_source"
+if [[ $keyring_source != "$keyring" ]]; then rm -f "$keyring_source"; fi
+
+ensure_file /etc/apt/sources.list.d/github-cli.sources 644 root <<SOURCES
+Types: deb
+URIs: https://cli.github.com/packages
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: $keyring
+SOURCES
+ensure_packages --latest gh
+
+ensure_file /usr/local/bin/git-credential-tourikos 755 root <"$MODULE_DIR/git-credential-tourikos"
+ensure_file /usr/local/bin/gh 755 root <"$MODULE_DIR/gh"
+
+ensure_git_config credential.https://github.com.helper tourikos
+ensure_git_config credential.https://github.com.useHttpPath true
+ensure_git_config url.https://github.com/.insteadOf git@github.com: ssh://git@github.com/
+
+if [[ ! -d $TOURIKOS_HOME/.config ]]; then ensure_dir "$TOURIKOS_HOME/.config" 755 "$TOURIKOS_USER"; fi
+ensure_dir "$TOURIKOS_HOME/.config/tourikos" 755 "$TOURIKOS_USER"
+ensure_dir "$TOURIKOS_HOME/.config/tourikos/github-tokens" 700 "$TOURIKOS_USER"
+
+ensure_instructions

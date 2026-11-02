@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+CONF=/etc/tmpfiles.d/tourikos-cpu.conf
+
+ensure_file "$CONF" 644 root <"$MODULE_DIR/tmpfiles.conf"
+if grep -qvx performance /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null; then
+  systemd-tmpfiles --create "$CONF"
+  changed "the cpufreq governor is performance"
+fi

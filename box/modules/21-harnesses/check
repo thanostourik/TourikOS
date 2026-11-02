@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+as_user mkdir "$tmp/claude" "$tmp/codex" "$tmp/workspace"
+
+resolves_into() {
+  local target
+  target=$(readlink -f "$1")
+  [[ $target == "$2"/* ]] || { echo "$1 resolves to $target"; return 1; }
+}
+
+holds_developer_message() {
+  codex_prompt "$tmp/codex" | python3 -I -c '
+import json, sys
+items = json.load(sys.stdin)
+if not any(item.get("type") == "message" and item.get("role") == "developer" for item in items):
+    sys.exit("no developer message in the prompt")
+'
+}
+
+in_sandbox() {
+  in_user_manager env -C "$tmp/workspace" CODEX_HOME="$tmp/codex" "$bin/codex" sandbox "$@"
+}
+
+read_only_sandbox() {
+  local output
+  if output=$(in_sandbox -- sh -c 'echo x > ./probe' 2>&1); then
+    echo "the sandbox let the command write ./probe"
+    return 1
+  fi
+  [[ $output == *"Read-only file system"* ]] || { printf '%s\n' "$output"; return 1; }
+}
+
+assert "claude resolves into ~/.local/share/claude/versions/" \
+  resolves_into "$bin/claude" "$TOURIKOS_HOME/.local/share/claude/versions"
+assert_match "claude --version" '\(Claude Code\)' as_user "$bin/claude" --version
+assert "codex resolves into ~/.codex/packages/standalone/" \
+  resolves_into "$bin/codex" "$TOURIKOS_HOME/.codex/packages/standalone"
+assert_match "codex --version" '^codex-cli ' as_user "$bin/codex" --version
+assert "every file of both installs belongs to $TOURIKOS_USER" prints_nothing \
+  find "$TOURIKOS_HOME/.local/share/claude" "$TOURIKOS_HOME/.codex/packages" "$bin/claude" "$bin/codex" \
+  ! -user "$TOURIKOS_USER"
+assert "no installer added PATH lines to a shell startup file" prints_nothing \
+  grep -lF '>>> Codex installer >>>' "$TOURIKOS_HOME/.bashrc" "$TOURIKOS_HOME/.profile" \
+  "$TOURIKOS_HOME/.bash_profile" --no-messages
+assert_match "Claude Code runs a tool call against the stub" 'harness-ok' \
+  claude_probe "$tmp/claude" 'echo harness-ok' "$tmp/stub.log"
+assert "Codex loads its config and builds a prompt with a developer message" holds_developer_message
+assert "codex sandbox runs a command" in_sandbox -- true
+assert "the default sandbox is read-only" read_only_sandbox
+assert "the :workspace sandbox can write to its workspace" \
+  in_sandbox -P :workspace -C "$tmp/workspace" -- sh -c 'echo x > ./probe'
+assert_match "a shell that reads no startup file finds both in /usr/local/bin" \
+  "^/usr/local/bin/claude"$'\n'"/usr/local/bin/codex$" in_user_manager bash -c 'command -v claude codex'
+assert_match "both run through /usr/local/bin" "\(Claude Code\)"$'\n'"codex-cli " \
+  in_user_manager sh -c 'claude --version && codex --version'
+assert_match "T3's login shell finds both in ~/.local/bin" "$bin/claude"$'\n'"$bin/codex" \
+  in_user_manager bash -ilc 'command -v claude codex'
+
+finish

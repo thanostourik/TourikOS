@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+maven_repository=$TOURIKOS_HOME/.cache/tourikos-check/maven-repository
+offline=COREPACK_NPM_REGISTRY=http://127.0.0.1:9
+
+everywhere() { assert_in_shells "bare notty pty" "$@"; }
+agents_only() { assert_in_shells "notty pty" "$@"; }
+
+everywhere "default node" '^v24\.22\.2$' "node -e 'console.log(process.version)'"
+everywhere "default npm and npx" '^[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+$' 'echo "$(npm --version) $(npx --version)"'
+for major_and_version in 20:20.20.2 22:22.23.4 24:24.22.2; do
+  major=${major_and_version%%:*}
+  version=${major_and_version#*:}
+  everywhere "node $major first on PATH" "^v${version//./\\.}\$" "PATH=/opt/node-$major/bin:\$PATH node -p process.version"
+done
+
+agents_only "repo that pins node 22 runs pnpm on node 22" '^v22\.23\.4$' \
+  "echo 22 >.nvmrc && echo '{\"name\":\"pinned\"}' >package.json && $offline PATH=/opt/node-22/bin:\$PATH pnpm exec node -p process.version"
+
+for entry in pnpm@11.26.0:pnpm:11.26.0 pnpm@12.4.1:pnpm:12.4.1 yarn@4.3.1:yarn:4.3.1 none:pnpm:10.34.9; do
+  IFS=: read -r pinned manager version <<<"$entry"
+  package_json='{"name":"pm"}'
+  if [[ $pinned != none ]]; then
+    package_json='{"name":"pm","packageManager":"'$pinned'"}'
+  fi
+  agents_only "$manager at $version from the cache, package.json untouched ($pinned)" "^${version//./\\.}\$" \
+    "echo '$package_json' >package.json && $offline $manager --version && test \"\$(cat package.json)\" = '$package_json'"
+done
+
+java_program=$(
+  cat <<'E'
+public class Hello { public static void main(String[] a) { System.out.println("hello from java"); } }
+E
+)
+everywhere "java compiles and runs" '^hello from java openjdk version "21\.' \
+  "echo '$java_program' >Hello.java && javac Hello.java && echo \"\$(java Hello) \$(java -version 2>&1 | head -n 1)\""
+
+maven_project=$(
+  cat <<'E'
+echo '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>t</artifactId><version>1</version><properties><maven.compiler.release>21</maven.compiler.release></properties></project>' >pom.xml
+mkdir -p src/main/java
+echo 'public class App { }' >src/main/java/App.java
+E
+)
+assert_in_shells bare "maven compiles a one-class project" '^built$' \
+  "$maven_project; mvn -B -q -Dmaven.repo.local=$maven_repository compile && test -f target/classes/App.class && echo built"
+everywhere "maven runs on java 21 from its own folder" \
+  '^Apache Maven 3\.9\.16;Maven home: /opt/maven-3;Java version: 21\.' \
+  "mvn -v 2>/dev/null | sed -n '1s/ (.*//p;2p;3s/,.*//p' | paste -sd ';'"
+
+ant_project=$(
+  cat <<'E'
+mkdir src
+echo 'public class Hello { }' >src/Hello.java
+echo '<project default="build"><target name="build"><mkdir dir="out"/><javac srcdir="src" destdir="out" includeantruntime="false"/></target></project>' >build.xml
+E
+)
+everywhere "ant compiles with a javac target" '^Apache Ant\(TM\) version 1\.10\.18 ' \
+  "$ant_project; ant -q >/dev/null && test -f out/Hello.class && ant -version"
+
+everywhere "python3 makes a virtual environment with pip" '^pip [0-9]+' \
+  'python3 -m venv v && v/bin/pip --version | cut -d" " -f1,2'
+
+everywhere "php finds a syntax error and accepts good code" 'No syntax errors detected in ok\.php.*Parse error' \
+  "echo '<?php echo 1;' >ok.php; echo '<?php echo ;' >broken.php; ok=\$(php -l ok.php) && ! broken=\$(php -l broken.php 2>&1) && echo \"\$ok \$broken\" | tr '\\n' ' '"
+
+everywhere "psql 18 runs and pg_isready reports no server" '^psql \(PostgreSQL\) 18\..*; pg_isready exit 2$' \
+  'v=$(psql --version); pg_isready -h 127.0.0.1 -p 1 >/dev/null; echo "$v; pg_isready exit $?"'
+
+everywhere "xvfb-run starts a display" '^display :' \
+  "xvfb-run -a sh -c 'test -n \"\$DISPLAY\" && echo \"display \$DISPLAY\"'"
+
+assert_in_shells bare "electron's six libraries are registered" '^six libraries$' \
+  'for library in libgtk-3.so.0 libnss3.so libasound.so.2 libgbm.so.1 libXss.so.1 libXtst.so.6; do
+     /sbin/ldconfig -p | grep -q "$library" || { echo "missing $library"; exit 1; }
+   done
+   echo six libraries'
+
+finish

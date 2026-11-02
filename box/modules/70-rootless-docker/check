@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+IMAGE=postgres:12.15-alpine3.18
+SERVE_HTTP='while true; do printf "HTTP/1.0 200 OK\r\n\r\nserved-by-container" | nc -l -p 80; done'
+HOST_PORT=55480
+PG_PORT=55432
+
+docker_user() { as_user docker "$@"; }
+
+wait_for_postgres() {
+  for _ in {1..120}; do
+    if docker_user exec "$1" pg_isready -q -h 127.0.0.1; then return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+serve_on_host() {
+  local dir=$1
+  echo host-page-ok >"$dir/index.html"
+  as_user python3 -m http.server --bind 127.0.0.1 --directory "$dir" "$HOST_PORT" >/dev/null 2>&1 &
+  for _ in {1..50}; do
+    if curl -s -o /dev/null "http://127.0.0.1:$HOST_PORT/"; then return 0; fi
+    sleep 0.1
+  done
+}
+
+repo=$(user_tmpdir)
+as_user git -C "$repo" init -q
+
+assert_match "the root daemon is masked" '^masked masked masked$' \
+  bash -c 'systemctl is-enabled docker.socket docker.service containerd.service | paste -sd " "'
+assert "the box user isn't in the docker group" bash -c "! id -nG $TOURIKOS_USER | tr ' ' '\n' | grep -qx docker"
+assert "the rootless daemon is enabled and running, and lingering is on" bash -c \
+  "test -e /var/lib/systemd/linger/$TOURIKOS_USER && runuser -u $TOURIKOS_USER -- env XDG_RUNTIME_DIR=/run/user/$TOURIKOS_UID systemctl --user is-enabled --quiet docker.service && runuser -u $TOURIKOS_USER -- env XDG_RUNTIME_DIR=/run/user/$TOURIKOS_UID systemctl --user is-active --quiet docker.service"
+assert_match "the standard socket path leads to the user's daemon" "^/run/user/$TOURIKOS_UID/docker\.sock$" readlink /run/docker.sock
+assert_match "an agent's docker is rootless, with its data in the user's home" \
+  "^name=rootless $TOURIKOS_HOME/\.local/share/docker\$" \
+  run_as_agent notty "docker info -f '{{range .SecurityOptions}}{{if eq . \"name=rootless\"}}{{.}}{{end}}{{end}} {{.DockerRootDir}}'"
+
+assert_match "R1: a root container's file in a repo belongs to the user, and the agent deletes it" "^$TOURIKOS_UID\$" \
+  run_as_agent notty "cd $repo && docker run --rm -v \"\$PWD:/w\" -w /w $IMAGE sh -c 'mkdir -p out && touch out/f' && stat -c %u out/f && rm -rf out && test ! -e out"
+
+pg=tourikos-check-postgres
+docker_user run -d -q --name "$pg" -v "$repo/pgdata:/var/lib/postgresql/data" -e POSTGRES_PASSWORD=postgres \
+  -p "127.0.0.1:$PG_PORT:5432" "$IMAGE" >/dev/null
+assert "R2: Postgres with a data folder in the repo starts" wait_for_postgres "$pg"
+if command -v psql >/dev/null; then
+  assert_match "R2: psql reaches it on the host's loopback" '^1$' \
+    run_as_agent notty "PGPASSWORD=postgres psql -h 127.0.0.1 -p $PG_PORT -U postgres -tAc 'select 1'"
+else
+  skip "R2: psql reaches it on the host's loopback" "needs 40-toolchains"
+fi
+assert_match "R2: a search still can't read the data folder (not removable by configuration)" 'pgdata.*Permission denied' \
+  run_as_agent notty "cd $repo && { find . >/dev/null; } 2>&1 || true"
+docker_user rm -f "$pg" >/dev/null
+assert "R2: the agent deletes the data folder through a container" \
+  run_as_agent notty "cd $repo && docker run --rm -v \"\$PWD:/d\" $IMAGE rm -rf /d/pgdata && test ! -e pgdata"
+
+serve_on_host "$repo"
+assert_match "R3: a container reaches a server on the host's 127.0.0.1 at host.docker.internal" '^host-page-ok$' \
+  run_as_agent notty "docker run --rm --add-host=host.docker.internal:host-gateway $IMAGE wget -T 5 -qO- http://host.docker.internal:$HOST_PORT/"
+pkill -u "$TOURIKOS_USER" -f "http.server --bind 127.0.0.1 --directory $repo" || true
+
+assert "R4: a container mounts /var/run/docker.sock, with DOCKER_HOST unset" \
+  run_as_agent notty "test -z \"\${DOCKER_HOST:-}\" && docker run --rm -v /var/run/docker.sock:/s $IMAGE test -S /s"
+
+docker_user run -d -q --name tourikos-check-port80 -p 127.0.0.1:80:80 "$IMAGE" sh -c "$SERVE_HTTP" >/dev/null
+assert_match "R5: a container published on 127.0.0.1:80 answers the box user" '^served-by-container$' \
+  run_as_agent notty "for i in \$(seq 50); do curl -s http://127.0.0.1/ && exit; sleep 0.1; done; exit 1"
+docker_user rm -f tourikos-check-port80 >/dev/null
+
+as_user tee "$repo/compose.yaml" >/dev/null <<EOF
+services:
+  web:
+    image: $IMAGE
+    command: ["sh", "-c", '$SERVE_HTTP']
+    ports: ["127.0.0.1:$HOST_PORT:80"]
+EOF
+assert_match "R6: docker compose brings up a service whose port the box user reaches" '^served-by-container$' \
+  run_as_agent notty "cd $repo && docker compose -p tourikos-check up -d >/dev/null 2>&1 && for i in \$(seq 50); do curl -s http://127.0.0.1:$HOST_PORT/ && exit; sleep 0.1; done; exit 1"
+assert "R6: docker compose takes it down" run_as_agent notty "cd $repo && docker compose -p tourikos-check down -t 1 2>&1"
+
+finish

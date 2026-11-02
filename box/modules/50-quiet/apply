@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+WINDOW=04:00-05:00
+
+reload=no
+while read -r timer schedule; do
+  systemctl cat "$timer.timer" >/dev/null 2>&1 || continue
+  dropin=/etc/systemd/system/$timer.timer.d/90-tourikos-quiet.conf
+  # systemd keeps a timer's last trigger across reloads and restarts. Set it to now while the stock
+  # unit still reads its stamp file, or the old stamp makes the first window count as missed.
+  if [[ ! -e $dropin && $(systemctl show -p Persistent --value "$timer.timer") == yes ]]; then
+    touch "/var/lib/systemd/timers/stamp-$timer.timer"
+    systemctl try-restart "$timer.timer"
+  fi
+  ensure_dir "/etc/systemd/system/$timer.timer.d" 755 root
+  ensure_file "$dropin" 644 root <"$MODULE_DIR/$schedule.conf"
+  if [[ $CHANGED == yes ]]; then reload=yes; fi
+done <"$MODULE_DIR/timers"
+if [[ $reload == yes ]]; then
+  systemctl daemon-reload
+  note "reloaded systemd"
+fi
+
+if command -v snap >/dev/null && systemctl is-active --quiet snapd.socket; then
+  if [[ $(snap get system refresh.timer 2>/dev/null || true) != "$WINDOW" ]]; then
+    snap set system refresh.timer="$WINDOW"
+    changed "snap refresh.timer=$WINDOW"
+  fi
+fi

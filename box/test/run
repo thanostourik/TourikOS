@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TEST_DIR=$(dirname "$(readlink -f "$0")")
+VM=$TEST_DIR/vm
+CHECKOUT=$(dirname "$(dirname "$TEST_DIR")")
+
+[[ /proc/self/fd/9 -ef ${XDG_RUNTIME_DIR:-/tmp}/tourikos-box.lock ]] || exec "$VM" lock "$0" "$@"
+
+LOGS=$CHECKOUT/.plans/scratch/box-test/$(date -u +%Y%m%dT%H%M%SZ)-$(IFS=+ && echo "${*:-all}")
+mkdir -p "$LOGS"
+
+remote_sudo=sudo
+for name in $(compgen -e | grep '^TOURIKOS_' || true); do
+  remote_sudo+=" $name=$(printf '%q' "${!name}")"
+done
+modules=$(printf ' %q' "$@")
+[[ $# -gt 0 ]] || modules=
+
+summary=()
+failed=no
+
+stage() {
+  local name=$1 start=$SECONDS status=0
+  shift
+  echo "== stage $name"
+  "$@" || status=$?
+  if [[ $status -eq 0 ]]; then
+    summary+=("$name: ok, $((SECONDS - start)) s")
+  else
+    summary+=("$name: FAILED (exit $status), $((SECONDS - start)) s")
+    failed=yes
+  fi
+  return "$status"
+}
+
+save_state() {
+  "$VM" run "$remote_sudo /vagrant/box/test/state" >"$LOGS/$1.txt"
+}
+
+install_run() {
+  "$VM" run "$remote_sudo /vagrant/box/install$modules" 2>&1 | tee "$LOGS/install-$1.log"
+  return "${PIPESTATUS[0]}"
+}
+
+second_install_run() {
+  install_run 2 || return
+  if ! grep -qE '^tourikos: [0-9]+ modules?, 0 changes, ' "$LOGS/install-2.log"; then
+    echo "run 2 changed something: see $LOGS/install-2.log"
+    return 1
+  fi
+}
+
+compare_states() {
+  local state=$TEST_DIR/state
+  python3 -I "$state" diff "$LOGS/state-0.txt" "$LOGS/state-1.txt" >"$LOGS/footprint.txt" &&
+    python3 -I "$state" diff "$LOGS/state-2.txt" "$LOGS/state-2b.txt" >"$LOGS/volatile.txt" &&
+    python3 -I "$state" diff --ignore "$LOGS/volatile.txt" "$LOGS/state-1.txt" "$LOGS/state-2.txt" \
+      >"$LOGS/hidden-changes.txt" || return
+  echo "footprint: $(grep -c '^+' "$LOGS/footprint.txt" || true) keys, volatile: $(grep -c '^-' "$LOGS/volatile.txt" || true) keys"
+  if [[ -s $LOGS/hidden-changes.txt ]]; then
+    echo "hidden changes between run 1 and run 2:"
+    sed 's/^/    /' "$LOGS/hidden-changes.txt"
+    return 1
+  fi
+}
+
+check_run() {
+  "$VM" run "$remote_sudo /vagrant/box/check$modules" 2>&1 | tee "$LOGS/check.log"
+  return "${PIPESTATUS[0]}"
+}
+
+apt_upgrade_started() {
+  "$VM" run 'systemctl show -p ExecMainStartTimestampMonotonic --value apt-daily-upgrade.service' || true
+}
+
+stages() {
+  stage reset "$VM" reset &&
+    stage state-0 save_state state-0 &&
+    stage install-1 install_run 1 &&
+    stage state-1 save_state state-1 || return 0
+  local upgrade_before upgrade_after
+  upgrade_before=$(apt_upgrade_started)
+  stage install-2 second_install_run || true
+  { stage state-2 save_state state-2 && stage state-2b save_state state-2b && stage compare compare_states; } || true
+  upgrade_after=$(apt_upgrade_started)
+  if [[ $upgrade_before == "$upgrade_after" ]]; then
+    summary+=("apt-daily-upgrade.service started between run 1 and run 2: no")
+  else
+    summary+=("apt-daily-upgrade.service started between run 1 and run 2: yes, rerun if the hidden changes are packages")
+  fi
+  stage check check_run || true
+}
+
+halted=no
+trap '[[ $halted == yes ]] || "$VM" halt' EXIT
+stages
+stage halt "$VM" halt || true
+halted=yes
+if [[ $failed == no ]]; then
+  summary+=("result: passed")
+else
+  summary+=("result: FAILED")
+fi
+summary+=("logs: $LOGS")
+printf '%s\n' "box/test/run ${*:-(every module)}" "${summary[@]}" | tee "$LOGS/summary.txt"
+[[ $failed == no ]]

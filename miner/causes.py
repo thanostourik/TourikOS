@@ -86,7 +86,11 @@ RULES = [
         "harness",
         r"<tool_use_error>|Rejected\(|blocked by policy|failed to parse function arguments|Blocked: |is not running|No task found|isolated in the worktree|was deleted; shell cwd|exceeds maximum allowed tokens|has no active turn",
     ),
-    ("authentication required", "environment", r"Authentication required|401 Unauthorized|not logged in|gh auth login"),
+    (
+        "authentication required",
+        "environment",
+        r"Authentication required|401 Unauthorized|not logged in|gh auth login|terminal prompts disabled",
+    ),
     (
         "browser automation failed",
         "environment",
@@ -121,7 +125,7 @@ RULES = [
     (
         "waiting for input",
         "environment",
-        r"not a tty|not a TTY|Inappropriate ioctl|Press any key|\[y/N\]|\(y/n\)|EOF when reading a line|ssh_askpass|Host key verification failed",
+        r"not a tty|not a TTY|Inappropriate ioctl|Press any key|\[y/N\]|\(y/n\)|EOF when reading a line|ssh_askpass|Host key verification failed|could not read (?:Username|Password)|Username for 'https",
     ),
     ("check reported failure", "work", r"UNMET"),
     (
@@ -201,3 +205,97 @@ def classify(call):
     if call.exit_code is not None:
         return "non-zero exit, no error message", "unknown"
     return "unclassified", "unclassified"
+
+
+PERMISSION_LINE = re.compile(r"[^\n]*(?:Permission denied|EACCES|Operation not permitted|EPERM|cannot remove)[^\n]*")
+DATABASE_DATA = re.compile(
+    r"(?:postgres(?:ql)?|pgvector|pgdata|mysql|mariadb|mongo(?:db)?)[\w-]*/data\b|\bpgdata\b", re.I
+)
+PATH_IN_LINE = re.compile(r"['\u2018\s](\.{0,2}/?[\w.@+-]+(?:/[\w.@+-]+)+)")
+CODEX_SANDBOX = re.compile(
+    r"Sandbox\(|Failed to connect to bus|listen EPERM|Operation not permitted \(os error 1\)|connect to the docker API at unix://"
+)
+BOX_TOOLCHAIN = re.compile(
+    r"(?:^|[\s:/])(?:mvn|ant|php|node|npm|npx|corepack|pnpm|yarn|java|javac|jar|python3?|psql|pg_isready|docker|xvfb-run|gh): (?:command )?not found",
+    re.M,
+)
+REPO_LOCAL_CLI = re.compile(
+    r"(?:^|[\s:/])(?:vp|tsgo|vite|vitest|turbo|next|eslint|prettier|expo|lakebed): (?:command )?not found", re.M
+)
+PACKAGE_CACHE = re.compile(
+    r"/\.m2/|/\.npm/|/\.cache/(?:pnpm|pip|ms-playwright|node/corepack)/|/\.local/share/pnpm/|/\.gradle/|/\.platformio/"
+)
+
+
+def matching(pattern):
+    compiled = re.compile(pattern)
+    return lambda call: bool(compiled.search(call.error))
+
+
+def database_data_folder(call):
+    return any(DATABASE_DATA.search(line) for line in PERMISSION_LINE.findall(call.error))
+
+
+def codex_sandbox(call):
+    return call.harness == "codex" and bool(CODEX_SANDBOX.search(call.error))
+
+
+def repo_file(call):
+    project = call.project.rstrip("/")
+    for line in PERMISSION_LINE.findall(call.error):
+        for path in PATH_IN_LINE.findall(" " + line):
+            if path.startswith(project + "/") or path.startswith("/workspace/") or not path.startswith("/"):
+                return True
+    return False
+
+
+SUBCAUSES = {
+    "permission denied": [
+        ("Jira tool refusal", "none", matching(r"You do not have permission to")),
+        ("remote service refused", "none", matching(r"HTTP 403|\"status\":\"403\"|Permission denied \(publickey")),
+        ("database data folder", "none", database_data_folder),
+        ("Codex sandbox", "none", codex_sandbox),
+        ("repo file owned by a container user", "70-rootless-docker", repo_file),
+    ],
+    "missing dependency": [
+        ("PyYAML", "71-agent-packages", matching(r"No module named 'yaml'")),
+        (
+            "Playwright for Node",
+            "71-agent-packages",
+            matching(r"Cannot find module '(?:playwright|playwright-core)['/]"),
+        ),
+        ("TypeScript for Node", "71-agent-packages", matching(r"Cannot find module 'typescript['/]")),
+    ],
+    "command not found": [
+        ("box toolchain", "40-toolchains", lambda call: bool(BOX_TOOLCHAIN.search(call.error))),
+        ("repo-local CLI", "none", lambda call: bool(REPO_LOCAL_CLI.search(call.error))),
+    ],
+    "read-only filesystem": [
+        ("git folder", "none", matching(r"\.git/[^\s']*'?:? Read-only file system")),
+        ("package cache", "none", lambda call: bool(PACKAGE_CACHE.search(call.error))),
+        ("temp folder", "none", matching(r"/tmp/[^\s']*'?:? ?\(?Read-only file system|/tmp/\S*: Read-only")),
+    ],
+    "waiting for input": [
+        ("ssh host key", "step 2", matching(r"Host key verification failed|ssh.askpass")),
+        (
+            "git credential prompt",
+            "step 2 and step 3",
+            matching(r"could not read (?:Username|Password)|Username for 'https"),
+        ),
+    ],
+    "gh deprecated-API error": [("gh deprecated-API error", "step 2", lambda call: True)],
+}
+OTHER = "other"
+CLAIMS = {(cause, name): claim for cause, rules in SUBCAUSES.items() for name, claim, _ in rules}
+ENVIRONMENT_CAUSES = list(dict.fromkeys(cause for cause, kind, _ in COMPILED if kind == "environment"))
+
+
+def subcause(call):
+    for name, _, test in SUBCAUSES.get(call.cause, []):
+        if test(call):
+            return name
+    return OTHER
+
+
+def claim_of(cause, name):
+    return CLAIMS.get((cause, name), "none")

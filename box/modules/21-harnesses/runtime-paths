@@ -1,0 +1,10 @@
+.claude.json
+.claude/plugins
+.claude/sessions
+.codex/.tmp
+.codex/tmp
+.codex/skills
+.codex/installation_id
+.codex/*.sqlite
+.codex/*.sqlite-shm
+.codex/*.sqlite-wal

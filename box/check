@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+MODULE=check
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+_select_modules "$@"
+
+passed=0
+failed=0
+for name in "${MODULES[@]}"; do
+  echo "== $name"
+  started=$(_now)
+  if "$BOX_DIR/modules/$name/check" </dev/null 2>&1; then
+    passed=$((passed + 1))
+    echo "== $name: ok, $(_seconds_since "$started") s"
+  else
+    status=$?
+    failed=$((failed + 1))
+    echo "== $name: FAILED (exit $status), $(_seconds_since "$started") s"
+  fi
+done
+echo "tourikos check: $passed ok, $failed failed"
+if [[ $failed -gt 0 ]]; then
+  exit 1
+fi

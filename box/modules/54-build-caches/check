@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+assert_match "agent sessions get TURBO_CACHE_DIR" "^$TOURIKOS_HOME/.cache/turbo\$" \
+  run_as_agent notty 'echo "$TURBO_CACHE_DIR"'
+
+finish

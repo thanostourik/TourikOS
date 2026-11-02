@@ -16,6 +16,8 @@ export COREPACK_HOME=/opt/corepack
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 [[ $(id -u) -eq 0 ]] || { echo "run as root: sudo $0" >&2; exit 1; }
+RIG_USER=${SUDO_USER:-}
+[[ -n $RIG_USER && $RIG_USER != root ]] || { echo "run with sudo as the user who runs the rig" >&2; exit 1; }
 
 apt-get -o DPkg::Lock::Timeout=600 update -q
 DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q "${APT_PACKAGES[@]}"
@@ -39,11 +41,11 @@ mkdir -p "$COREPACK_HOME"
 for manager in "${PACKAGE_MANAGERS[@]}"; do
   /opt/node-24/bin/node /opt/node-24/bin/corepack install -g "$manager"
 done
-chown -R vagrant:vagrant "$COREPACK_HOME"
+chown -R "$RIG_USER:$(id -gn "$RIG_USER")" "$COREPACK_HOME"
 
-usermod -aG docker vagrant
+usermod -aG docker "$RIG_USER"
 docker pull -q "$POSTGRES_IMAGE"
-loginctl enable-linger vagrant
+loginctl enable-linger "$RIG_USER"
 
 /opt/node-24/bin/node --version
 java -version 2>&1 | head -1

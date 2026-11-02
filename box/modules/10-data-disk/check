@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+source "$MODULE_DIR/disk.sh"
+
+NAME=tourikos
+fs=${TOURIKOS_DATA_FS:-ext4}
+device=${TOURIKOS_DATA_DEVICE:-}
+
+if [[ -z $device ]] && ! findmnt -rn -M /data >/dev/null && [[ -z $(blkid -c /dev/null -t "LABEL=$NAME" -o device) ]]; then
+  assert "no data disk named or present: /home stays on the root filesystem" true
+  finish
+fi
+
+root=$(findmnt -rno SOURCE,FSTYPE -M /data | tail -n 1) || true
+if [[ $fs == zfs ]]; then
+  assert_match "/data is the ZFS pool $NAME" "^$NAME zfs\$" echo "$root"
+  if [[ -n $device ]]; then
+    assert "the pool $NAME is on $device" disk_holds_pool "$device" "$NAME"
+  fi
+  for target in /home /var/lib/docker /var/lib/containerd; do
+    assert_match "$target is the dataset $NAME/${target##*/}" "^$NAME/${target##*/}\$" \
+      findmnt -rno SOURCE -M "$target"
+  done
+else
+  source=${root%% *}
+  assert_match "/data is an $fs filesystem" " $fs\$" echo "$root"
+  assert_match "/data is labelled $NAME" "^$NAME\$" blkid -p -s LABEL -o value "$source"
+  if [[ -n $device ]]; then
+    assert "/data is $device" test "$source" -ef "$device"
+  fi
+  for target in /home /var/lib/docker /var/lib/containerd; do
+    assert_match "$target comes from /data/${target##*/}" "^${source//\//\\/}\[/${target##*/}\]\$" \
+      findmnt -rno SOURCE -M "$target"
+  done
+fi
+assert "the box user's home is on the data disk" test "$(stat -c %d "$TOURIKOS_HOME")" = "$(stat -c %d /home)"
+
+finish

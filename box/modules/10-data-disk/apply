@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+source "$MODULE_DIR/disk.sh"
+
+NAME=tourikos
+ROOT=/data
+HOME_LIMIT=1000000000
+TARGETS=(/home /var/lib/docker /var/lib/containerd)
+declare -A NEW_TARGET_MODES=([/home]=755 [/var/lib/docker]=710 [/var/lib/containerd]=711)
+
+device=${TOURIKOS_DATA_DEVICE:-}
+fs=${TOURIKOS_DATA_FS:-ext4}
+[[ $fs == ext4 || $fs == xfs || $fs == zfs ]] || die "TOURIKOS_DATA_FS is $fs, not ext4, xfs, or zfs"
+[[ -n $device ]] || exit 0
+
+source_of() {
+  local target=$1
+  if [[ $fs == zfs ]]; then
+    if [[ $target == "$ROOT" ]]; then echo "$NAME"; else echo "$NAME/${target##*/}"; fi
+  elif [[ $target == "$ROOT" ]]; then
+    readlink -f "$device"
+  else
+    echo "$(readlink -f "$device")[/${target##*/}]"
+  fi
+}
+
+fstab_line_of() {
+  local target=$1
+  if [[ $fs == zfs || $target == "$ROOT" && $DISK_STATE == blank ]]; then
+    return 0
+  elif [[ $target == "$ROOT" ]]; then
+    disk_fstab_line "$device" "$fs" "$ROOT"
+  else
+    echo "$ROOT/${target##*/} $target none bind 0 0"
+  fi
+}
+
+on_data_disk() {
+  [[ $(findmnt -rno SOURCE -M "$1" | tail -n 1) == "$(source_of "$1")" ]]
+}
+
+refuse_unless_fresh() {
+  local target=$1 used
+  disk_refuse_taken "$target" "$(source_of "$target")" "$(fstab_line_of "$target")"
+  on_data_disk "$target" && return 0
+  if [[ $target == /home ]]; then
+    used=$(du -sxB1 /home | cut -f1)
+    if [[ $used -gt $HOME_LIMIT ]]; then
+      die "/home holds $((used / 1000000)) MB, more than $((HOME_LIMIT / 1000000)) MB: this box isn't fresh, so moving /home is a human's job"
+    fi
+  elif [[ -n $(ls -A "$target" 2>/dev/null) ]]; then
+    die "$target holds data: this box isn't fresh, so moving it is a human's job"
+  fi
+}
+
+# A finished copy sits at /data/<name> on ext4 and XFS, or has the target as its dataset's mountpoint on ZFS.
+moved() {
+  local target=$1
+  if [[ $fs == zfs ]]; then
+    [[ $(zfs get -H -o value mountpoint "$(source_of "$target")" 2>/dev/null) == "$target" ]]
+  else
+    [[ -d $ROOT/${target##*/} ]]
+  fi
+}
+
+# Until the copy is done it sits in /data/<name>.partial on ext4 and XFS, and its dataset at /data/<name> on ZFS.
+copy_to_data_disk() {
+  local target=$1 copy=$ROOT/${1##*/} dataset
+  if [[ ! -d $target ]]; then
+    mkdir -m "${NEW_TARGET_MODES[$target]}" "$target"
+    changed "$target/"
+  fi
+  if [[ $fs == zfs ]]; then
+    dataset=$(source_of "$target")
+    if ! zfs list -H "$dataset" >/dev/null 2>&1; then
+      zfs create "$dataset"
+      changed "created $dataset"
+    elif [[ $(zfs get -H -o value mounted,mountpoint "$dataset" | paste -sd ' ') != "yes $copy" ]]; then
+      zfs set canmount=on mountpoint="$copy" "$dataset"
+      [[ $(zfs get -H -o value mounted "$dataset") == yes ]] || zfs mount "$dataset"
+    fi
+    rsync -aHAXx --delete "$target/" "$copy/"
+  else
+    rsync -aHAXx --delete "$target/" "$copy.partial/"
+    mv -T "$copy.partial" "$copy"
+  fi
+  changed "copied $target to $copy"
+}
+
+mount_copy() {
+  local target=$1 dataset
+  if [[ $fs != zfs ]]; then
+    ensure_fstab "$(fstab_line_of "$target")"
+    ensure_mounted "$target" "$(source_of "$target")"
+    return 0
+  fi
+  dataset=$(source_of "$target")
+  if [[ $(zfs get -H -o value canmount,mountpoint,mounted "$dataset" | paste -sd ' ') == "on $target yes" ]]; then
+    CHANGED=no
+    return 0
+  fi
+  zfs set canmount=on mountpoint="$target" "$dataset"
+  [[ $(zfs get -H -o value mounted "$dataset") == yes ]] || zfs mount "$dataset"
+  changed "mounted $dataset on $target"
+}
+
+disk_state "$device" "$fs" "$NAME"
+disk_refuse_taken "$ROOT" "$(source_of "$ROOT")" "$(fstab_line_of "$ROOT")"
+for target in "${TARGETS[@]}"; do
+  refuse_unless_fresh "$target"
+done
+on_data_disk /home && home_moved=no || home_moved=yes
+
+disk_packages "$fs"
+if [[ $DISK_STATE == blank ]]; then
+  disk_create "$device" "$fs" "$NAME" "$ROOT"
+fi
+disk_mount_root "$device" "$fs" "$NAME" "$ROOT"
+
+# Never copy over a finished move: its copy holds what was written since, the target's old folder doesn't.
+for target in "${TARGETS[@]}"; do
+  if ! on_data_disk "$target" && ! moved "$target"; then
+    copy_to_data_disk "$target"
+  fi
+  mount_copy "$target"
+done
+
+if [[ $home_moved == yes ]]; then
+  note "/home is now on $device; open sessions keep their old working folder until they log in again"
+fi

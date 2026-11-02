@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+ensure_file /usr/local/bin/tourikos-no-editor 755 root <"$MODULE_DIR/tourikos-no-editor"
+
+ensure_environment PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 DEBIAN_FRONTEND=noninteractive \
+  PIP_NO_INPUT=1 NO_COLOR=1 EDITOR=/usr/local/bin/tourikos-no-editor \
+  VISUAL=/usr/local/bin/tourikos-no-editor GIT_EDITOR=/usr/local/bin/tourikos-no-editor \
+  GIT_MERGE_AUTOEDIT=no GH_PROMPT_DISABLED=1
+
+visudo -cf "$MODULE_DIR/sudoers" >/dev/null
+ensure_file /etc/sudoers.d/90-tourikos-agent-defaults 440 root <"$MODULE_DIR/sudoers"
+
+ensure_login_shell /bin/bash
+
+ensure_file /etc/sysctl.d/90-tourikos-agent-defaults.conf 644 root <"$MODULE_DIR/sysctl.conf"
+if [[ $CHANGED == yes ]]; then
+  sysctl --load /etc/sysctl.d/90-tourikos-agent-defaults.conf >/dev/null
+fi
+
+ensure_dir /etc/systemd/user.conf.d 755 root
+ensure_file /etc/systemd/user.conf.d/90-tourikos-agent-defaults.conf 644 root <"$MODULE_DIR/user.conf"
+ensure_file /etc/security/limits.d/90-tourikos-agent-defaults.conf 644 root <"$MODULE_DIR/limits.conf"
+
+ensure_instructions

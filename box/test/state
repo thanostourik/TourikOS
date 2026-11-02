@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+import fnmatch
+import functools
+import glob
+import grp
+import hashlib
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+HASH_LIMIT = 1 << 20
+MODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "modules")
+XDG_RUNTIME_IN_HOME = (".cache", ".local/state")
+USAGE = "usage: state | state diff [--ignore <file>] <before> <after>"
+
+
+def escape(text):
+    return text.replace("\\", "\\\\").replace(" ", "\\s").replace("\t", "\\t").replace("\n", "\\n")
+
+
+def run(*command):
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+@functools.cache
+def user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+@functools.cache
+def group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        digest.update(file.read())
+    return digest.hexdigest()
+
+
+def path_value(path, info, home):
+    mtime = "-" if stat.S_ISDIR(info.st_mode) and (path + "/").startswith(home + "/") else info.st_mtime_ns
+    value = (f"{stat.filemode(info.st_mode)[0]} {stat.S_IMODE(info.st_mode):o} "
+             f"{user_name(info.st_uid)}:{group_name(info.st_gid)} {info.st_size} {mtime}")
+    if stat.S_ISLNK(info.st_mode):
+        return f"{value} -> {escape(os.readlink(path))}"
+    if stat.S_ISREG(info.st_mode) and info.st_size <= HASH_LIMIT:
+        return f"{value} {sha256(path)}"
+    return value
+
+
+@functools.cache
+def runtime_in_home():
+    patterns = list(XDG_RUNTIME_IN_HOME)
+    for path in sorted(glob.glob(os.path.join(MODULES, "*", "runtime-paths"))):
+        with open(path, encoding="utf-8") as file:
+            patterns += [line.strip() for line in file if line.strip()]
+    return patterns
+
+
+def skipped_in_home(path, home):
+    relative = os.path.relpath(path, home)
+    return not relative.startswith("..") and any(fnmatch.fnmatchcase(relative, pattern) for pattern in runtime_in_home())
+
+
+def paths(home):
+    for top in ("/etc", "/usr/local", "/opt", home):
+        if not os.path.lexists(top):
+            continue
+        yield "path", top, path_value(top, os.lstat(top), home)
+        for folder, folders, files in os.walk(top):
+            folders[:] = [name for name in folders if not skipped_in_home(os.path.join(folder, name), home)]
+            for name in folders + files:
+                path = os.path.join(folder, name)
+                if skipped_in_home(path, home):
+                    continue
+                try:
+                    yield "path", path, path_value(path, os.lstat(path), home)
+                except FileNotFoundError:
+                    continue
+
+
+def packages():
+    for line in run("dpkg-query", "-W", "-f", "${binary:Package} ${Version} ${db:Status-Abbrev}\n").splitlines():
+        name, value = line.split(" ", 1)
+        yield "pkg", name, value.strip()
+
+
+def units(user):
+    for line in run("systemctl", "list-unit-files", "--no-legend", "--no-pager").splitlines():
+        name, state = line.split()[:2]
+        if state != "transient":
+            yield "unit", f"system/{name}", state
+    user_units = run("runuser", "-u", user.pw_name, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{user.pw_uid}",
+                     "systemctl", "--user", "list-unit-files", "--no-legend", "--no-pager")
+    for line in user_units.splitlines():
+        name, state = line.split()[:2]
+        if state != "transient":
+            yield "unit", f"user/{name}", state
+
+
+def sysctls():
+    for folder, _, files in os.walk("/proc/sys"):
+        for name in files:
+            path = os.path.join(folder, name)
+            if not os.stat(path).st_mode & stat.S_IWUSR:
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    value = file.read().strip()
+            except OSError:
+                continue
+            yield "sysctl", os.path.relpath(path, "/proc/sys").replace("/", "."), value.replace("\n", "\\n")
+
+
+def mounts():
+    for line in run("findmnt", "-rn", "-o", "TARGET,SOURCE,FSTYPE,OPTIONS").splitlines():
+        target, value = line.split(" ", 1)
+        yield "mount", target, value
+
+
+def state():
+    user = pwd.getpwnam(os.environ.get("TOURIKOS_USER") or os.environ["SUDO_USER"])
+    entries = {}
+    sources = (packages(), paths(user.pw_dir), units(user), sysctls(), mounts())
+    for source in sources:
+        for kind, key, value in source:
+            entries.setdefault(f"{kind} {escape(key)}", []).append(value)
+    linger = "yes" if os.path.exists(f"/var/lib/systemd/linger/{user.pw_name}") else "no"
+    entries[f"linger {user.pw_name}"] = [linger]
+    for key in sorted(entries):
+        print(f"{key} {' ; '.join(entries[key])}")
+
+
+def load(path):
+    entries = {}
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            line = line.rstrip("\n")
+            kind, key = line.split(" ", 2)[:2]
+            entries[(kind, key)] = line
+    return entries
+
+
+def diff(arguments):
+    ignored = set()
+    if arguments[:1] == ["--ignore"]:
+        with open(arguments[1], encoding="utf-8") as file:
+            ignored = {tuple(line[2:].split(" ", 2)[:2]) for line in file if line.strip()}
+        arguments = arguments[2:]
+    if len(arguments) != 2:
+        sys.exit(USAGE)
+    before, after = load(arguments[0]), load(arguments[1])
+    for key in sorted(before.keys() | after.keys()):
+        if key in ignored or before.get(key) == after.get(key):
+            continue
+        if key in before:
+            print(f"- {before[key]}")
+        if key in after:
+            print(f"+ {after[key]}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["diff"]:
+        diff(sys.argv[2:])
+    elif len(sys.argv) == 1:
+        state()
+    else:
+        sys.exit(USAGE)

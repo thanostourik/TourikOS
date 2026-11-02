@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+tmp=$(user_tmpdir)
+as_user env -C "$tmp" bash -c '
+umask 077
+mkdir -p .config/tourikos/github-tokens gh-config outside beta-repo push-repo
+printf "fake-thanostourik\n" >.config/tourikos/github-tokens/thanostourik
+printf "fake-client-org\n" >.config/tourikos/github-tokens/client-org
+git init -q -b main beta-repo
+git -C beta-repo remote add origin https://github.com/client-org/next-web.git
+git init -q -b main push-repo
+git -C push-repo remote add origin https://github.com/octocat/hello-world.git
+git -C push-repo -c user.name=tourikos -c user.email=tourikos@localhost commit -q --allow-empty -m check
+'
+
+probe() {
+  local dir=$1
+  shift
+  as_user env -C "$dir" HOME="$tmp" GIT_TERMINAL_PROMPT=0 GIT_CEILING_DIRECTORIES="$tmp" \
+    GH_CONFIG_DIR="$tmp/gh-config" GH_NO_UPDATE_NOTIFIER=1 "$@"
+}
+
+gh_probe() {
+  local dir=$1
+  shift
+  probe "$tmp/$dir" "$@"
+}
+
+credential_for() {
+  printf 'protocol=https\nhost=github.com\npath=%s\n\n' "$1" | probe "$tmp" git credential fill
+}
+
+refused() {
+  local output
+  if output=$(credential_for "$1" 2>&1); then
+    printf 'git got a credential:\n%s\n' "$output"
+    return 1
+  fi
+  [[ $output == *"terminal prompts disabled"* ]] || { printf '%s\n' "$output"; return 1; }
+}
+
+ssh_remote_login() {
+  local trace status=0 header
+  trace=$(probe "$tmp" env GIT_TRACE_CURL=1 GIT_TRACE_REDACT=0 \
+    git ls-remote git@github.com:client-org/tourikos-check-nonexistent.git 2>&1) || status=$?
+  if [[ $status -ne 128 ]]; then
+    printf 'git exited %s, not 128\n%s\n' "$status" "$trace"
+    return 1
+  fi
+  header=$(grep -m1 'Send header: Authorization: Basic ' <<<"$trace") || { printf '%s\n' "$trace"; return 1; }
+  base64 -d <<<"${header##* }"
+}
+
+token_file_holds() {
+  [[ $(as_user cat "$tmp/.config/tourikos/github-tokens/$1") == "$2" ]]
+}
+
+push_without_token() {
+  local output status=0
+  output=$(probe "$tmp/push-repo" timeout 20 git push origin HEAD:refs/heads/tourikos-check 2>&1) || status=$?
+  if [[ $status -ne 128 || $output != *"terminal prompts disabled"* ]]; then
+    printf 'git push exited %s\n%s\n' "$status" "$output"
+    return 1
+  fi
+}
+
+gh_is_current() {
+  local candidate installed
+  candidate=$(apt-cache policy gh | sed -n 's/^  Candidate: //p')
+  installed=$(dpkg-query -W -f='${Version}' gh)
+  apt-cache madison gh | awk -F'|' -v version="$candidate" '
+    { gsub(/ /, "", $2) } $2 == version && $3 ~ /cli\.github\.com\/packages/ { found = 1 } END { exit !found }' ||
+    { echo "the candidate $candidate of gh doesn't come from cli.github.com/packages"; return 1; }
+  [[ $installed == "$candidate" ]] || { echo "gh $installed is installed, the candidate is $candidate"; return 1; }
+  dpkg --compare-versions "$installed" ge 2.82.1 || { echo "gh $installed is older than 2.82.1"; return 1; }
+  [[ $(as_user gh --version | head -n 1) == "gh version $installed "* ]]
+}
+
+wrapper_first() {
+  [[ $(in_user_manager bash -c 'command -v gh') == /usr/local/bin/gh ]] &&
+    [[ $(su -l "$TOURIKOS_USER" -c 'command -v gh') == /usr/local/bin/gh ]]
+}
+
+real_tokens_private() {
+  local folder=$TOURIKOS_HOME/.config/tourikos/github-tokens file
+  [[ $(stat -c '%a %U' "$folder") == "700 $TOURIKOS_USER" ]] || { stat -c '%n %a %U' "$folder"; return 1; }
+  for file in "$folder"/*; do
+    [[ -e $file ]] || continue
+    stat -c '%n %a %U' "$file"
+    [[ $(stat -c '%a %U' "$file") == "600 $TOURIKOS_USER" ]] || return 1
+  done
+}
+
+assert_match "git gives thanostourik/monorepo the thanostourik token" 'password=fake-thanostourik$' \
+  credential_for thanostourik/monorepo.git
+assert_match "git gives client-org/next-web the client-org token" 'password=fake-client-org$' \
+  credential_for client-org/next-web.git
+assert_match "git reads the owner in lowercase" 'password=fake-client-org$' \
+  credential_for Client-Org/spring-api.git
+assert "git gets no credential for an owner without a token, and fails at once" refused octocat/hello-world.git
+assert "git gets no credential for a path that climbs out of the token folder" refused ../../etc/x
+assert_match "an SSH remote is rewritten to HTTPS and sent with the owner's token" \
+  '^x-access-token:fake-client-org$' ssh_remote_login
+assert "git's erase after a rejected token keeps the thanostourik token file" \
+  token_file_holds thanostourik fake-thanostourik
+assert "git's erase after a rejected token keeps the client-org token file" \
+  token_file_holds client-org fake-client-org
+assert "a push with no token fails at once with GIT_TERMINAL_PROMPT=0" push_without_token
+
+gh_probe gh-config gh alias set --shell tokenecho 'echo "token=$GH_TOKEN"' >/dev/null
+assert_match "gh in a client-org repo gets the client-org token" '^token=fake-client-org$' \
+  gh_probe beta-repo gh tokenecho
+assert_match "gh -R names the owner" '^token=fake-thanostourik$' \
+  gh_probe beta-repo gh tokenecho -R thanostourik/monorepo
+assert_match "gh --repo= names the owner" '^token=fake-thanostourik$' \
+  gh_probe beta-repo gh tokenecho --repo=thanostourik/monorepo
+assert_match "gh reads GH_REPO outside any repo" '^token=fake-thanostourik$' \
+  gh_probe outside env GH_REPO=thanostourik/site gh tokenecho
+assert_match "gh reads the owner from an API path" '^token=fake-client-org$' \
+  gh_probe outside gh tokenecho repos/client-org/next-web/pulls
+assert_match "gh ignores an argument whose owner has no token" '^token=fake-client-org$' \
+  gh_probe beta-repo gh tokenecho feature/x
+assert_match "gh gets no token outside any repo without a default" '^token=$' \
+  gh_probe outside gh tokenecho
+assert_match "gh keeps a token the caller already set" '^token=caller-token$' \
+  gh_probe beta-repo env GH_TOKEN=caller-token gh tokenecho -R thanostourik/monorepo
+assert_match "gh auth token prints the chosen token" '^fake-client-org$' \
+  gh_probe beta-repo gh auth token
+
+assert "gh is first on PATH for the user manager and for a login shell" wrapper_first
+assert "gh comes from GitHub's repository and is 2.82.1 or newer" gh_is_current
+assert "the real token folder and its files are private to the box user" real_tokens_private
+finish

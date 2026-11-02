@@ -1,0 +1,8 @@
+#!/bin/sh
+cat >&2 <<MESSAGE
+tourikos-no-editor: this box has no interactive editor, and nothing would answer one (asked to edit: $*).
+Pass the text on the command line instead: git commit -m <message>, git commit --amend --no-edit,
+git merge --no-edit, GIT_SEQUENCE_EDITOR=<script> git rebase -i, crontab <file>.
+To change a file, write it directly.
+MESSAGE
+exit 1

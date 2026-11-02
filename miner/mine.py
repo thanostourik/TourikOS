@@ -5,12 +5,13 @@ import json
 import re
 import shlex
 import statistics
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from causes import QUICK, classify
+from causes import QUICK, claim_of, classify, subcause
 
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude" / "projects"
@@ -45,10 +46,17 @@ class Call:
     time_lost: float = 0.0
     in_chain: bool = False
     steps: list[str] = field(default_factory=list)
+    subcause: str = ""
+    sandbox: str = ""
 
 
 def epoch(iso: str):
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def instant(text: str):
+    moment = datetime.fromisoformat(text)
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def text_of(content):
@@ -141,6 +149,14 @@ def header_number(pattern, text, cast=float):
 
 
 def parse_codex(path: Path):
+    turns = []
+    for call in codex_calls(path, turns):
+        index = bisect_right(turns, call.start, key=lambda turn: turn[0])
+        call.sandbox = turns[index - 1][1] if index else ""
+        yield call
+
+
+def codex_calls(path: Path, turns: list[tuple[float, str]]):
     records = []
     for line in path.open(encoding="utf-8", errors="replace"):
         try:
@@ -159,6 +175,9 @@ def parse_codex(path: Path):
         kind = payload.get("type")
         if record.get("type") == "session_meta":
             project = payload.get("cwd", "")
+        elif record.get("type") == "turn_context" and "timestamp" in record:
+            policy = payload.get("sandbox_policy")
+            turns.append((epoch(record["timestamp"]), policy.get("type", "") if isinstance(policy, dict) else ""))
         elif kind == "item_completed":
             item = payload.get("item", {})
             if item.get("type") in ("CommandExecution", "McpToolCall", "FileChange"):
@@ -573,7 +592,7 @@ def link_retries(calls: list[Call]):
             call.time_lost = max(0.0, end - call.start)
 
 
-def collect(harness, since):
+def collect(harness, since, until):
     seen = set()
     calls = []
     if harness in (None, "claude"):
@@ -582,14 +601,18 @@ def collect(harness, since):
     if harness in (None, "codex"):
         for path in sorted(CODEX_DIR.rglob("*.jsonl")):
             calls.extend(parse_codex(path))
-    if since:
-        cutoff = since.replace(tzinfo=timezone.utc).timestamp()
-        calls = [call for call in calls if call.start >= cutoff]
+    if since is not None or until is not None:
+        calls = [
+            call
+            for call in calls
+            if call.start > 0 and (since is None or call.start >= since) and (until is None or call.start < until)
+        ]
     for call in calls:
         call.steps = step_names(call)
         call.family = family(call)
         if call.failed:
             call.cause, call.kind = classify(call)
+            call.subcause = subcause(call)
     link_retries(calls)
     calls.sort(key=lambda call: (call.harness, call.session, call.start, call.tool))
     return calls
@@ -630,6 +653,9 @@ def report(calls: list[Call]):
         "## Failure causes",
         f"Share is of the {len(real_failures):,} real failures. Retry turns and time lost come from retry chains.",
         cause_table(failed, len(real_failures)),
+        "## Sub-causes",
+        "Each environment cause split by the rules in `causes.py`. Claimed: the Phase 1 module that removes it.",
+        subcause_table(failed),
         "## Failure kinds",
         kind_table(failed, len(real_failures)),
         "## Unclassified error lines",
@@ -682,6 +708,27 @@ def cause_table(failed, real_total):
             )
         )
     return table(["Cause", "Kind", "Failed calls", "Share", "Retry turns", "Time lost min"], rows)
+
+
+def subcause_table(failed):
+    groups = defaultdict(list)
+    for call in failed:
+        if call.kind == "environment":
+            groups[(call.cause, call.subcause)].append(call)
+    rows = []
+    for (cause, name), group in sorted(groups.items(), key=lambda item: (item[0][0], -len(item[1]), item[0][1])):
+        rows.append(
+            (
+                cause,
+                name,
+                claim_of(cause, name),
+                f"{len(group):,}",
+                len({c.session for c in group}),
+                sum(c.retry_turns for c in group),
+                minutes(sum(c.time_lost for c in group)),
+            )
+        )
+    return table(["Cause", "Sub-cause", "Claimed by", "Failed calls", "Sessions", "Retry turns", "Time lost min"], rows)
 
 
 def kind_table(failed, real_total):
@@ -743,12 +790,15 @@ def main():
         description="Rank where coding agents lose time and which errors cause retry turns."
     )
     parser.add_argument(
-        "--since", type=datetime.fromisoformat, help="only calls on or after this date, e.g. 2026-06-01"
+        "--since",
+        type=instant,
+        help="only calls at or after this time, e.g. 2026-06-01 or 2026-10-30T00:00:00+02:00 (no offset means UTC)",
     )
+    parser.add_argument("--until", type=instant, help="only calls before this time, same format as --since")
     parser.add_argument("--harness", choices=["claude", "codex"])
     parser.add_argument("--out", type=Path, default=Path(".plans/scratch/miner"))
     args = parser.parse_args()
-    calls = collect(args.harness, args.since)
+    calls = collect(args.harness, args.since, args.until)
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "calls.jsonl").open("w") as rows:
         for call in calls:

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+store=$TOURIKOS_HOME/.local/share/pnpm/store
+assert_match "agent sessions get pnpm_config_store_dir" "^$store\$" run_as_agent notty 'echo "$pnpm_config_store_dir"'
+if [[ ! -x /opt/node-24/bin/pnpm || ! -d /opt/corepack ]]; then
+  skip "pnpm 11 and 12 read the store path" "needs 40-toolchains"
+  skip "npm prints no warning about it" "needs 40-toolchains"
+else
+  dir=$(user_tmpdir)
+  for version in 11.26.0 12.4.1; do
+    as_user mkdir "$dir/$version"
+    echo "{\"packageManager\": \"pnpm@$version\"}" | as_user tee "$dir/$version/package.json" >/dev/null
+    assert_match "pnpm $version reads the store path" "^$store\$" \
+      run_as_agent notty "cd $dir/$version && COREPACK_NPM_REGISTRY=http://127.0.0.1:9 pnpm config get store-dir"
+  done
+  assert_match "npm prints no warning about it" '^[0-9.]+$' run_as_agent notty 'npm --version 2>&1'
+fi
+finish

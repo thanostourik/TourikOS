@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import argparse
 import ctypes
+import glob
 import http.client
 import json
 import os
+import pwd
 import re
 import select
 import shlex
@@ -14,16 +16,18 @@ import statistics
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from claims import VARIANTS as TUNING_VARIANTS
 from repos import LAKEBED, REPOS
 
 REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone")
-VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out")
+VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
          "start-desktop", "db-clone", "merge", "worktree")
 EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "merge"}
@@ -42,13 +46,17 @@ APT_WAIT = 900
 QUICK_REPOS = ("site",)
 BASE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MIRRORS = Path("/srv/mirrors")
-POOL = "bench"
+ROOT = "/bench/{fs}/rig"
+ZFS_PARENT = "bench"
 POSTGRES_IMAGE = "postgres:12.15-alpine3.18"
 POSTGRES_CONTAINER = "rig-postgres"
 PG_NOSYNC = ("-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off")
 OUT = Path("/var/tmp/rig")
-CHECKOUT = Path("/vagrant/.plans")
+TOURIKOS = Path(__file__).resolve().parent.parent
+CHECKOUT = TOURIKOS / ".plans"
 COPY_TO = CHECKOUT / "scratch" / "rig"
+BOX_MODULES = TOURIKOS / "box" / "modules"
+USER = pwd.getpwuid(os.getuid()).pw_name
 PR_SET_CHILD_SUBREAPER = 36
 PNPM_STORE_ON_OTHER_DEVICE = ".pnpm-store"
 
@@ -76,17 +84,18 @@ def plan(args):
     items = []
     for repo in repos:
         for fs in args.fs or FILESYSTEMS:
-            for task, strategy, variant in steps(repo, fs):
+            for task, strategy, variant in steps(repo, fs, args.everywhere):
                 if args.task and task not in args.task or args.variant and variant not in args.variant:
                     continue
-                reps = 1 if args.quick or (fs != "ext4" and task in SINGLE_ELSEWHERE and not args.reps) else args.reps or REPS
+                single = fs != "ext4" and task in SINGLE_ELSEWHERE and not args.reps and not args.everywhere
+                reps = 1 if args.quick or single else args.reps or REPS
                 items.append({"repo": repo, "fs": fs, "task": task, "strategy": strategy, "variant": variant,
                               "reps": reps, "warmup": reps > 1 and task not in COLD,
                               "adaptive": reps == REPS and not args.reps})
     return items
 
 
-def steps(repo, fs):
+def steps(repo, fs, everywhere=False):
     profile = REPOS[repo]
     tasks = profile["tasks"]
     postgres = "postgres" in profile
@@ -103,7 +112,22 @@ def steps(repo, fs):
     if postgres and "start" in tasks:
         found.append(("start", None, "pg-nosync"))
     found.append(("build", None, "tmpfs-out"))
+    if everywhere:
+        return with_tuning_variants(found)
     return [step for step in found if fs == "ext4" or (step[0] not in EXT4_ONLY and step[2] != "tmpfs-out")]
+
+
+def with_tuning_variants(found):
+    expanded = []
+    for task, strategy, variant in found:
+        expanded.append((task, strategy, variant))
+        if variant == "stock" and task != "worktree":
+            expanded += [(task, None, name) for name, spec in TUNING_VARIANTS.items() if task in spec["tasks"]]
+    worktrees = [step for step in found if step[0] == "worktree"]
+    end = expanded.index(worktrees[-1]) + 1
+    expanded[end:end] = [("worktree", strategy, name) for name, spec in TUNING_VARIANTS.items()
+                         if "worktree" in spec["tasks"] for _, strategy, _ in worktrees]
+    return expanded
 
 
 def describe(item):
@@ -234,6 +258,43 @@ def wait_ports_free(ports):
     raise RuntimeError(f"ports still in use after {PORT_WAIT} s: {busy}")
 
 
+def env_lines(path):
+    found = {}
+    for line in Path(path).read_text().splitlines():
+        name, sep, value = line.strip().partition("=")
+        if sep and not name.startswith("#"):
+            found[name] = value.strip("\"'")
+    return found
+
+
+def box_environment(home):
+    own = pwd.getpwuid(os.getuid()).pw_dir
+    return {name: ":".join(str(home) + part[len(own):] if part == own or part.startswith(own + "/") else part
+                           for part in value.split(":"))
+            for name, value in env_lines("/etc/environment").items()}
+
+
+def tuning_file(variant):
+    spec = TUNING_VARIANTS[variant]
+    return BOX_MODULES / spec["module"] / spec["file"]
+
+
+def set_governors(path):
+    fields = next(line for line in path.read_text().splitlines() if line.startswith("w ")).split()
+    governors = sorted(glob.glob(fields[1]))
+    previous = {governor: Path(governor).read_text().strip() for governor in governors}
+    preferences = {}
+    for governor in governors:
+        preference = Path(governor).with_name("energy_performance_preference")
+        if preference.exists():
+            preferences[str(preference)] = preference.read_text().strip()
+    # read every value before any write: CPUs that share a policy see each other's writes
+    for governor in governors:
+        sh(["sudo", "-n", "tee", governor], input=fields[6])
+    # governors first: intel_pstate refuses an energy preference while the governor is performance
+    return {**previous, **preferences}
+
+
 def pressure():
     values = {}
     for kind in ("cpu", "io"):
@@ -243,13 +304,17 @@ def pressure():
 
 
 class Run:
-    def __init__(self, run_id, cgroups):
+    def __init__(self, run_id, cgroups, args):
         self.id = run_id
         self.dir = OUT / run_id
         (self.dir / "logs").mkdir(parents=True)
         self.cgroups = cgroups
+        self.args = args
         self.logs = 0
         self.failures = 0
+
+    def root(self, fs):
+        return Path(self.args.root.format(fs=fs))
 
     def log(self):
         self.logs += 1
@@ -296,11 +361,12 @@ class Bench:
         self.repo = repo
         self.fs = fs
         self.profile = REPOS[repo]
-        self.root = Path(f"/bench/{fs}/rig/{repo}")
+        self.root = run.root(fs) / repo
         self.main = self.root / "main"
         self.base = self.root / "base"
         self.home = self.root / "home"
-        self.dataset = f"{POOL}/rig-{repo}"
+        self.dataset = f"{run.args.zfs_parent}/rig-{repo}"
+        self.box_env = box_environment(self.home) if run.args.box else {}
         self.state = set()
         self.postgres_mode = None
         self.postgres_peak = 0
@@ -309,13 +375,14 @@ class Bench:
         self.worktrees = 0
         self.commit = None
 
-    def env(self, extra=None):
+    def env(self, extra=None, variant=None):
         node = self.profile["node"]
         values = {
+            **self.box_env,
             "PATH": f"/opt/node-{node}/bin:{BASE_PATH}" if node else BASE_PATH,
             "HOME": str(self.home),
-            "USER": "vagrant",
-            "LOGNAME": "vagrant",
+            "USER": USER,
+            "LOGNAME": USER,
             "LANG": "C.UTF-8",
             "COREPACK_HOME": "/opt/corepack",
             "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
@@ -324,7 +391,16 @@ class Bench:
         }
         values.update({key: value.format(home=self.home, root=self.root) for key, value in self.profile["env"].items()})
         values.update(extra or {})
+        values.update(self.variant_env(variant))
         return values
+
+    def variant_env(self, variant):
+        kind = TUNING_VARIANTS.get(variant, {}).get("kind")
+        if kind == "gitconfig":
+            return {"GIT_CONFIG_SYSTEM": str(tuning_file(variant))}
+        if kind == "env":
+            return {name: value.replace("$HOME", str(self.home)) for name, value in env_lines(tuning_file(variant)).items()}
+        return {}
 
     def bash(self, command, cwd=None, check=True):
         result = subprocess.run(["bash", "-c", command], cwd=cwd or self.base, env=self.env(), text=True,
@@ -353,7 +429,7 @@ class Bench:
             self.bash(f"git fetch -q origin {' '.join(missing)}", cwd=self.main)
         if self.fs == "zfs":
             sudo("zfs", "create", "-o", f"mountpoint={self.base}", self.dataset)
-            sudo("chown", "vagrant:vagrant", str(self.base))
+            sudo("chown", f"{os.getuid()}:{os.getgid()}", str(self.base))
         self.bash(f"git worktree add -q -b rig-base {self.base} HEAD", cwd=self.main)
         self.commit = self.bash("git rev-parse HEAD").stdout.strip()
         self.write_env_files(self.base)
@@ -395,8 +471,7 @@ class Bench:
         data = self.root / "pgdata"
         data.mkdir(exist_ok=True)
         postgres = self.profile["postgres"]
-        sh(["docker", "run", "-d", "--name", POSTGRES_CONTAINER, "--user", f"{os.getuid()}:{os.getgid()}",
-            "-v", "/etc/passwd:/etc/passwd:ro", "-v", f"{data}:/var/lib/postgresql/data",
+        sh(["docker", "run", "-d", "--name", POSTGRES_CONTAINER, "-v", f"{data}:/var/lib/postgresql/data",
             "-v", f"{self.base / postgres['dump']}:/docker-entrypoint-initdb.d/{Path(postgres['dump']).name}:ro",
             "-e", f"POSTGRES_DB={postgres['database']}", "-e", "POSTGRES_PASSWORD=postgres",
             "-p", "127.0.0.1:5432:5432", POSTGRES_IMAGE, *(PG_NOSYNC if mode == "pg-nosync" else ())])
@@ -408,12 +483,14 @@ class Bench:
         self.postgres_mode = mode
 
     def stop_postgres(self):
-        container = sh(["docker", "inspect", "-f", "{{.Id}}", POSTGRES_CONTAINER], check=False).stdout.strip()
-        if not container:
+        pid = sh(["docker", "inspect", "-f", "{{.State.Pid}}", POSTGRES_CONTAINER], check=False).stdout.strip()
+        if not pid:
             return
-        peak = Path(f"/sys/fs/cgroup/system.slice/docker-{container}.scope/memory.peak")
-        if peak.exists():
-            self.postgres_peak = max(self.postgres_peak, int(peak.read_text()))
+        cgroup = Path(f"/proc/{pid}/cgroup")
+        if cgroup.exists():
+            peak = Path("/sys/fs/cgroup" + cgroup.read_text().strip().split("::", 1)[1]) / "memory.peak"
+            if peak.exists():
+                self.postgres_peak = max(self.postgres_peak, int(peak.read_text()))
         sh(["docker", "rm", "-f", POSTGRES_CONTAINER])
         self.postgres_mode = None
 
@@ -421,18 +498,45 @@ class Bench:
         self.ensure(self.needs(item))
         postgres = self.profile.get("postgres")
         if postgres and item["task"] in postgres["for"]:
-            self.start_postgres(item["variant"])
+            self.start_postgres("pg-nosync" if item["variant"] == "pg-nosync" else "stock")
         if item["strategy"] and not probes.get(item["strategy"], {}).get(self.fs, True):
             self.record(item, 1, False, {"skipped": f"{item['strategy']} doesn't work on {self.fs}"})
             return
-        reps = item["reps"]
-        rep = 0 if item["warmup"] else 1
-        while rep <= reps:
-            result = self.rep(item, rep)
-            self.record(item, rep, rep == 0, result)
-            if rep == 1 and item["adaptive"] and result["ok"] and result["seconds"] < FAST_SECONDS:
-                reps = FAST_REPS
-            rep += 1
+        if item["task"] == "worktree" and self.base_check is None:
+            self.base_check = self.check(self.base)
+            self.base_status = self.bash("git status --porcelain").stdout
+        with self.tuned(item):
+            reps = item["reps"]
+            rep = 0 if item["warmup"] else 1
+            while rep <= reps:
+                result = self.rep(item, rep)
+                self.record(item, rep, rep == 0, result)
+                if rep == 1 and item["adaptive"] and result["ok"] and result["seconds"] < FAST_SECONDS:
+                    reps = FAST_REPS
+                rep += 1
+
+    @contextmanager
+    def tuned(self, item):
+        variant, task = item["variant"], item["task"]
+        restore = set_governors(tuning_file(variant)) if variant == "cpu-performance" else {}
+        try:
+            if variant == "package-caches" and task == "worktree":
+                result = self.rep({"task": "install-warm", "strategy": None, "variant": variant}, "untimed")
+                if not result["ok"]:
+                    raise RuntimeError(f"{self.repo} {self.fs} untimed install-warm under {variant} failed, see {result['log']}")
+            if variant == "build-cache" and task == "worktree":
+                result = self.check(self.base, variant)
+                if result["exit_code"] != self.base_check["exit_code"]:
+                    raise RuntimeError(f"{self.repo} {self.fs} filling the build cache failed, see {result['log']}")
+            yield
+        finally:
+            for path, value in restore.items():
+                sh(["sudo", "-n", "tee", path], input=value)
+            if variant == "git-untracked-cache":
+                self.bash("git update-index --no-untracked-cache", check=False)
+            if variant == "build-cache":
+                for path in self.variant_env(variant).values():
+                    shutil.rmtree(path, ignore_errors=True)
 
     def record(self, item, rep, warmup, result):
         row = {"run": self.run.id, "repo": self.repo, "fs": self.fs, "task": item["task"],
@@ -450,7 +554,7 @@ class Bench:
     def rep(self, item, rep):
         task, variant = item["task"], item["variant"]
         if task == "worktree":
-            return self.worktree(item["strategy"], first=rep == 1)
+            return self.worktree(item["strategy"], variant, check=rep == 1 or self.run.args.everywhere and rep != 0)
         spec = self.spec(task)
         fact = PROVIDES.get(task)
         self.state.discard(fact)
@@ -467,11 +571,12 @@ class Bench:
             sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches")
         if spec.get("ready"):
             wait_ports_free(spec["ports"])
-        helper = self.start_helper(spec)
+        helper = self.start_helper(spec, variant)
         command = spec["run"] if variant != "eatmydata" else f"eatmydata bash -c {shlex.quote(spec['run'])}"
         context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
         try:
-            result = self.run.measure(command, spec["cwd"], self.env({**spec.get("env", {}), "RIG_TMP": str(tmp)}),
+            result = self.run.measure(command, spec["cwd"],
+                                      self.env({**spec.get("env", {}), "RIG_TMP": str(tmp)}, variant),
                                       ready=spec.get("ready"))
         finally:
             if helper:
@@ -479,7 +584,7 @@ class Bench:
             for mount in mounts:
                 sudo("umount", str(mount))
         result["ok"] = result["ok"] and bool(spec.get("ready") or result["exit_code"] in spec.get("ok", (0,)))
-        if fact and result["ok"] and not mounts:
+        if fact and result["ok"] and not mounts and variant != "package-caches":
             self.state.add(fact)
         return {**context, **result}
 
@@ -501,26 +606,27 @@ class Bench:
                     "cwd": self.main}
         return {**profile["tasks"][task], "cwd": self.base}
 
-    def start_helper(self, spec):
+    def start_helper(self, spec, variant):
         if "after" not in spec:
             return None
         helper_spec = self.profile["tasks"][spec["after"]]
         wait_ports_free(helper_spec["ports"])
-        helper, log = self.run.spawn(helper_spec["run"], self.base, self.env())
+        helper, log = self.run.spawn(helper_spec["run"], self.base, self.env(variant=variant))
         if not wait_ready(helper, helper_spec["ready"], log, time.monotonic() + START_LIMIT):
             helper.stop()
             raise RuntimeError(f"{self.repo} {spec['after']} didn't get ready for {spec['run']!r}")
         return helper
 
-    def check(self, worktree):
+    def check(self, worktree, variant=None):
         spec = self.profile["check"]
         self.bash(spec.get("before", "true"), cwd=worktree)
-        return self.run.measure(spec["run"], worktree, self.env(spec.get("env")))
+        env = self.env(spec.get("env", {}), variant)
+        if "TURBO_CACHE_DIR" in env:
+            # a shared build cache is there to be read: the check is the cell 54-build-caches claims
+            env.pop("TURBO_FORCE", None)
+        return self.run.measure(spec["run"], worktree, env)
 
-    def worktree(self, strategy, first):
-        if self.base_check is None:
-            self.base_check = self.check(self.base)
-            self.base_status = self.bash("git status --porcelain").stdout
+    def worktree(self, strategy, variant, check):
         self.worktrees += 1
         n = self.worktrees
         branch = f"rig-wt-{n}"
@@ -548,10 +654,10 @@ class Bench:
                        f"mv {layer}/.git {wt}/.git && {reset}")
         sh("sync")
         context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
-        result = self.run.measure(command, self.root, self.env())
+        result = self.run.measure(command, self.root, self.env(variant=variant))
         result["ok"] = result["exit_code"] == 0
-        if first and result["ok"]:
-            result.update(self.correctness(wt, branch))
+        if check and result["ok"]:
+            result.update(self.correctness(wt, branch, variant))
         if strategy == "overlay":
             sudo("umount", str(wt), check=False)
         if strategy == "zfs-clone":
@@ -561,10 +667,10 @@ class Bench:
         self.bash(f"git worktree prune && git branch -D -q {branch}", cwd=self.main, check=False)
         return {**context, **result}
 
-    def correctness(self, wt, branch):
+    def correctness(self, wt, branch, variant):
         status = self.bash("git status --porcelain", cwd=wt, check=False).stdout
         head = self.bash("git rev-parse HEAD && git symbolic-ref --short HEAD", cwd=wt, check=False).stdout.split()
-        check = self.check(wt)
+        check = self.check(wt, variant)
         stale = self.bash(f"grep -rlFs -- {self.base} . | wc -l", cwd=wt, check=False).stdout.strip()
         head_ok = head == [self.commit, branch]
         extra = set(status.splitlines()) - set(self.base_status.splitlines())
@@ -577,16 +683,17 @@ class Bench:
                 "check_cpu_seconds": check["cpu_seconds"]}
 
 
-def probes():
+def probes(run):
     found = {"reflink": {}, "overlay": {}}
-    for fs in FILESYSTEMS:
-        probe = Path(f"/bench/{fs}/rig-probe")
+    for fs in run.args.fs or FILESYSTEMS:
+        probe = run.root(fs) / "probe"
+        dataset = f"{run.args.zfs_parent}/rig-probe"
         sudo("rm", "-rf", str(probe))
         for name in ("upper", "work", "merged"):
             (probe / name).mkdir(parents=True)
         if fs == "zfs":
-            sudo("zfs", "create", "-o", f"mountpoint={probe}/lower", f"{POOL}/rig-probe")
-            sudo("chown", "vagrant:vagrant", f"{probe}/lower")
+            sudo("zfs", "create", "-o", f"mountpoint={probe}/lower", dataset)
+            sudo("chown", f"{os.getuid()}:{os.getgid()}", f"{probe}/lower")
         else:
             (probe / "lower").mkdir()
         (probe / "lower" / "file").write_bytes(os.urandom(1 << 20))
@@ -600,17 +707,33 @@ def probes():
             sudo("umount", f"{probe}/merged")
         found["overlay"][fs] = mounted and (probe / "upper" / "new").exists()
         if fs == "zfs":
-            sudo("zfs", "destroy", f"{POOL}/rig-probe")
+            sudo("zfs", "destroy", dataset)
         sudo("rm", "-rf", str(probe))
     return found
 
 
-def prerequisites():
-    missing = [tool for tool in ("git", "docker", "psql", "pg_isready", "java", "eatmydata", "xvfb-run", "zfs",
-                                 "systemd-run") if not shutil.which(tool)]
+def mount_of(path):
+    while not path.exists():
+        path = path.parent
+    return output(["findmnt", "-n", "-o", "TARGET,FSTYPE", "-T", str(path)]).split()
+
+
+def prerequisites(args, items):
+    filesystems = args.fs or FILESYSTEMS
+    variants = {item["variant"] for item in items}
+    tools = ["git", "docker", "psql", "pg_isready", "java", "xvfb-run", "systemd-run"]
+    tools += ["eatmydata"] * ("eatmydata" in variants) + ["zfs"] * ("zfs" in filesystems)
+    missing = [tool for tool in tools if not shutil.which(tool)]
     missing += [f"/opt/node-{major}" for major in (20, 22, 24) if not Path(f"/opt/node-{major}/bin/node").exists()]
-    missing += [f"/bench/{fs} mount" for fs in FILESYSTEMS
-                if sh(["findmnt", "-n", f"/bench/{fs}"], check=False).returncode]
+    missing += [f"{tuning_file(variant)} for the {variant} variant" for variant in sorted(variants)
+                if variant in TUNING_VARIANTS and not tuning_file(variant).exists()]
+    for fs in filesystems:
+        root = Path(args.root.format(fs=fs))
+        target, fstype = (mount_of(root) + ["", ""])[:2]
+        if fstype != fs or target == "/":
+            missing.append(f"a {fs} data disk holding {root} (found {fstype or 'nothing'} at {target or '?'})")
+    if "zfs" in filesystems and sh(["zfs", "list", args.zfs_parent], check=False).returncode:
+        missing.append(f"ZFS dataset {args.zfs_parent}")
     if sh(["sudo", "-n", "true"], check=False).returncode:
         missing.append("passwordless sudo")
     if sh(["docker", "info"], check=False).returncode:
@@ -630,6 +753,26 @@ def quiet_apt():
         time.sleep(5)
     return {"timers_stopped": ["apt-daily.timer", "apt-daily-upgrade.timer"],
             "waited_for_apt_s": round(time.monotonic() - started, 1)}
+
+
+def filesystem_details(fs, root, zfs_parent):
+    target, source = output(["findmnt", "-n", "-o", "TARGET,SOURCE", "-T", str(root)]).split()[:2]
+    if fs == "ext4":
+        return output(["sudo", "-n", "tune2fs", "-l", source])
+    if fs == "xfs":
+        return output(["xfs_info", target])
+    return {"zpool": output(["zpool", "get", "-H", "-o", "property,value", "ashift,feature@block_cloning",
+                             zfs_parent.split("/")[0]]),
+            "zfs": output(["zfs", "get", "-H", "-o", "property,value", "recordsize,compression,atime,sync", zfs_parent])}
+
+
+def box_record():
+    return {
+        "modules": sorted(path.name for path in BOX_MODULES.glob("[0-9][0-9]-*")),
+        "checkout_commit": output(["git", "-C", str(TOURIKOS), "rev-parse", "HEAD"]),
+        "checkout_changes": output(["git", "-C", str(TOURIKOS), "status", "--porcelain"]),
+        "environment": env_lines("/etc/environment"),
+    }
 
 
 def environment(args, run_id, apt, found_probes):
@@ -655,10 +798,17 @@ def environment(args, run_id, apt, found_probes):
         "memory_kb": int(memory),
         "kernel": os.uname().release,
         "os": output(". /etc/os-release && echo $PRETTY_NAME"),
-        "mounts": {fs: output(["findmnt", "-no", "SOURCE,FSTYPE,OPTIONS", f"/bench/{fs}"]) for fs in FILESYSTEMS},
-        "xfs_info": output(["xfs_info", "/bench/xfs"]),
-        "zpool": output(["zpool", "get", "-H", "-o", "property,value", "ashift,feature@block_cloning", POOL]),
-        "zfs": output(["zfs", "get", "-H", "-o", "property,value", "recordsize,compression,atime,sync", POOL]),
+        "cpu_governor": sorted({Path(path).read_text().strip()
+                                for path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor")})
+        or "no cpufreq",
+        "cpu_driver": output("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver"),
+        "tmp": output(["findmnt", "-no", "SOURCE,FSTYPE,OPTIONS", "/tmp"]),
+        "mounts": {fs: output(["findmnt", "-no", "TARGET,SOURCE,FSTYPE,OPTIONS", "-T", str(Path(args.root.format(fs=fs)))])
+                   for fs in args.fs or FILESYSTEMS},
+        "filesystems": {fs: filesystem_details(fs, Path(args.root.format(fs=fs)), args.zfs_parent)
+                        for fs in args.fs or FILESYSTEMS},
+        "git_system_config": output(["git", "config", "--system", "--list", "--show-origin"]),
+        **({"box": box_record()} if args.box else {}),
         "tools": tools,
         "probes": found_probes,
         "mirrors": {repo: output(["git", "-C", f"{MIRRORS}/{repo}.git", "rev-parse", "HEAD"]) for repo in REPO_ORDER},
@@ -677,16 +827,18 @@ def copy_out(run):
 
 
 def measure_all(args, items, run_id):
-    prerequisites()
+    prerequisites(args, items)
+    for fs in args.fs or FILESYSTEMS:
+        sudo("install", "-d", "-o", str(os.getuid()), "-g", str(os.getgid()), args.root.format(fs=fs))
     ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-    run = Run(run_id, Cgroups())
+    run = Run(run_id, Cgroups(), args)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     started = time.monotonic()
     env_path = run.dir / "env.json"
     env = {}
     try:
         apt = quiet_apt()
-        found_probes = probes()
+        found_probes = probes(run)
         env = environment(args, run_id, apt, found_probes)
         env_path.write_text(json.dumps(env, indent=2) + "\n")
         run.progress(f"run {run_id}: {len(items)} planned measurements, probes {found_probes}")
@@ -705,7 +857,7 @@ def measure_all(args, items, run_id):
                         stderr = getattr(error, "stderr", None)
                         bench.record(item, 1, False, {"ok": False, "error": f"{error}{': ' + stderr if stderr else ''}"[-2000:]})
             finally:
-                run.progress(f"{repo} {fs}: disk used " + output(["df", "--output=target,used,avail", "-h", "/", f"/bench/{fs}"]).replace("\n", "; "))
+                run.progress(f"{repo} {fs}: disk used " + output(["df", "--output=target,used,avail", "-h", "/", str(run.root(fs))]).replace("\n", "; "))
                 bench.teardown()
                 if bench.postgres_peak:
                     run.write({"run": run_id, "repo": repo, "fs": fs, "task": "postgres", "strategy": None,
@@ -724,7 +876,7 @@ def measure_all(args, items, run_id):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Time the benchmark repos' tasks inside the test VM.")
+    parser = argparse.ArgumentParser(description="Time the benchmark repos' tasks on stock Ubuntu or a TourikOS box.")
     split = lambda text: text.split(",")
     parser.add_argument("--list", action="store_true", help="print the planned measurements and exit")
     parser.add_argument("--repo", type=split)
@@ -733,12 +885,20 @@ def main():
     parser.add_argument("--variant", type=split)
     parser.add_argument("--reps", type=int)
     parser.add_argument("--quick", action="store_true", help=f"{', '.join(QUICK_REPOS)} only, one rep, no warm-up")
+    parser.add_argument("--everywhere", action="store_true",
+                        help="every task and variant on every selected filesystem, the normal reps, the worktree check on every rep")
+    parser.add_argument("--box", action="store_true",
+                        help="start each command's environment from the box's /etc/environment, with the rig's HOME")
+    parser.add_argument("--root", default=ROOT, help="the folder for the rig's state; {fs} stands for the filesystem")
+    parser.add_argument("--zfs-parent", default=ZFS_PARENT, help="the ZFS dataset that holds the base worktrees' datasets")
     parser.add_argument("--rig-commit", help="the TourikOS commit, recorded in env.json (git can't read /vagrant)")
     args = parser.parse_args()
     for name, allowed in (("repo", REPO_ORDER), ("fs", FILESYSTEMS), ("task", TASKS), ("variant", VARIANTS)):
         unknown = set(getattr(args, name) or ()) - set(allowed)
         if unknown:
             parser.error(f"unknown --{name} {', '.join(sorted(unknown))}; choose from {', '.join(allowed)}")
+    if "{fs}" not in args.root and len(args.fs or FILESYSTEMS) > 1:
+        parser.error("a --root without {fs} needs exactly one --fs")
     items = plan(args)
     if args.list:
         print("\n".join(map(describe, items)))

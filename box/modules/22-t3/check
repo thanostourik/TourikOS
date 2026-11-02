@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+bin=$TOURIKOS_HOME/.local/bin
+runtime_file=$TOURIKOS_HOME/.t3/userdata/server-runtime.json
+
+service_runs_from_runtime() {
+  local exec_start
+  exec_start=$(user_systemctl show t3code.service -p ExecStart --value)
+  [[ $exec_start == *"path=$TOURIKOS_HOME/.t3/runtime/"* ]] || { echo "ExecStart: $exec_start"; return 1; }
+}
+
+runtime_port() {
+  as_user "$bin/t3" __ssh-helper runtime-port "$runtime_file"
+}
+
+port=
+for _ in {1..30}; do
+  if answer=$(runtime_port 2>/dev/null) && [[ $answer =~ ^[0-9]+\ ([0-9]+)$ ]]; then
+    port=${BASH_REMATCH[1]}
+    break
+  fi
+  sleep 1
+done
+
+assert_match "lingering is on" '^yes$' loginctl show-user "$TOURIKOS_USER" -p Linger --value
+assert_match "t3 --version" '^t3 v[0-9]+\.[0-9]+\.[0-9]+' as_user "$bin/t3" --version
+assert "every file under ~/.t3/runtime belongs to $TOURIKOS_USER" prints_nothing \
+  find "$TOURIKOS_HOME/.t3/runtime" ! -user "$TOURIKOS_USER"
+assert_match "t3code.service is enabled" '^enabled$' user_systemctl is-enabled t3code.service
+assert_match "t3code.service is active" '^active$' user_systemctl is-active t3code.service
+assert "t3code.service runs from ~/.t3/runtime/" service_runs_from_runtime
+assert_match "the desktop app's discovery finds the server" '^[0-9]+ [0-9]+$' runtime_port
+if [[ -n $port ]]; then
+  assert_match "the server answers on 127.0.0.1:$port" '^200$' \
+    curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/"
+else
+  _fail "the server answers" "runtime-port found no port"
+fi
+
+finish

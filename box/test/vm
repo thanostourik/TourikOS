@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VAGRANT_CWD=$(dirname "$(readlink -f "$0")")
+export VAGRANT_CWD
+VM_NAME=tourikos-box
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/tourikos-box.lock
+
+usage() {
+  cat >&2 <<USAGE
+Usage: box/test/vm <command>
+  create           create the VM, provision it to stock Ubuntu, and save the snapshot stock
+  reset            restore the snapshot stock and boot it
+  boot             boot the VM as it is
+  run <command>    run a command in the VM over ssh, without a terminal
+  ssh-config       print the ssh config that reaches the VM
+  halt             shut the VM down
+  status           show the VM's state and snapshots
+  destroy          delete the VM, its disks, and its snapshots
+  lock <command>   run a host command while holding the VM lock
+USAGE
+  exit 2
+}
+
+in_scope() {
+  local op=$1
+  shift
+  systemd-run --user --scope --quiet --collect --expand-environment=no \
+    --unit="tourikos-box-$op-$(date +%s%N)" "$@" 9>&-
+}
+
+timed() {
+  local label=$1 start=$SECONDS
+  shift
+  "$@"
+  echo "== $label: $((SECONDS - start)) s"
+}
+
+refuse_if_vboxsvc_in_session() {
+  local pid scope
+  for pid in $(pgrep -u "$(id -u)" -x VBoxSVC); do
+    scope=$(cut -d: -f3 "/proc/$pid/cgroup" 2>/dev/null) || continue
+    if [[ $scope == */t3code-* ]]; then
+      echo "VBoxSVC (pid $pid) runs inside an agent session: $scope" >&2
+      echo "A VM started now would join that session and die with it. Wait until that VBoxSVC exits." >&2
+      exit 1
+    fi
+  done
+}
+
+# A child of a lock holder inherits fd 9, and flock on that same open file succeeds at once.
+take_lock() {
+  if [[ /proc/self/fd/9 -ef $LOCK ]]; then
+    flock 9
+    return
+  fi
+  exec 9<>"$LOCK"
+  if ! flock -n 9; then
+    echo "box/test/vm: waiting for the VM lock, held by: $(cat "$LOCK.holder" 2>/dev/null)" >&2
+    if ! flock -w 3600 9; then
+      echo "box/test/vm: the VM lock is still held after 60 minutes" >&2
+      exit 1
+    fi
+  fi
+  echo "pid $$, $*, checkout $(dirname "$(dirname "$VAGRANT_CWD")"), since $(date -u +%FT%TZ)" >"$LOCK.holder"
+}
+
+create() {
+  refuse_if_vboxsvc_in_session
+  if [[ $(in_scope create VBoxManage list vms) == *"\"$VM_NAME\""* ]]; then
+    echo "A VirtualBox VM named $VM_NAME exists already. Use reset, or destroy it from the checkout that created it." >&2
+    exit 1
+  fi
+  timed "vagrant up" in_scope create vagrant up
+  timed "vagrant halt" in_scope create vagrant halt
+  timed "vagrant snapshot save stock" in_scope create vagrant snapshot save stock
+}
+
+case ${1:-} in
+  create)
+    take_lock create
+    create
+    ;;
+  reset)
+    take_lock reset
+    refuse_if_vboxsvc_in_session
+    timed "vagrant snapshot restore stock" in_scope reset vagrant snapshot restore --no-provision stock
+    ;;
+  boot)
+    take_lock boot
+    refuse_if_vboxsvc_in_session
+    timed "vagrant up" in_scope boot vagrant up --no-provision
+    ;;
+  run)
+    [[ $# -ge 2 ]] || usage
+    shift
+    take_lock run "$*"
+    in_scope run vagrant ssh --no-tty -c "$*"
+    ;;
+  ssh-config) in_scope ssh-config vagrant ssh-config ;;
+  halt)
+    take_lock halt
+    timed "vagrant halt" in_scope halt vagrant halt
+    ;;
+  status)
+    in_scope status vagrant status
+    in_scope status vagrant snapshot list
+    ;;
+  destroy)
+    take_lock destroy
+    in_scope destroy vagrant destroy -f
+    ;;
+  lock)
+    [[ $# -ge 2 ]] || usage
+    shift
+    take_lock lock "$*"
+    exec "$@"
+    ;;
+  *) usage ;;
+esac

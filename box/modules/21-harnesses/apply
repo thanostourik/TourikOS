@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+CLAUDE_VERSION=2.1.314
+CODEX_VERSION=0.166.0
+
+bin=$TOURIKOS_HOME/.local/bin
+
+if ! as_user "$bin/claude" --version >/dev/null 2>&1; then
+  as_user bash -c "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s $CLAUDE_VERSION" >&2
+  as_user "$bin/claude" --version >/dev/null || die "the Claude Code installer left no working $bin/claude"
+  changed "installed Claude Code $CLAUDE_VERSION"
+fi
+
+if ! as_user "$bin/codex" --version >/dev/null 2>&1; then
+  as_user env CODEX_NON_INTERACTIVE=1 bash -c \
+    "set -o pipefail; curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release $CODEX_VERSION" >&2
+  as_user "$bin/codex" --version >/dev/null || die "the Codex installer left no working $bin/codex"
+  changed "installed Codex $CODEX_VERSION"
+fi
+
+for tool in claude codex; do
+  ensure_file "/usr/local/bin/$tool" 755 root <<WRAPPER
+#!/bin/sh
+export PATH="$bin:\$PATH"
+exec "$bin/$tool" "\$@"
+WRAPPER
+done
+
+ensure_packages bubblewrap
+
+ensure_instructions

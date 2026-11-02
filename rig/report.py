@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 import statistics
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+from claims import CHANGES
 
 REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
@@ -17,6 +21,15 @@ NOISY_SHARE = 0.25
 NOISY_SECONDS = 0.05
 COMPARE_SHARE = 0.20
 MB = 1 << 20
+STAND_IN = "monorepo"
+COST_ORDER = ("plain", "reflink", "zfs-clone", "overlay")
+HALF = 0.5
+NO_LOSS = 1.25
+NOISE_FLOOR = 0.05
+CLEAR_GAIN = 0.90
+BIG_LOSS = 1.25
+STAND_IN_WEIGHT = 5
+TASK_ORDER = (*BASELINE_TASKS, "worktree")
 
 
 def load(run_dir: Path):
@@ -270,8 +283,489 @@ def write(run_dir: Path):
     (run_dir / "report.md").write_text(report(rows, env))
 
 
+def load_run(spec):
+    found, env = {}, None
+    for folder in spec.split(","):
+        rows, folder_env = load(Path(folder))
+        found.update(cells(rows))
+        env = env or folder_env
+    return {"label": " + ".join(Path(folder).name for folder in spec.split(",")), "cells": found, "env": env}
+
+
+def holds(results):
+    return sum(bool(result) for result in results) >= min(len(results), 2)
+
+
+def passed(cell):
+    return cell is not None and "median" in cell and not cell["failed_reps"]
+
+
+def span(cell, measure="seconds"):
+    if not passed(cell):
+        return None
+    values = [row["check_seconds" if measure == "check" else "seconds"] for row in cell["rows"]
+              if row.get("ok") and (measure != "check" or "check_seconds" in row)]
+    return {"median": statistics.median(values), "min": min(values), "max": max(values)} if values else None
+
+
+def beats(a, b):
+    return a is not None and b is not None and a["max"] < b["min"]
+
+
+def span_text(found):
+    if found is None:
+        return "no time"
+    return f"{seconds(found['median'])} ({seconds(found['min'])} to {seconds(found['max'])})"
+
+
+def row_correct(row):
+    extra = set((row.get("git_status") or "").splitlines()) - set((row.get("base_git_status") or "").splitlines())
+    return row["check_ok"] and not extra and row.get("head_ok", True)
+
+
+def correct(cell):
+    checked = [row for row in cell["rows"] if "check_ok" in row] if passed(cell) else []
+    return bool(checked) and all(map(row_correct, checked))
+
+
+def first_result(cell):
+    ok = [row for row in cell["rows"] if row.get("ok")] if passed(cell) else []
+    checked = [row for row in ok if "check_seconds" in row]
+    if not checked:
+        return None
+    if len(checked) == len(ok):
+        return statistics.median(row["seconds"] + row["check_seconds"] for row in checked)
+    return cell["median"] + statistics.median(row["check_seconds"] for row in checked)
+
+
+def worktree_cell(run, repo, fs, strategy, variant="stock"):
+    return run["cells"].get((repo, fs, "worktree", strategy, variant))
+
+
+def reference_ok(cell, strategy):
+    # plain is the reference strategy, so it must be correct; another one's stock cell may not be, like overlay on monorepo
+    return passed(cell) and (strategy != "plain" or correct(cell))
+
+
+def outcome(reference, candidate, strategy, measure="seconds"):
+    if reference is None or candidate is None:
+        return "missing"
+    if not reference_ok(reference, strategy):
+        return "bad reference"
+    if not passed(candidate):
+        return "fails"
+    if strategy and not correct(reference) and measure != "correct":
+        # times don't count against an incorrect stock worktree, and the candidate is no less correct
+        return "even"
+    if strategy and not correct(candidate):
+        return "not correct"
+    if measure == "correct":
+        return "beats" if not correct(reference) else "even"
+    mine, base = span(candidate, measure), span(reference, measure)
+    return "beats" if beats(mine, base) else "slower" if beats(base, mine) else "even"
+
+
+def judge(pairs, strategy, measure="seconds"):
+    found = [outcome(reference, candidate, strategy, measure) for reference, candidate in pairs]
+    if "fails" in found or "not correct" in found:
+        return "fails", found
+    if "bad reference" in found or "missing" in found:
+        return "incomplete", found
+    if holds([result == "slower" for result in found]):
+        return "slower", found
+    return ("beats" if holds([result == "beats" for result in found]) else "even"), found
+
+
+def cell_name(task, strategy, measure="seconds"):
+    return task + (f" {strategy}" if strategy else "") + (", first check" if measure == "check" else "")
+
+
+def plain_wrong(judged, fs):
+    repos = [repo for repo in REPO_ORDER if any(worktree_cell(run, repo, fs, "plain") for run in judged)]
+    return [f"`{repo}` in run {n}" for n, run in enumerate(judged, 1) for repo in repos
+            if not reference_ok(worktree_cell(run, repo, fs, "plain"), "plain")]
+
+
+def worktree_winner(runs, fs, judged=None):
+    judged = judged or runs
+    repos = [repo for repo in REPO_ORDER if any(worktree_cell(run, repo, fs, "plain") for run in judged)]
+    wrong = plain_wrong(judged, fs)
+    if wrong:
+        return None, [f"plain isn't correct on {', '.join(wrong)}: fix the rig or the repo profile first (rule 1)"]
+    notes = []
+    if STAND_IN not in repos:
+        return None, notes + [f"no `{STAND_IN}` worktree cells, so rule 2 has no metric"]
+    candidates = []
+    for strategy in STRATEGIES[1:]:
+        found = [(n, repo, worktree_cell(run, repo, fs, "plain"), worktree_cell(run, repo, fs, strategy))
+                 for n, run in enumerate(judged, 1) for repo in repos]
+        if all(cell is None for *_, cell in found):
+            continue
+        if any(cell and "skipped" in cell for *_, cell in found):
+            notes.append(f"{strategy}: n/a, its probe failed")
+            continue
+        wrong = [f"`{repo}` in run {n}" for n, repo, plain, cell in found
+                 if outcome(plain, cell, "plain") in ("missing", "fails", "not correct")]
+        if wrong:
+            notes.append(f"{strategy}: not correct on {', '.join(wrong)} (rule 1)")
+            continue
+        pairs = [(worktree_cell(run, STAND_IN, fs, strategy), worktree_cell(run, STAND_IN, fs, "plain")) for run in runs]
+        if not holds([passed(plain) and mine["median"] <= HALF * plain["median"] and beats(span(mine), span(plain))
+                      for mine, plain in pairs]):
+            medians = ", ".join(f"{seconds(mine['median'])} s against {seconds(plain['median'])} s" if passed(plain)
+                                else "plain failed" for mine, plain in pairs)
+            notes.append(f"{strategy}: doesn't beat plain clearly on `{STAND_IN}`: {medians} (rule 3)")
+            continue
+        losses = []
+        for run in runs:
+            times = [(repo, first_result(worktree_cell(run, repo, fs, strategy)),
+                      first_result(worktree_cell(run, repo, fs, "plain"))) for repo in repos]
+            losses.append([f"`{repo}` {seconds(mine)} s against {seconds(plain)} s" for repo, mine, plain in times
+                           if mine is not None and plain is not None and mine > NO_LOSS * plain])
+        if not holds([not lost for lost in losses]):
+            notes.append(f"{strategy}: time to first result over 25% above plain's: "
+                         f"{'; '.join(f'run {n} ' + (', '.join(lost) or 'none') for n, lost in enumerate(losses, 1))} (rule 4)")
+            continue
+        candidates.append(strategy)
+    if not candidates:
+        return "plain", notes + ["no candidate passes rules 1 to 4, so plain wins (rule 5)"]
+    candidates.sort(key=lambda strategy: sum(worktree_cell(run, STAND_IN, fs, strategy)["median"] for run in runs))
+    fastest = candidates[0]
+    tied = [strategy for strategy in candidates
+            if not holds([beats(span(worktree_cell(run, STAND_IN, fs, fastest)), span(worktree_cell(run, STAND_IN, fs, strategy)))
+                          for run in runs])]
+    winner = min(tied, key=COST_ORDER.index)
+    notes.append(f"past rules 1 to 4: {', '.join(candidates)}; fastest {fastest}; tied with it: {', '.join(tied)}; "
+                 f"the cheapest of those wins: {winner} (rule 5)")
+    return winner, notes
+
+
+def stale_text(runs, fs, strategy):
+    found = []
+    for repo in REPO_ORDER:
+        counts = [row.get("stale_paths", 0) for run in runs for row in (worktree_cell(run, repo, fs, strategy) or {}).get("rows", [])
+                  if "check_ok" in row]
+        if counts:
+            found.append(f"`{repo}` {max(counts)}")
+    return ", ".join(found) or "none measured"
+
+
+def failing_cells(runs, fs):
+    return sorted({f"`{key[0]}` {key[2]}" for run in runs for key, cell in run["cells"].items()
+                   if key[1] == fs and key[2] != "worktree" and key[4] == "stock"
+                   and (cell.get("failed") or cell.get("failed_reps"))})
+
+
+def score_cells(run, fs, winners):
+    pairs = [(f"`{repo}` {task}", cell, run["cells"].get((repo, "ext4", task, strategy, variant)), 1, task != "install-cold")
+             for (repo, cell_fs, task, strategy, variant), cell in run["cells"].items()
+             if cell_fs == fs and variant == "stock" and task != "worktree"]
+    if winners.get(fs) and winners.get("ext4"):
+        pairs.append((f"`{STAND_IN}` worktree, {winners[fs]} against ext4's {winners['ext4']}",
+                      worktree_cell(run, STAND_IN, fs, winners[fs]), worktree_cell(run, STAND_IN, "ext4", winners["ext4"]),
+                      STAND_IN_WEIGHT, True))
+    return {name: (cell, base, weight, scored) for name, cell, base, weight, scored in pairs
+            if passed(cell) and passed(base) and not (cell["median"] < NOISE_FLOOR and base["median"] < NOISE_FLOOR)}
+
+
+def score(run, fs, winners):
+    scored = [(cell, base, weight) for cell, base, weight, counts in score_cells(run, fs, winners).values() if counts]
+    if not scored:
+        return None
+    return math.exp(sum(weight * math.log(cell["median"] / base["median"]) for cell, base, weight in scored)
+                    / sum(weight for _, _, weight in scored))
+
+
+def big_losses(runs, fs, winners):
+    per_run = [score_cells(run, fs, winners) for run in runs]
+    found = []
+    for name in sorted({name for found_cells in per_run for name in found_cells}):
+        pairs = [found_cells.get(name) for found_cells in per_run]
+        if holds([pair and beats(span(pair[1]), span(pair[0])) and pair[0]["median"] > BIG_LOSS * pair[1]["median"]
+                  for pair in pairs]):
+            found.append(f"{name}: " + ", ".join(f"{seconds(pair[0]['median'])} s against {seconds(pair[1]['median'])} s"
+                                                 if pair else "missing" for pair in pairs))
+    return found
+
+
+def filesystems_in(runs):
+    return [fs for fs in FILESYSTEMS if any(key[1] == fs for run in runs for key in run["cells"])]
+
+
+def choose_filesystem(runs, judged=None):
+    judged = judged or runs
+    winners = {fs: worktree_winner(runs, fs, judged)[0] for fs in filesystems_in(judged)}
+    if "ext4" not in winners or any(plain_wrong(judged, fs) for fs in winners) or failing_cells(judged, "ext4"):
+        return None, winners
+    passing = []
+    for fs in ("xfs", "zfs"):
+        scores = [score(run, fs, winners) for run in runs]
+        if (fs in winners and not failing_cells(judged, fs) and None not in scores
+                and holds([value <= CLEAR_GAIN for value in scores]) and not big_losses(runs, fs, winners)):
+            passing.append(fs)
+    if len(passing) == 2:
+        zfs_lower = holds([score(run, "zfs", winners) < score(run, "xfs", winners) for run in runs])
+        return ("zfs" if zfs_lower else "xfs"), winners
+    return (passing[0] if passing else "ext4"), winners
+
+
+def round_up(value):
+    power = 10 ** math.floor(math.log10(value))
+    return next(step * power for step in (1, 2, 5, 10) if step * power > value)
+
+
+def worktree_section(runs, fs):
+    winner, notes = worktree_winner(runs, fs)
+    per_run = [worktree_winner([run], fs, runs)[0] for run in runs]
+    lines = [f"### {fs}", *[f"- {note}" for note in notes], f"- Winner: **{winner}**. Each run alone: {', '.join(map(str, per_run))}."]
+    if winner:
+        readies = [span(worktree_cell(run, STAND_IN, fs, winner)) for run in runs]
+        lines.append(f"- `{STAND_IN}` ready time of {winner}: "
+                     + "; ".join(f"run {n} {span_text(ready)}" for n, ready in enumerate(readies, 1)))
+        lines.append(f"- Stale paths of {winner} (rule 7): {stale_text(runs, fs, winner)}.")
+    disagree = len(runs) == 2 and len(set(per_run)) > 1
+    if disagree:
+        lines.append("- **The two runs disagree on this winner: a third run follows.**")
+    return winner, disagree, "\n".join(lines)
+
+
+def target_text(runs, fs, strategy):
+    readies = [span(worktree_cell(run, STAND_IN, fs, strategy)) for run in runs]
+    if None in readies:
+        return f"no target: a `{STAND_IN}` {strategy} cell on {fs} is missing or failed"
+    largest = max(ready["median"] for ready in readies)
+    return (f"worktree target < {round_up(largest):g} s: {strategy}'s `{STAND_IN}` ready median on {fs}, "
+            f"the larger run's {seconds(largest)} s, rounded up")
+
+
+def runs_text(runs):
+    return "\n".join(f"- Run {n}: {run['label']}" for n, run in enumerate(runs, 1))
+
+
+def verdict_filesystem(runs):
+    sections = [f"# Verdict: filesystem and worktree strategy", runs_text(runs),
+                "## Worktree winner per filesystem (decisions plan, section 1, rules 1 to 5 and 7)"]
+    disagreements = []
+    for fs in filesystems_in(runs):
+        _, disagree, text = worktree_section(runs, fs)
+        sections.append(text)
+        if disagree:
+            disagreements.append(f"the {fs} worktree winner")
+    chosen, winners = choose_filesystem(runs)
+    rows = []
+    for fs in filesystems_in(runs):
+        scores = [score(run, fs, winners) for run in runs]
+        failing = failing_cells(runs, fs)
+        losses = big_losses(runs, fs, winners) if fs != "ext4" else []
+        cells_scored = max(len(score_cells(run, fs, winners)) for run in runs)
+        rows.append([fs, winners.get(fs), ", ".join(failing) or "none",
+                     *[f"{value:.3f}" if value is not None else "n/a" for value in scores], cells_scored,
+                     "; ".join(losses) or "none"])
+    sections += ["## Filesystems (rules 1 to 6)",
+                 "Score: geometric mean of each cell's median over ext4's, cold installs and cells where both medians are "
+                 f"under {NOISE_FLOOR * 1000:.0f} ms left out, the `{STAND_IN}` worktree cell counted {STAND_IN_WEIGHT} times. "
+                 f"A filesystem replaces ext4 only with no failing task cell, a score of at most {CLEAR_GAIN:.2f}, and no "
+                 "big loss (ext4 beats it and its median is over 25% above ext4's), in both runs.",
+                 table(["Filesystem", "Worktree winner", "Failing task cells (rule 1)",
+                        *[f"Score, run {n}" for n in range(1, len(runs) + 1)], "Cells compared", "Big losses (rule 4)"], rows)]
+    if "ext4" not in winners:
+        sections.append("**The runs hold no ext4 cells**, so no filesystem is chosen: ext4 is the reference (rule 1).")
+    if failing_cells(runs, "ext4"):
+        sections.append("**ext4, the reference, has failing task cells**, so no filesystem is chosen. "
+                        "Rerun them (rule 1) before deciding.")
+    if any(plain_wrong(runs, fs) for fs in winners):
+        sections.append("**Plain isn't correct on a filesystem**, so no filesystem is chosen. "
+                        "Fix the rig or the repo profile first (rule 1).")
+    per_run = [choose_filesystem([run], runs)[0] or "incomplete" for run in runs]
+    if len(runs) == 2 and len(set(per_run)) > 1:
+        disagreements.append("the filesystem")
+    sections += ["## Decision", "\n".join([
+        f"- Filesystem: **{chosen or 'incomplete'}**. Each run alone: {', '.join(per_run)}.",
+        f"- Worktree pick (rule 3): **{winners[chosen]}**, {chosen}'s winner." if chosen
+        else "- Worktree pick (rule 3): none, since no filesystem is chosen.",
+        f"- {target_text(runs, chosen, winners[chosen]) if winners.get(chosen) else 'no target'}.",
+        f"- Third run: {'**needed**, the runs disagree on ' + ' and '.join(disagreements) if disagreements else 'not needed'}."])]
+    return "\n\n".join(sections) + "\n"
+
+
+def stale(cell):
+    return max((row.get("stale_paths", 0) for row in cell.get("rows", []) if "check_ok" in row), default=0)
+
+
+def correctness(cell):
+    return "failed" if not passed(cell) else "correct" if correct(cell) else "not correct"
+
+
+def claim_text(stock, mine, measure):
+    if stock is None or mine is None:
+        return "missing"
+    if measure == "correct":
+        return f"{correctness(mine)}; stock {correctness(stock)}"
+    text = f"{span_text(span(mine, measure))} against stock {span_text(span(stock, measure))}"
+    return text + (f", {stale(mine)} stale" if measure == "check" else "")
+
+
+def claim_rows(runs, fs, change):
+    rows = []
+    for claim in change["claims"]:
+        if claim["fs"] not in (None, fs):
+            continue
+        key, measure = (claim["repo"], fs, claim["task"], claim["strategy"]), claim["measure"]
+        pairs = [(run["cells"].get((*key, "stock")), run["cells"].get((*key, change["variant"]))) for run in runs]
+        result, found = judge(pairs, claim["strategy"], measure)
+        verdict = {"beats": "holds", "incomplete": "incomplete"}.get(result, "fails")
+        if measure == "check" and any(mine and stale(mine) for stock, mine in pairs if reference_ok(stock, claim["strategy"])):
+            verdict = "fails"
+        elif result == "even" and measure != "correct" and len(runs) == 2 and "beats" in found:
+            verdict = "runs disagree"
+        rows.append([cell_name(claim["task"], claim["strategy"], measure), f"`{claim['repo']}`",
+                     measure.replace("seconds", "beats").replace("check", "beats, 0 stale"),
+                     *[claim_text(stock, mine, measure) for stock, mine in pairs], verdict])
+    return rows
+
+
+def loss_text(result, stock, mine, measure):
+    if result == "slower":
+        return f"slower: {span_text(span(mine, measure))} against stock {span_text(span(stock, measure))}"
+    return {"bad reference": "stock failed or is not correct", "beats": "no slower", "even": "no slower"}.get(result, result)
+
+
+def losses(runs, fs, change):
+    variant = change["variant"]
+    skip = change.get("skip_slower_on", {}).get(fs, [])
+    keys = sorted({key[:4] for run in runs for key, cell in run["cells"].items()
+                   if key[1] == fs and key[4] == variant and "skipped" not in cell and (key[2], key[3], key[0]) not in skip},
+                  key=lambda key: (TASK_ORDER.index(key[2]), REPO_ORDER.index(key[0]), str(key[3])))
+    slower, one_run, incomplete = [], [], []
+    for repo, _, task, strategy in keys:
+        for measure in ("seconds", "check") if task == "worktree" else ("seconds",):
+            pairs = [(run["cells"].get((repo, fs, task, strategy, "stock")), run["cells"].get((repo, fs, task, strategy, variant)))
+                     for run in runs]
+            result, found = judge(pairs, strategy, measure)
+            line = f"`{repo}` {cell_name(task, strategy, measure)}: " + "; ".join(
+                f"run {n} {loss_text(each, stock, mine, measure)}" for n, (each, (stock, mine)) in enumerate(zip(found, pairs), 1))
+            if result in ("fails", "slower"):
+                slower.append(line)
+            elif result == "incomplete":
+                incomplete.append(line)
+            elif "slower" in found:
+                one_run.append(line)
+    return slower, one_run, incomplete
+
+
+def change_verdict(runs, fs, name, change):
+    rows = claim_rows(runs, fs, change)
+    slower, one_run, incomplete = losses(runs, fs, change)
+    verdicts = {row[-1] for row in rows}
+    if slower:
+        verdict = "drop: a cell gets slower or fails (rule 2.2)"
+    elif "fails" in verdicts:
+        verdict = "drop: a claim fails (rule 2.1)"
+    elif "incomplete" in verdicts or incomplete or not rows:
+        verdict = "incomplete: a cell is missing, or its stock run failed or is not correct"
+    elif "runs disagree" in verdicts:
+        verdict = "third run needed: the runs disagree on a claim"
+    else:
+        verdict = "keep: hand to Phase 2" if change.get("phase") == 2 else "keep"
+    text = [f"## {name} (variant `{change['variant']}`): {verdict}",
+            table(["Claimed cell", "Repo", "Claim", *[f"Run {n}" for n in range(1, len(runs) + 1)], "Claim verdict"], rows),
+            "Slower or failing cells (rule 2.2): " + ("; ".join(slower) if slower else "none") + ".",
+            "Slower in one run only, so no slower: " + ("; ".join(one_run) if one_run else "none") + "."]
+    if incomplete:
+        text.append("A cell is missing, or a stock run failed or is not correct, so incomplete: " + "; ".join(incomplete) + ".")
+    return verdict, "\n\n".join(text)
+
+
+def only_filesystem(runs, fs):
+    found = filesystems_in(runs)
+    if fs:
+        return fs
+    if len(found) != 1:
+        sys.exit(f"the runs hold {', '.join(found) or 'no filesystem'}: name one with --fs")
+    return found[0]
+
+
+def verdict_changes(runs, fs):
+    fs = only_filesystem(runs, fs)
+    sections = [f"# Verdict: tuning changes on {fs}", runs_text(runs)]
+    summary, details = [], []
+    for name, change in CHANGES.items():
+        verdict, text = change_verdict(runs, fs, name, change)
+        summary.append([name, f"`{change['variant']}`", verdict])
+        details.append(text)
+    return "\n\n".join([*sections, table(["Change", "Variant", "Verdict"], summary), *details]) + "\n"
+
+
+def verdict_box(stock_runs, box_runs, fs):
+    if len(stock_runs) != len(box_runs):
+        sys.exit("give as many stock runs as box runs: box run N is compared with stock run N")
+    fs = only_filesystem(box_runs, fs)
+    modules = box_runs[0]["env"].get("box", {}).get("modules", [])
+    tuned = defaultdict(list)
+    for name, change in CHANGES.items():
+        for claim in change["claims"]:
+            if name in modules and claim["fs"] in (None, fs) and claim["strategy"] in (None, "plain"):
+                tuned[(claim["repo"], claim["task"], claim["strategy"], claim["measure"])].append(name)
+    keys = sorted({(key[0], key[2], key[3]) for run in stock_runs + box_runs for key in run["cells"]
+                   if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain")} | {key[:3] for key in tuned},
+                  key=lambda key: (TASK_ORDER.index(key[1]), REPO_ORDER.index(key[0])))
+    rows, problems = [], []
+    for repo, task, strategy in keys:
+        for measure in ("seconds", "check") if task == "worktree" else ("seconds",):
+            pairs = [(stock["cells"].get((repo, fs, task, strategy, "stock")), box["cells"].get((repo, fs, task, strategy, "stock")))
+                     for stock, box in zip(stock_runs, box_runs)]
+            result, _ = judge(pairs, strategy, measure)
+            verdict = {"beats": "beats", "even": "no slower", "slower": "slower", "fails": "slower",
+                       "incomplete": "incomplete: a cell is missing, or stock failed or is not correct"}[result]
+            claimed_by = tuned.get((repo, task, strategy, measure), [])
+            name = cell_name(task, strategy, measure)
+            if verdict not in ("beats", "no slower") or claimed_by and verdict != "beats":
+                problems.append(f"`{repo}` {name}: {verdict}")
+            rows.append([name, f"`{repo}`", *[span_text(span(stock, measure)) for stock, _ in pairs],
+                         *[span_text(span(box, measure)) for _, box in pairs], ", ".join(claimed_by), verdict])
+    n = range(1, len(box_runs) + 1)
+    winner, disagree, worktree_text_ = worktree_section(box_runs, fs)
+    sections = [f"# Verdict: the box against stock on {fs}", "Stock runs:", runs_text(stock_runs), "Box runs:",
+                runs_text(box_runs), f"Box modules: {', '.join(modules) or 'none recorded'}.",
+                "## Step 8's rig table",
+                table(["Task", "Repo", *[f"Stock, run {i}" for i in n], *[f"Box, run {i}" for i in n], "Tuned by", "Verdict"], rows),
+                "D1 " + ("holds: no cell is slower, and every tuned cell beats stock." if not problems
+                         else "fails on: " + "; ".join(problems) + "."),
+                "## Worktree strategy on the box (rule 3)", worktree_text_]
+    if winner:
+        sections.append(f"- {target_text(box_runs, fs, winner)}.")
+    return "\n\n".join(sections) + "\n"
+
+
+def verdict_main(argv):
+    parser = argparse.ArgumentParser(prog="report.py verdict", description="Apply the speed-tuning plan's rules to two or "
+                                     "three runs. A run is a folder, or folders joined by commas: a later folder's cells "
+                                     "replace an earlier one's, so a rerun's result stands.")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    filesystem = modes.add_parser("filesystem", help="stage 1a: the filesystem and each filesystem's worktree winner")
+    filesystem.add_argument("runs", nargs="+")
+    changes = modes.add_parser("changes", help="stage 1b: keep or drop each tuning change")
+    changes.add_argument("runs", nargs="+")
+    changes.add_argument("--fs")
+    box = modes.add_parser("box", help="stage 3 against stage 1b: step 8's rig table and the box's worktree winner")
+    box.add_argument("--stock", nargs="+", required=True)
+    box.add_argument("--box", nargs="+", required=True)
+    box.add_argument("--fs")
+    args = parser.parse_args(argv)
+    if args.mode == "filesystem":
+        print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
+    elif args.mode == "changes":
+        print(verdict_changes([load_run(spec) for spec in args.runs], args.fs), end="")
+    else:
+        print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Summarize a rig run, or compare two runs.")
+    if sys.argv[1:2] == ["verdict"]:
+        verdict_main(sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(description="Summarize a rig run, or compare two runs, or apply the rules: "
+                                     "report.py verdict --help.")
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--compare", type=Path, help="another run folder to compare against")
     args = parser.parse_args()

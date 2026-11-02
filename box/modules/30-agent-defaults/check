@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+NO_EDITOR=/usr/local/bin/tourikos-no-editor
+EXPECTED=(PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 DEBIAN_FRONTEND=noninteractive PIP_NO_INPUT=1
+  NO_COLOR=1 EDITOR=$NO_EDITOR VISUAL=$NO_EDITOR GIT_EDITOR=$NO_EDITOR GIT_MERGE_AUTOEDIT=no
+  GH_PROMPT_DISABLED=1)
+
+output_is() {
+  local wanted=$1 got
+  shift
+  got=$("$@")
+  [[ $got == "$wanted" ]] || { printf 'wanted %s, got %s\n' "$wanted" "$got"; return 1; }
+}
+
+at_least() {
+  local wanted=$1 got
+  shift
+  got=$("$@")
+  [[ $got =~ ^[0-9]+$ && $got -ge $wanted ]] || { printf 'wanted at least %s, got %s\n' "$wanted" "$got"; return 1; }
+}
+
+outputs_have() {
+  local skipped=$1 output pair missing=()
+  shift
+  output=$("$@")
+  for pair in "${EXPECTED[@]}"; do
+    if [[ $pair != "$skipped="* && $'\n'$output$'\n' != *$'\n'"$pair"$'\n'* ]]; then
+      missing+=("$pair")
+    fi
+  done
+  [[ ${#missing[@]} -eq 0 ]] || { printf 'missing: %s\n' "${missing[*]}"; return 1; }
+}
+
+agent_exits() {
+  local wanted=$1 regex=$2 output status=0
+  shift 2
+  output=$(run_as_agent "$@" 2>&1) || status=$?
+  case $wanted in
+    0) [[ $status -eq 0 ]] ;;
+    fail) [[ $status -ne 0 && $status -ne 124 ]] ;;
+    not-waiting) [[ $status -ne 124 ]] ;;
+    waits) [[ $status -eq 124 ]] ;;
+    *) [[ $status -eq $wanted ]] ;;
+  esac || { printf '%s\n(exit %s, wanted: %s)\n' "$output" "$status" "$wanted"; return 1; }
+  [[ -z $regex || $output =~ $regex ]] || { printf '%s\n(no match for %s)\n' "$output" "$regex"; return 1; }
+}
+
+repo_is_clean() {
+  [[ -z $(as_user git -C "$1" status --porcelain) && ! -e $1/.git/rebase-merge ]]
+}
+
+history_is() {
+  output_is "$2" as_user git -C "$1" rev-parse HEAD
+}
+
+limit_of_pid() {
+  awk '/^Max open files/ { print $4 }' "/proc/$1/limits"
+}
+
+environment_of_pid() {
+  tr '\0' '\n' <"/proc/$1/environ"
+}
+
+t3_pid() {
+  systemctl is-active --quiet "user@$TOURIKOS_UID.service" &&
+    as_user systemctl --user is-active --quiet t3code.service &&
+    as_user systemctl --user show -p MainPID --value t3code.service
+}
+
+workdir=$(user_tmpdir)
+base=$workdir/base
+
+fresh_repo() {
+  local copy
+  copy=$(as_user mktemp -d -p "$workdir" repo.XXXXXX)
+  as_user cp -a "$base/." "$copy"
+  echo "$copy"
+}
+
+as_user bash -c '
+  set -e
+  git init -q -b main "$1"
+  cd "$1"
+  git config user.name tourikos-check
+  git config user.email check@localhost
+  for i in $(seq 1 200); do git commit -q --allow-empty -m "c$i"; done
+  for side in a b; do
+    git checkout -q -b "side-$side" HEAD~1
+    echo "$side" >"side-$side.txt"
+    git add "side-$side.txt"
+    git commit -q -m "side $side"
+    git checkout -q main
+  done
+' bash "$base"
+
+port_file=$(mktemp)
+python3 -I "$MODULE_DIR/http401.py" >"$port_file" &
+server=$!
+trap '_remove_user_tmpdirs; kill "$server" 2>/dev/null || true' EXIT
+for _ in {1..100}; do
+  if [[ -s $port_file ]]; then break; fi
+  sleep 0.1
+done
+port=$(head -n 1 "$port_file")
+rm -f "$port_file"
+[[ $port =~ ^[0-9]+$ ]] || die "the 401 server didn't start"
+
+assert 'passwd shell is /bin/bash' output_is /bin/bash bash -c "getent passwd $TOURIKOS_USER | cut -d: -f7"
+assert 'the user manager gives T3 SHELL=/bin/bash' output_is /bin/bash in_user_manager printenv SHELL
+assert_match 'the shell a harness starts with $SHELL -lc is bash' '^[0-9]' \
+  in_user_manager bash -c 'exec "$SHELL" -lc "echo \$BASH_VERSION"'
+if [[ -x $TOURIKOS_HOME/.local/bin/codex ]]; then
+  codex_home=$(user_tmpdir)
+  assert_match 'Codex reports bash as the shell' '<shell>bash</shell>' codex_prompt "$codex_home"
+else
+  skip 'Codex reports bash as the shell' 'needs 21-harnesses'
+fi
+
+assert 'T3 and its commands get all eleven variables' outputs_have '' in_user_manager printenv
+assert 'an SSH login gets all eleven variables' outputs_have '' su -l "$TOURIKOS_USER" -c printenv
+assert 'a command with a terminal gets all eleven variables' outputs_have '' run_as_agent pty printenv
+assert 'a command without a terminal gets all but Claude Code GIT_EDITOR' outputs_have GIT_EDITOR \
+  run_as_agent notty printenv
+if t3_pid >/dev/null; then
+  assert 'the running T3 service has all eleven variables' outputs_have '' environment_of_pid "$(t3_pid)"
+else
+  skip 'the running T3 service has all eleven variables' 'needs 22-t3'
+fi
+if [[ -x $TOURIKOS_HOME/.local/bin/claude ]]; then
+  claude_home=$(user_tmpdir)
+  probe_output=$(claude_probe "$claude_home" 'printenv; tty; ulimit -Sn' "$claude_home/requests.jsonl")
+  assert 'Claude Code itself gets all but its own GIT_EDITOR' outputs_have GIT_EDITOR printf '%s\n' "$probe_output"
+  assert_match 'Claude Code runs commands without a terminal' $'(^|\n)not a tty(\n|$)' printf '%s\n' "$probe_output"
+  assert 'Claude Code runs commands with at least 65536 open files' at_least 65536 tail -n 1 <<<"$probe_output"
+else
+  skip 'the real Claude Code gets the variables' 'needs 21-harnesses'
+fi
+
+repo=$(fresh_repo)
+assert_match 'git log with a terminal ends and prints the newest commit' 'c200' \
+  run_as_agent pty "git -C $repo log"
+assert 'systemctl status with a terminal ends' agent_exits not-waiting '' pty 'systemctl status ssh.service'
+assert 'control: git log with a terminal and no pager setting waits' agent_exits waits '' pty \
+  "env -u PAGER -u GIT_PAGER git -C $repo log"
+
+stage_and() {
+  echo "cd $1 && echo change >new.txt && git add new.txt && $2"
+}
+repo=$(fresh_repo)
+assert 'git commit with a terminal fails at once' agent_exits fail 'tourikos-no-editor' pty "$(stage_and "$repo" 'git commit')"
+repo=$(fresh_repo)
+assert 'git commit --amend with a terminal fails at once' agent_exits fail 'tourikos-no-editor' pty \
+  "$(stage_and "$repo" 'git commit --amend')"
+repo=$(fresh_repo)
+assert 'git rebase -i with a terminal fails at once' agent_exits fail 'tourikos-no-editor' pty "git -C $repo rebase -i HEAD~2"
+assert 'no rebase is left in progress' repo_is_clean "$repo"
+if command -v crontab >/dev/null; then
+  before=$(as_user crontab -l 2>&1 || true)
+  assert 'crontab -e with a terminal fails at once' agent_exits fail 'tourikos-no-editor' pty 'crontab -e'
+  assert 'the crontab is unchanged' output_is "$before" bash -c "runuser -u $TOURIKOS_USER -- crontab -l 2>&1 || true"
+else
+  skip 'crontab -e with a terminal fails at once' 'crontab is not installed'
+fi
+repo=$(fresh_repo)
+assert 'git commit without a terminal fails at once' agent_exits fail 'Aborting commit due to empty commit message' notty \
+  "$(stage_and "$repo" 'git commit')"
+repo=$(fresh_repo)
+head=$(as_user git -C "$repo" rev-parse HEAD)
+assert 'git rebase -i without a terminal ends' agent_exits 0 '' notty "git -C $repo rebase -i HEAD~2"
+assert 'git rebase -i without a terminal leaves the history as it was' history_is "$repo" "$head"
+repo=$(fresh_repo)
+assert 'control: git commit with a terminal and no editor setting waits' agent_exits waits '' pty \
+  "$(stage_and "$repo" 'env -u EDITOR -u VISUAL -u GIT_EDITOR TERM=xterm git commit')"
+
+repo=$(fresh_repo)
+assert 'git merge --no-ff with a terminal ends and merges' agent_exits 0 '' pty "git -C $repo merge --no-ff side-a"
+assert_match 'HEAD is a merge commit' '^[0-9a-f]+ [0-9a-f]+ [0-9a-f]+$' as_user git -C "$repo" rev-list --parents -n 1 HEAD
+repo=$(fresh_repo)
+assert 'control: git merge --no-ff without GIT_MERGE_AUTOEDIT fails' agent_exits fail 'Not committing merge' pty \
+  "env -u GIT_MERGE_AUTOEDIT git -C $repo merge --no-ff side-b"
+
+remote=http://127.0.0.1:$port/x.git
+assert 'git ls-remote with a terminal fails without a prompt' agent_exits 128 'terminal prompts disabled' pty "git ls-remote $remote"
+assert 'control: git ls-remote with prompts enabled waits' agent_exits waits '' pty \
+  "env GIT_TERMINAL_PROMPT=1 git ls-remote $remote"
+
+if command -v gh >/dev/null; then
+  gh_run="GH_TOKEN=fake GH_CONFIG_DIR=$workdir/gh gh repo create"
+  assert 'gh repo create with a terminal fails without a question' agent_exits fail '' pty "$gh_run"
+  assert 'control: gh repo create with prompts enabled waits' agent_exits waits '' pty "env -u GH_PROMPT_DISABLED $gh_run"
+else
+  skip 'gh repo create with a terminal fails without a question' 'needs 23-github'
+fi
+
+if as_user python3 -m pip --version >/dev/null 2>&1; then
+  pip_run="python3 -m pip download --no-deps --no-cache-dir --index-url http://127.0.0.1:$port/simple tourikos-check"
+  assert 'pip with a terminal fails without asking for a login' agent_exits fail '' pty "$pip_run"
+  assert 'control: pip with input enabled waits' agent_exits waits '' pty "env -u PIP_NO_INPUT $pip_run"
+else
+  skip 'pip with a terminal fails without asking for a login' 'pip is not installed'
+fi
+
+assert 'the sudoers files parse' visudo -c
+if as_user sudo -n true 2>/dev/null; then
+  assert 'dpkg-reconfigure under sudo asks nothing' agent_exits 0 '' pty 'sudo -n dpkg-reconfigure tzdata'
+  assert 'control: dpkg-reconfigure under sudo without DEBIAN_FRONTEND waits' agent_exits waits '' pty \
+    'sudo -n env -u DEBIAN_FRONTEND dpkg-reconfigure tzdata'
+  pkill -f 'dpkg-reconfigure tzdata' || true
+else
+  skip 'dpkg-reconfigure under sudo asks nothing' 'the box user has no passwordless sudo'
+fi
+
+assert 'max_user_instances is 1024' output_is 1024 sysctl -n fs.inotify.max_user_instances
+assert 'max_user_watches is 1048576' output_is 1048576 sysctl -n fs.inotify.max_user_watches
+open_inotify='import ctypes
+libc = ctypes.CDLL(None)
+print(sum(libc.inotify_init() >= 0 for _ in range(300)))'
+assert 'a command can open 300 inotify instances' output_is 300 run_as_agent notty "python3 -c $(printf '%q' "$open_inotify")"
+assert 'the user manager gives commands 65536 open files' output_is 65536 in_user_manager sh -c 'ulimit -Sn'
+assert 'an SSH login gets 65536 open files' output_is 65536 su -l "$TOURIKOS_USER" -c 'ulimit -Sn'
+if t3_pid >/dev/null; then
+  assert 'the running T3 service has at least 65536 open files' at_least 65536 limit_of_pid "$(t3_pid)"
+else
+  skip 'the running T3 service has at least 65536 open files' 'needs 22-t3'
+fi
+open_files='print(len([open("/dev/null") for _ in range(5000)]))'
+assert 'a command can open 5000 files' output_is 5000 run_as_agent notty "python3 -c $(printf '%q' "$open_files")"
+
+finish

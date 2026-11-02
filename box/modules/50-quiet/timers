@@ -1,0 +1,7 @@
+apt-daily daily
+apt-daily-upgrade daily
+man-db daily
+plocate-updatedb daily
+fstrim weekly
+e2scrub_all weekly
+xfs_scrub_all weekly

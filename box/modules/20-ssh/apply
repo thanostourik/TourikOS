@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+conf=/etc/ssh/sshd_config.d/10-tourikos-ssh.conf
+keys=$TOURIKOS_HOME/.ssh/authorized_keys
+
+ensure_packages openssh-server
+
+grep -qE '^[[:space:]]*[^#[:space:]]' "$keys" 2>/dev/null ||
+  die "no SSH key for $TOURIKOS_USER: add one to $keys first, for example with ssh-import-id gh:<login>; refusing to turn off password login"
+
+ensure_file "$conf" 644 root <"$MODULE_DIR/sshd.conf"
+if [[ $CHANGED == yes ]]; then
+  if ! output=$(sshd -t 2>&1); then
+    ensure_absent "$conf"
+    die "sshd -t rejected $conf: $output"
+  fi
+  systemctl try-reload-or-restart ssh.service
+  note "reloaded ssh.service"
+fi

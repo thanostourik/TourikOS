@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+WINDOW=04:00-05:00
+
+while read -r timer _; do
+  if ! systemctl cat "$timer.timer" >/dev/null 2>&1; then
+    skip "$timer.timer runs only from 04:00 to 05:00" "not installed"
+    continue
+  fi
+  next=$(systemctl show -p NextElapseUSecRealtime --value "$timer.timer")
+  assert_match "$timer.timer runs next at 04:xx ($next)" '^04$' date -d "$next" +%H
+  assert_match "$timer.timer doesn't catch up missed runs at boot" '^no$' \
+    systemctl show -p Persistent --value "$timer.timer"
+done <"$MODULE_DIR/timers"
+
+if command -v snap >/dev/null && systemctl is-active --quiet snapd.socket; then
+  assert_match "snapd refreshes from 04:00 to 05:00" "^timer: $WINDOW\$" bash -c 'snap refresh --time | grep "^timer:"'
+else
+  skip "snapd refreshes from 04:00 to 05:00" "no snapd"
+fi
+
+finish
