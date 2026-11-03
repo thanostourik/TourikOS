@@ -305,6 +305,56 @@ with open(sys.argv[1], "rb") as toml, open(sys.argv[2], encoding="utf-8", newlin
   CHANGED=$any
 }
 
+_skill_field() {
+  local line seen=no
+  while IFS= read -r line; do
+    if [[ $seen == no ]]; then
+      [[ $line == --- ]] || return 0
+      seen=yes
+    elif [[ $line == --- ]]; then
+      return 0
+    elif [[ $line == "$2: "* ]]; then
+      printf '%s' "${line#"$2: "}"
+      return 0
+    fi
+  done <"$1"
+}
+
+ensure_skill() {
+  local source=${1%/} name dir root target relative description any=no LC_ALL=C
+  name=${source##*/}
+  [[ -f $source/SKILL.md ]] || die "ensure_skill: $source/SKILL.md is missing"
+  description=$(_skill_field "$source/SKILL.md" description)
+  [[ $(_skill_field "$source/SKILL.md" name) == "$name" && -n $description && ${#description} -le 300 ]] ||
+    die "ensure_skill: $source/SKILL.md needs name: $name and a one-line description of at most 300 bytes"
+  for dir in /etc/claude-code /etc/claude-code/.claude /etc/claude-code/.claude/skills /etc/codex /etc/codex/skills; do
+    ensure_dir "$dir" 755 root
+    if [[ $CHANGED == yes ]]; then any=yes; fi
+  done
+  for root in /etc/claude-code/.claude/skills /etc/codex/skills; do
+    target=$root/$name
+    ensure_dir "$target" 755 root
+    if [[ $CHANGED == yes ]]; then any=yes; fi
+    while IFS= read -r -d '' relative; do
+      if [[ -d $target/$relative && ! -d $source/$relative ]] ||
+        [[ ! -d $target/$relative && ! -f $source/$relative ]]; then
+        rm -rf "${target:?}/$relative"
+        changed "removed $target/$relative"
+        any=yes
+      fi
+    done < <(find "$target" -mindepth 1 -depth -printf '%P\0')
+    while IFS= read -r -d '' relative; do
+      if [[ -d $source/$relative ]]; then
+        ensure_dir "$target/$relative" 755 root
+      else
+        ensure_file "$target/$relative" 644 root <"$source/$relative"
+      fi
+      if [[ $CHANGED == yes ]]; then any=yes; fi
+    done < <(find "$source" -mindepth 1 -printf '%P\0')
+  done
+  CHANGED=$any
+}
+
 as_user() {
   local shell env
   shell=$(getent passwd "$TOURIKOS_USER" | cut -d: -f7)
@@ -355,27 +405,27 @@ _fail() {
 }
 
 assert() {
-  local description=$1 output
+  local _description=$1 _output
   shift
-  if output=$("$@" 2>&1); then
-    echo "ok: $description"
+  if _output=$("$@" 2>&1); then
+    echo "ok: $_description"
     _CHECK_OK=$((_CHECK_OK + 1))
   else
-    _fail "$description" "$output"
+    _fail "$_description" "$_output"
   fi
 }
 
 assert_match() {
-  local description=$1 regex=$2 output status=0
+  local _description=$1 _regex=$2 _output _status=0
   shift 2
-  output=$("$@" 2>&1) || status=$?
-  if [[ $status -eq 0 && $output =~ $regex ]]; then
-    echo "ok: $description"
+  _output=$("$@" 2>&1) || _status=$?
+  if [[ $_status -eq 0 && $_output =~ $_regex ]]; then
+    echo "ok: $_description"
     _CHECK_OK=$((_CHECK_OK + 1))
-  elif [[ $status -ne 0 ]]; then
-    _fail "$description" "$output"$'\n'"(exit $status)"
+  elif [[ $_status -ne 0 ]]; then
+    _fail "$_description" "$_output"$'\n'"(exit $_status)"
   else
-    _fail "$description" "$output"$'\n'"(no match for $regex)"
+    _fail "$_description" "$_output"$'\n'"(no match for $_regex)"
   fi
 }
 
@@ -385,9 +435,9 @@ skip() {
 }
 
 prints_nothing() {
-  local output
-  output=$("$@" 2>&1)
-  [[ -z $output ]] || { printf '%s\n' "$output"; return 1; }
+  local _output
+  _output=$("$@" 2>&1)
+  [[ -z $_output ]] || { printf '%s\n' "$_output"; return 1; }
 }
 
 finish() {
@@ -405,7 +455,11 @@ user_tmpdir() {
 }
 
 _remove_user_tmpdirs() {
+  local dir
   if [[ -d $TOURIKOS_HOME/.cache/tourikos-check ]]; then
+    for dir in "$TOURIKOS_HOME/.cache/tourikos-check/$$".*; do
+      if [[ -d $dir ]]; then _t3_teardown "$dir"; fi
+    done
     find "$TOURIKOS_HOME/.cache/tourikos-check" -mindepth 1 -maxdepth 1 -name "$$.*" -exec rm -rf {} +
   fi
 }
@@ -499,6 +553,112 @@ sys.exit("claude_probe: Claude Code sent no tool result")
 codex_prompt() {
   in_user_manager env -C "$1" CODEX_HOME="$1" timeout 60 "$TOURIKOS_HOME/.local/bin/codex" \
     debug prompt-input 'tourikos check'
+}
+
+_t3_agent_slices() {
+  user_systemctl list-units --plain --no-legend 'app-t3code-agents-*.slice' | awk '{ print $1 }' | sort
+}
+
+_t3_teardown() {
+  local dir=$1 slices=()
+  [[ -f $dir/t3-unit ]] || return 0
+  if [[ -f $dir/t3-slices ]]; then
+    mapfile -t slices < <(comm -13 "$dir/t3-slices" <(_t3_agent_slices))
+  fi
+  user_systemctl stop "$(cat "$dir/t3-unit")" "${slices[@]}" 2>/dev/null || true
+  pkill -f -- "$dir/(anthropic|openai)\.log" 2>/dev/null || true
+  rm -f "$dir/t3-unit"
+}
+
+skill_in_t3_prompts() {
+  local name=$1 bin=$TOURIKOS_HOME/.local/bin dir t3_home repo description kind port unit
+  local stubs=() ports=() results=() provider model
+  description=$(_skill_field "/etc/claude-code/.claude/skills/$name/SKILL.md" description)
+  [[ -n $description ]] || { echo "/etc/claude-code/.claude/skills/$name/SKILL.md has no description"; return 1; }
+  dir=$(user_tmpdir)
+  unit=tourikos-check-$MODULE-t3-$$.service
+  echo "$unit" >"$dir/t3-unit"
+  t3_home=$dir/t3
+  repo=$dir/repo
+  as_user mkdir -p "$t3_home/userdata" "$repo"
+  as_user git -C "$repo" init -q
+  as_user git -C "$repo" -c user.name=check -c user.email=check@tourikos commit -q --allow-empty -m init
+  echo '[[]]' | as_user tee "$dir/text.json" >/dev/null
+  for kind in anthropic openai; do
+    python3 -I "$BOX_DIR/stub/$kind.py" "$dir/$kind.log" "$dir/text.json" >"$dir/$kind.port" 2>/dev/null &
+    stubs+=($!)
+  done
+  for _ in {1..100}; do
+    if [[ -s $dir/anthropic.port && -s $dir/openai.port ]]; then break; fi
+    sleep 0.1
+  done
+  ports=("$(head -n 1 "$dir/anthropic.port")" "$(head -n 1 "$dir/openai.port")")
+  port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  # Claude Code runs in a world, so it reaches its stub through host.docker.internal; Codex's
+  # app-server runs outside one, so it uses 127.0.0.1.
+  python3 -I -c '
+import json, sys
+box, anthropic, openai = sys.argv[1:]
+instances = {name: value for name, value in json.load(open(box))["providerInstances"].items()
+             if name in ("claudeAgent", "codex")}
+instances["claudeAgent"]["environment"] = instances["claudeAgent"].get("environment", []) + [
+    {"name": key, "value": value} for key, value in {
+        "ANTHROPIC_BASE_URL": f"http://host.docker.internal:{anthropic}", "ANTHROPIC_API_KEY": "tourikos-check",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}.items()]
+instances["codex"].setdefault("config", {})["launchArgs"] = (
+    "-c model_provider=stub -c model_providers.stub.name=stub "
+    f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")
+print(json.dumps({"providerInstances": instances}, indent=2))
+' "$TOURIKOS_HOME/.t3/userdata/settings.json" "${ports[@]}" | as_user tee "$t3_home/userdata/settings.json" >/dev/null
+  _t3_agent_slices >"$dir/t3-slices"
+  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" \
+    --working-directory="$repo" --setenv=T3CODE_HOME="$t3_home" \
+    --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    "$bin/t3" serve --base-dir "$t3_home" --port "$port" --host 127.0.0.1 --no-browser
+  for _ in {1..60}; do
+    if curl -s -o /dev/null "http://127.0.0.1:$port/"; then break; fi
+    sleep 1
+  done
+  as_user env T3CODE_HOME="$t3_home" "$bin/t3" project add --base-dir "$t3_home" "$repo" >/dev/null
+  for provider in claudeAgent:claude-haiku-5-5 codex:tourikos-stub; do
+    model=${provider#*:}
+    provider=${provider%%:*}
+    results+=("$(as_user env T3CODE_HOME="$t3_home" timeout 180 "$bin/t3" thread start --base-dir "$t3_home" \
+      --provider "$provider" --model "$model" --wait --json "$repo" 'Say hi.' 2>&1)")
+  done
+  _t3_teardown "$dir"
+  wait "${stubs[@]}" 2>/dev/null || true
+  python3 -I -c '
+import json, sys
+name, description = sys.argv[1:3]
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+
+failed = False
+for harness, result, log in (("Claude Code", sys.argv[3], sys.argv[5]), ("Codex", sys.argv[4], sys.argv[6])):
+    try:
+        status = json.loads(result).get("status")
+    except ValueError:
+        status = None
+    try:
+        bodies = [json.loads(line).get("body") for line in open(log, encoding="utf-8")]
+    except FileNotFoundError:
+        bodies = []
+    held = sum(all(word in "\n".join(strings(body)) for word in (name, description)) for body in bodies)
+    if status != "completed" or not held:
+        failed = True
+        print(f"{harness}: {held} of {len(bodies)} requests hold the name and the description; the thread printed:")
+        print(result)
+sys.exit(failed)
+' "$name" "$description" "${results[@]}" "$dir/anthropic.log" "$dir/openai.log"
 }
 
 _select_modules() {

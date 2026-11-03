@@ -10,7 +10,7 @@ PACKAGE_MANAGERS=(pnpm@11.26.0 pnpm@12.4.1 yarn@4.3.1 pnpm@10.34.9)
 POSTGRES_IMAGE=postgres:12.15-alpine3.18
 APT_PACKAGES=(
   openjdk-21-jdk-headless docker.io postgresql-client eatmydata xvfb xauth
-  libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxtst6
+  libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxtst6 google-chrome-stable
 )
 export COREPACK_HOME=/opt/corepack
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -19,6 +19,19 @@ export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RIG_USER=${SUDO_USER:-}
 [[ -n $RIG_USER && $RIG_USER != root ]] || { echo "run with sudo as the user who runs the rig" >&2; exit 1; }
 
+chrome_sources=/etc/apt/sources.list.d/google-chrome.sources
+if [[ ! -f $chrome_sources ]]; then
+  key=$(curl -fsSL https://dl.google.com/linux/linux_signing_key.pub)
+  cat >"$chrome_sources" <<SOURCES
+Types: deb
+URIs: https://dl.google.com/linux/chrome-stable/deb/
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By:
+$(sed -e 's/^$/./' -e 's/^/ /' <<<"$key")
+SOURCES
+fi
 apt-get -o DPkg::Lock::Timeout=600 update -q
 DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -q "${APT_PACKAGES[@]}"
 
@@ -49,5 +62,6 @@ loginctl enable-linger "$RIG_USER"
 
 /opt/node-24/bin/node --version
 java -version 2>&1 | head -1
+/opt/google/chrome/chrome --version
 docker image inspect --format '{{index .RepoDigests 0}}' "$POSTGRES_IMAGE"
 df -h /

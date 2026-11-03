@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/local/bin/node /opt/node-packages/node_modules/playwright/cli.js cli "$@"

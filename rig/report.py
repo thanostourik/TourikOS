@@ -13,7 +13,7 @@ REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone")
 BASELINE_TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-                  "start-desktop", "db-clone", "merge")
+                  "start-desktop", "browser", "db-clone", "merge")
 FS_TASKS = ("clone", "install-cold", "install-warm", "build", "git-status", "db-clone")
 VARIANT_TASKS = (("eatmydata", "install-warm"), ("pg-nosync", "db-clone"), ("pg-nosync", "start"),
                  ("tmpfs-out", "build"))
@@ -196,6 +196,29 @@ def resources(rows):
                  lines)
 
 
+def spread_of(values):
+    return {"median": statistics.median(values), "min": min(values), "max": max(values)} if values else None
+
+
+def browser_steps(rows):
+    steps = {"drive": [row["seconds"] for row in rows]}
+    for row in rows:
+        for step, value in row["browser_seconds"].items():
+            steps.setdefault(step, []).append(value)
+    return steps
+
+
+def browser_drive(rows):
+    tables = []
+    for fs in FILESYSTEMS:
+        found = [row for row in rows if row["task"] == "browser" and row["fs"] == fs and not row.get("warmup") and row.get("ok")]
+        if found:
+            tables.append(f"### {fs}\n\n" + table(["Step", "Median s (min to max)", "Reps"],
+                                                   [[step, span_text(spread_of(values)), len(values)]
+                                                    for step, values in browser_steps(found).items()]))
+    return "\n\n".join(tables)
+
+
 def noisy_list(found):
     noisy = [(key, cell) for key, cell in sorted(found.items(), key=lambda item: str(item[0]))
              if cell.get("noisy")]
@@ -247,6 +270,8 @@ def report(rows, env):
         "## 5. Memory and CPU",
         "Highest `memory.peak` and largest process over every rep on ext4, the warm-up included; cores = CPU seconds ÷ wall seconds.",
         resources(rows),
+        *(["## 6. Browser drive", "The drive and each of its steps, over the timed reps that passed.", browser_drive(rows)]
+          if any(row["task"] == "browser" for row in rows) else []),
     ]) + "\n"
 
 
@@ -771,6 +796,29 @@ def verdict_hook(runs, fs):
     return "\n\n".join([f"# Verdict: the hook strategy on {fs}", runs_text(runs), hook_section(runs, fs)]) + "\n"
 
 
+def verdict_browser(runs, fs):
+    fs = only_filesystem(runs, fs)
+    found = [run["cells"].get(("site", fs, "browser", None, "stock")) for run in runs]
+    steps = [browser_steps([row for row in cell["rows"] if row.get("ok")]) if passed(cell) else {} for cell in found]
+    names = list(dict.fromkeys(name for each in steps for name in each)) or ["drive"]
+    labels = [f"{'box' if run['env']['args'].get('box') else 'stock'} {n}" for n, run in enumerate(runs, 1)]
+    box_drives = [span(cell) for run, cell in zip(runs, found) if run["env"]["args"].get("box")]
+    if box_drives and None not in box_drives:
+        largest = max(drive["median"] for drive in box_drives)
+        target = (f"browser target < {round_up(largest):g} s: the box's drive median in the larger box run, "
+                  f"{seconds(largest)} s, rounded up")
+    else:
+        target = "no target: no box run passed every rep"
+    return "\n\n".join([
+        f"# Verdict: the browser drive on {fs}", runs_text(runs),
+        table(["Step, median s (min to max)", *labels],
+              [[name, *(span_text(spread_of(each.get(name, []))) for each in steps)] for name in names]),
+        "\n".join(f"- Run {n}, {label}: " + ("every timed rep passed and named the page" if passed(cell)
+                                              else "a timed rep failed or didn't name the page" if cell else "no browser cell")
+                  for n, (label, cell) in enumerate(zip(labels, found), 1)),
+        f"- {target}."]) + "\n"
+
+
 def verdict_main(argv):
     parser = argparse.ArgumentParser(prog="report.py verdict", description="Apply the speed-tuning plan's rules to two or "
                                      "three runs. A run is a folder, or folders joined by commas: a later folder's cells "
@@ -788,6 +836,9 @@ def verdict_main(argv):
     hook = modes.add_parser("hook", help="Phase 2: the hook strategy's correctness and monorepo' ready median against 5 s")
     hook.add_argument("runs", nargs="+")
     hook.add_argument("--fs")
+    browser = modes.add_parser("browser", help="Phase 3: the browser drive's median per step, stock and box runs")
+    browser.add_argument("runs", nargs="+")
+    browser.add_argument("--fs")
     args = parser.parse_args(argv)
     if args.mode == "filesystem":
         print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
@@ -795,6 +846,8 @@ def verdict_main(argv):
         print(verdict_changes([load_run(spec) for spec in args.runs], args.fs), end="")
     elif args.mode == "hook":
         print(verdict_hook([load_run(spec) for spec in args.runs], args.fs), end="")
+    elif args.mode == "browser":
+        print(verdict_browser([load_run(spec) for spec in args.runs], args.fs), end="")
     else:
         print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
 

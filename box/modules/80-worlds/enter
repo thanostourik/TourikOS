@@ -12,21 +12,31 @@ wait_for() {
 
 if [[ ${1:-} == --inside ]]; then
   shift
+  dir=$TOURIKOS_WORLD_DIR
   ip link set lo up
-  mount --bind "$TOURIKOS_WORLD_DIR/resolv.conf" /etc/resolv.conf
-  mount --bind "$TOURIKOS_WORLD_DIR/hosts" /etc/hosts
+  mount --bind "$dir/resolv.conf" /etc/resolv.conf
+  mount --bind "$dir/hosts" /etc/hosts
   mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
-  : > "$TOURIKOS_WORLD_DIR/ready"
-  wait_for "$TOURIKOS_WORLD_DIR/go" "$PPID"
-  if [[ ${TOURIKOS_WORLD_DISPLAY:-} == xvfb ]]; then
-    exec 3< <(exec "${drop[@]}" Xvfb -displayfd 1 -nolisten tcp < /dev/null 2> "$TOURIKOS_WORLD_DIR/log/xvfb")
-    read -r number <&3 || { cat "$TOURIKOS_WORLD_DIR/log/xvfb" >&2; exit 1; }
-    exec 3<&-
-    export DISPLAY=:$number
-  fi
+  # Xvfb compiles its keymap to server-<display>.xkm here, or else in the shared /tmp, and every world is :0
+  mount -t tmpfs -o mode=1777 tmpfs /var/lib/xkb
+  mount --bind "$dir/at-spi" "/run/user/$UID/at-spi"
+  mount --bind "$dir/playwright" "$HOME/.cache/ms-playwright/daemon"
+  mount --bind "$dir/playwright-b" "$HOME/.cache/ms-playwright/b"
+  : > "$dir/ready"
+  wait_for "$dir/go" "$PPID"
+  exec 3< <(exec "${drop[@]}" Xvfb -displayfd 1 -nolisten tcp -noreset -screen 0 1280x800x24 < /dev/null 2> "$dir/log/xvfb")
+  read -r number <&3 || { cat "$dir/log/xvfb" >&2; exit 1; }
+  exec 3<&-
+  export DISPLAY=:$number
+  exec 3< <(exec "${drop[@]}" dbus-daemon --session --nofork --address="unix:path=$dir/bus" --print-address=4 \
+    4>&1 < /dev/null > "$dir/log/dbus" 2>&1)
+  read -r _ <&3 || { cat "$dir/log/dbus" >&2; exit 1; }
+  exec 3<&-
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=$dir/bus
   for program in /usr/local/lib/tourikos/world/start.d/*; do
     [[ -f $program && -x $program ]] || continue
-    "${drop[@]}" timeout --foreground 10 "$program" < /dev/null > "$TOURIKOS_WORLD_DIR/log/${program##*/}" 2>&1 || true
+    # not plain timeout: Ubuntu's default, from uutils, polls its child every 100 ms
+    "${drop[@]}" gnutimeout --foreground 10 "$program" < /dev/null > "$dir/log/${program##*/}" 2>&1 || true
   done
   exec "${drop[@]}" "$@"
 fi
@@ -43,10 +53,14 @@ fi
 id=$(od -An -N4 -tx4 /dev/urandom)
 id=${id//[[:space:]]/}
 export TOURIKOS_WORLD_ID=$id TOURIKOS_WORLD_DIR=/tmp/tourikos-worlds/$id
+export TOURIKOS_EVIDENCE_DIR=$HOME/.local/state/tourikos/evidence/$(date -u +%Y%m%dT%H%M%SZ)-$id
+export PLAYWRIGHT_MCP_OUTPUT_DIR=${PLAYWRIGHT_MCP_OUTPUT_DIR:-$TOURIKOS_EVIDENCE_DIR}
 dir=$TOURIKOS_WORLD_DIR
 world_cgroup=
 child=
 cleanup() {
+  # systemd stops a unit by sending TERM to all of its processes, which would include this rm
+  trap '' TERM INT HUP
   if [[ -n $world_cgroup ]]; then
     echo 1 2> /dev/null > "/sys/fs/cgroup$world_cgroup/cgroup.kill" || true
   elif [[ -n $child ]]; then
@@ -55,14 +69,17 @@ cleanup() {
     systemctl --user stop "tourikos-world-$id.scope" 2> /dev/null || true
   fi
   rm -rf "$dir"
+  rmdir "$TOURIKOS_EVIDENCE_DIR" 2> /dev/null || true
 }
 trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 mkdir -p -m 700 /tmp/tourikos-worlds
-mkdir "$dir" "$dir/tmp" "$dir/log"
-export TMPDIR=$dir/tmp TMP=$dir/tmp TEMP=$dir/tmp CLAUDE_CODE_TMPDIR=$dir/tmp
+mkdir "$dir" "$dir/tmp" "$dir/log" "$dir/at-spi" "$dir/playwright" "$dir/playwright-b"
+mkdir -p -m 700 "/run/user/$UID/at-spi" "$HOME/.cache/ms-playwright/daemon" "$HOME/.cache/ms-playwright/b" \
+  "$TOURIKOS_EVIDENCE_DIR"
+export TMPDIR=$dir/tmp TMP=$dir/tmp TEMP=$dir/tmp CLAUDE_CODE_TMPDIR=$dir/tmp ANDROID_TMP=$dir/tmp
 
 dns=169.254.1.1
 host_loopback=169.254.1.2

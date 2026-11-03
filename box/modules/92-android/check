@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+SDK=/opt/android-sdk
+AVD=$TOURIKOS_HOME/.android/avd/tourikos.avd
+STAMP=$AVD/tourikos-snapshot
+bin=$TOURIKOS_HOME/.local/bin
+blocked=
+if [[ $(systemd-detect-virt --vm || true) == oracle ]]; then
+  blocked="VirtualBox's nested VT-x can't run the emulator's guest; Blocked: the coding machine"
+fi
+dir=$(user_tmpdir)
+unit=tourikos-check-android-$$
+world_a=
+evidence=
+cleanup() {
+  if [[ -n $world_a ]]; then user_systemctl stop "$unit" 2>/dev/null || true; fi
+  if [[ -n $evidence ]]; then rm -rf "$evidence"; fi
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+as_user tee "$dir/ui.py" >/dev/null <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+command, text, path = sys.argv[1:4]
+root = ET.parse(path).getroot()
+parents = {child: parent for parent in root.iter() for child in parent}
+node = next((n for n in root.iter("node") if n.get("text") == text), None)
+if node is None:
+    sys.exit(1)
+if command == "center":
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+    print((x1 + x2) // 2, (y1 + y2) // 2)
+elif command == "checked":
+    row = node
+    while row in parents and not any(n.get("checkable") == "true" for n in row.iter("node")):
+        row = parents[row]
+    sys.exit(not any(n.get("checkable") == "true" and n.get("checked") == "true" for n in row.iter("node")))
+PY
+
+as_user tee "$dir/world-a.sh" >/dev/null <<'SH'
+set -u
+dir=$1 mode=$2
+step() { echo "$1" >>"$dir/a-steps"; }
+finish() {
+  cp "$TOURIKOS_WORLD_DIR/log/emulator" "$dir/a-emulator.log" 2>/dev/null
+  cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+  echo $(($(cat "$cg/memory.peak") >> 20)) >"$dir/a-peak"
+  for pid in $(cat "$cg/cgroup.procs"); do
+    exe=$(readlink "/proc/$pid/exe") && case $exe in /opt/android-sdk/*) echo "$pid $exe" ;; esac
+  done >"$dir/a-pids" 2>/dev/null
+}
+trap finish EXIT
+dump() {
+  for _ in 1 2 3; do
+    adb exec-out uiautomator dump /dev/tty | sed -n 's|\(.*</hierarchy>\).*|\1|p' >"$1"
+    [ -s "$1" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+dump_until() {
+  for _ in $(seq 15); do
+    dump "$1" && python3 -I "$dir/ui.py" "$2" "$3" "$1" && return 0
+    sleep 2
+  done
+  return 1
+}
+tap() { adb shell input tap $(python3 -I "$dir/ui.py" center "$2" "$1"); }
+
+if [ "$mode" = adb ]; then
+  adb start-server
+  adb devices >"$dir/a-devices" 2>&1
+  : >"$dir/a-booted"
+  for _ in $(seq 120); do [ -e "$dir/b-done" ] && break; sleep 0.5; done
+  exit 0
+fi
+
+started=${EPOCHREALTIME//[.,]/}
+setsid -f emulator -avd tourikos -read-only -no-window -no-audio -no-boot-anim -gpu swangle -feature -Vulkan \
+  >"$TOURIKOS_WORLD_DIR/log/emulator" 2>&1 </dev/null
+timeout 120 adb wait-for-device || { step "no device after 120 s"; exit 1; }
+timeout 120 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 1; done' ||
+  { step "no boot_completed after 120 s"; exit 1; }
+echo $(((${EPOCHREALTIME//[.,]/} - started) / 100000)) >"$dir/a-boot"
+adb devices >"$dir/a-devices"
+: >"$dir/a-booted"
+for _ in $(seq 120); do [ -e "$dir/b-done" ] && break; sleep 0.5; done
+
+evidence=$TOURIKOS_EVIDENCE_DIR
+echo "$evidence" >"$dir/a-evidence"
+adb shell am start -W -a android.settings.SETTINGS >/dev/null
+dump_until "$evidence/ui-home.xml" has "Network & internet" || { step "no Network & internet"; exit 1; }
+adb exec-out screencap -p >"$evidence/before.png"
+setsid -f adb shell screenrecord --time-limit 180 /sdcard/flow.mp4 </dev/null >/dev/null 2>&1
+sleep 1
+tap "$evidence/ui-home.xml" "Network & internet"
+dump_until "$evidence/ui-network.xml" has "Airplane mode" || { step "no Airplane mode"; exit 1; }
+tap "$evidence/ui-network.xml" "Airplane mode"
+dump_until "$evidence/ui-after.xml" checked "Airplane mode" || { step "Airplane mode didn't turn on"; exit 1; }
+adb exec-out screencap -p >"$evidence/after.png"
+adb shell settings get global airplane_mode_on | tr -d '\r' >"$dir/a-airplane"
+adb shell pkill -INT screenrecord
+timeout 10 sh -c 'while adb shell pidof screenrecord >/dev/null; do sleep 0.5; done'
+adb pull /sdcard/flow.mp4 "$evidence/flow.mp4" >/dev/null || { step "no flow.mp4"; exit 1; }
+step "flow done"
+SH
+
+as_user tee "$dir/world-b.sh" >/dev/null <<'SH'
+dir=$1
+adb devices >"$dir/b-devices" 2>&1
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+for pid in $(cat "$cg/cgroup.procs"); do
+  exe=$(readlink "/proc/$pid/exe") && case $exe in /opt/android-sdk/*) echo "$pid $exe" ;; esac
+done >"$dir/b-pids" 2>/dev/null
+SH
+
+contents() {
+  if [[ -f $1 ]]; then cat "$1"; fi
+}
+
+world_a_report() {
+  echo "a-steps: $(contents "$dir/a-steps" | paste -sd ' ')"
+  echo "a.out:"
+  contents "$dir/a.out" | tail -n 20
+  echo "a-emulator.log:"
+  contents "$dir/a-emulator.log" | tail -n 20
+}
+
+sdk_pinned() {
+  local folder revision
+  while read -r folder revision; do
+    grep -qx "Pkg.Revision=$revision" "$SDK/$folder/source.properties" ||
+      { echo "$SDK/$folder isn't revision $revision"; return 1; }
+  done <<'PINS'
+cmdline-tools/22.0 22.0
+platform-tools 37.0.1
+emulator 37.2.13
+system-images/android-36/google_apis/x86_64 7
+PINS
+  prints_nothing find "$SDK" ! -user "$TOURIKOS_USER" -print -quit
+}
+
+sdkmanager_lists_pins() {
+  local output regex
+  output=$(in_world -C "$dir" sdkmanager --list_installed 2>&1) || { echo "$output"; return 1; }
+  for regex in 'platform-tools +\| 37\.0\.1 ' 'system-images;android-36;google_apis;x86_64 +\| 7 '; do
+    grep -qE "$regex" <<<"$output" || { echo "$output"; echo "(no line matches $regex)"; return 1; }
+  done
+  [[ -s $SDK/licenses/android-sdk-license ]] || { echo "$SDK/licenses/android-sdk-license is missing or empty"; return 1; }
+}
+
+kvm_from_rule() {
+  local mode
+  mode=$(stat -c %a /dev/kvm)
+  [[ $mode == 666 ]] || { echo "/dev/kvm is mode $mode"; return 1; }
+  cmp /etc/udev/rules.d/60-tourikos-kvm.rules "$MODULE_DIR/kvm.rules"
+}
+
+avd_listed() {
+  in_world -C "$dir" emulator -list-avds | grep -qx tourikos || { echo "emulator -list-avds has no tourikos"; return 1; }
+  cmp "$AVD/config.ini" "$MODULE_DIR/config.ini" && [[ $avd_mb -le 4096 ]]
+}
+
+snapshot_saved() {
+  [[ -f $AVD/snapshots/default_boot/snapshot.pb ]] || { echo "no snapshot.pb"; return 1; }
+  [[ $cold_boot =~ ^cold\ boot\ [0-9]+\.[0-9]\ s$ ]] || { echo "stamp line 2: $cold_boot"; return 1; }
+}
+
+skill_installed() {
+  cmp "$MODULE_DIR/android-emulator/SKILL.md" /etc/claude-code/.claude/skills/android-emulator/SKILL.md &&
+    cmp "$MODULE_DIR/android-emulator/SKILL.md" /etc/codex/skills/android-emulator/SKILL.md &&
+    [[ $skill_front == "android-emulator "* && ${skill_front#* } -le 300 ]] || { echo "front matter: $skill_front"; return 1; }
+}
+
+booted_from_snapshot() {
+  local devices
+  devices=$(contents "$dir/a-devices")
+  [[ -s $dir/a-boot && $devices =~ ^List\ of\ devices\ attached$'\n'emulator-5554$'\t'device[[:space:]]*$ ]] &&
+    grep -qi "loaded snapshot 'default_boot'" "$dir/a-emulator.log" || { echo "a-devices: $devices"; world_a_report; return 1; }
+}
+
+lists_no_device() {
+  local devices
+  devices=$(contents "$1")
+  [[ $devices == *"List of devices attached"* && $devices != *emulator-* && $devices != *$'\t'* ]] ||
+    { echo "${1##*/}: $devices"; return 1; }
+}
+
+adb_servers_apart() {
+  lists_no_device "$dir/a-devices" && lists_no_device "$dir/b-devices"
+}
+
+settings_flow() {
+  [[ $(contents "$dir/a-steps" | tail -n 1) == "flow done" && $(contents "$dir/a-airplane") == 1 ]] ||
+    { world_a_report; return 1; }
+  ! python3 -I "$dir/ui.py" checked "Airplane mode" "$evidence/ui-network.xml" ||
+    { echo "Airplane mode was on before the tap"; return 1; }
+  python3 -I "$dir/ui.py" checked "Airplane mode" "$evidence/ui-after.xml" ||
+    { echo "Airplane mode is off in ui-after.xml"; return 1; }
+}
+
+worlds_left_nothing() {
+  local pid exe left file
+  grep -q '/platform-tools/adb$' "$dir/a-pids" && grep -q '/platform-tools/adb$' "$dir/b-pids" &&
+    { [[ -n $blocked ]] || grep -q '/qemu-system-x86_64-headless$' "$dir/a-pids"; } ||
+    { echo "a-pids: $(contents "$dir/a-pids")"; echo "b-pids: $(contents "$dir/b-pids")"; return 1; }
+  for _ in {1..10}; do
+    left=$(cat "$dir/a-pids" "$dir/b-pids" | while read -r pid exe; do
+      if [[ $(readlink "/proc/$pid/exe" 2>/dev/null) == "$exe" ]]; then echo "$pid $exe"; fi
+    done)
+    [[ -n $left ]] || break
+    sleep 0.5
+  done
+  [[ -z $left ]] || { echo "still running: $left"; return 1; }
+  if [[ -d /tmp/android-$TOURIKOS_USER ]]; then
+    prints_nothing find "/tmp/android-$TOURIKOS_USER" -newer "$marker" || return 1
+  fi
+  [[ -z $blocked ]] || return 0
+  for file in before.png after.png flow.mp4 ui-home.xml ui-network.xml ui-after.xml; do
+    [[ -s $evidence/$file ]] || { echo "the evidence folder $evidence has no $file"; return 1; }
+  done
+}
+
+assert "the SDK holds cmdline-tools 22.0, platform-tools 37.0.1, emulator 37.2.13, and the API 36 Google APIs x86_64 image r7, all the box user's" \
+  sdk_pinned
+sdk_mb=$(du -sm "$SDK" | cut -f1)
+assert "the SDK takes $sdk_mb MB (limit 10,240)" test "$sdk_mb" -le 10240
+assert_match "agent sessions get ANDROID_HOME, and adb, emulator, sdkmanager, and avdmanager from the SDK" \
+  $'^/opt/android-sdk\n/opt/android-sdk/platform-tools/adb\n/opt/android-sdk/emulator/emulator\n/opt/android-sdk/cmdline-tools/22\\.0/bin/sdkmanager\n/opt/android-sdk/cmdline-tools/22\\.0/bin/avdmanager$' \
+  run_as_agent notty 'echo "$ANDROID_HOME"; for c in adb emulator sdkmanager avdmanager; do readlink -f "$(command -v $c)"; done'
+assert "sdkmanager lists platform-tools 37.0.1 and the image r7, and Google's SDK license is accepted" \
+  sdkmanager_lists_pins
+assert "/dev/kvm is mode 0666, from the udev rule" kvm_from_rule
+assert_match "emulator -accel-check reports KVM inside a world" 'KVM \(version [0-9]+\) is installed and usable' \
+  in_world -C "$dir" emulator -accel-check
+avd_mb=$(du -sm "$AVD" | cut -f1)
+assert "emulator -list-avds shows tourikos, whose config.ini is the module's, and the AVD takes $avd_mb MB (limit 4,096)" \
+  avd_listed
+if [[ -n $blocked ]]; then
+  skip "the AVD has its quickboot snapshot, from a cold boot at install" "$blocked"
+else
+  cold_boot=$(if [[ -f $STAMP ]]; then sed -n 2p "$STAMP"; fi)
+  assert "the AVD has its quickboot snapshot, from a cold boot of ${cold_boot#cold boot } at install" snapshot_saved
+fi
+skill_front=$(python3 -I -c '
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+front = dict(line.split(": ", 1) for line in text.split("---\n")[1].splitlines())
+print(front["name"], len(front["description"].encode()))
+' "$MODULE_DIR/android-emulator/SKILL.md" || true)
+assert "the android-emulator skill is installed for Claude Code and Codex, with a description of ${skill_front#* } bytes (limit 300)" \
+  skill_installed
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the android-emulator skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts android-emulator
+else
+  skip "the android-emulator skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+
+marker=$(as_user mktemp "$dir/marker.XXXXXX")
+mode=boot
+if [[ -n $blocked ]]; then mode=adb; fi
+world_a=yes
+in_user_manager --unit="$unit" -p RuntimeMaxSec=600 env -C "$dir" TOURIKOS_WORLD_MEMORY_MAX=5G \
+  /usr/local/bin/tourikos-world bash "$dir/world-a.sh" "$dir" "$mode" >"$dir/a.out" 2>&1 &
+job=$!
+for _ in {1..250}; do
+  if [[ -e $dir/a-booted ]] || ! kill -0 "$job" 2>/dev/null; then break; fi
+  sleep 1
+done
+in_world -C "$dir" bash "$dir/world-b.sh" "$dir" || true
+as_user touch "$dir/b-done"
+wait "$job" || true
+world_a=
+evidence=$(contents "$dir/a-evidence")
+evidence=${evidence:-$dir/no-evidence}
+
+if [[ -n $blocked ]]; then
+  skip "in a world with a 5 GB limit, the AVD boots read-only from its snapshot, and adb devices lists emulator-5554" "$blocked"
+  assert "two worlds at once each run their own adb server on port 5037, and neither lists a device" adb_servers_apart
+  skip "a Settings flow: uiautomator finds Network & internet, input tap opens it, and a tap on Airplane mode turns it on" "$blocked"
+  skip "screencap saves the screen before and after" "$blocked"
+  skip "screenrecord records the flow" "$blocked"
+  assert "the worlds' ends leave no adb process" worlds_left_nothing
+  finish
+  exit
+fi
+boot=$(contents "$dir/a-boot")
+boot=${boot:-0}
+assert "in a world with a 5 GB limit, the AVD boots read-only from its snapshot in $((boot / 10)).$((boot % 10)) s, and adb devices lists emulator-5554" \
+  booted_from_snapshot
+assert "a second world, at the same time, lists no device" lists_no_device "$dir/b-devices"
+assert "a Settings flow: uiautomator finds Network & internet, input tap opens it, and a tap on Airplane mode turns it on, in the next dump and in Android's settings" \
+  settings_flow
+if command -v compare >/dev/null; then
+  pixels=$(compare -metric AE -fuzz 10% "$evidence/before.png" "$evidence/after.png" null: 2>&1 | awk '{printf "%d", $1}' || true)
+  read -r width height < <(identify -format '%w %h\n' "$evidence/before.png" 2>/dev/null || echo 0 0)
+  area=$((width * height))
+  assert "screencap saves the screen before and after, and $((area > 0 ? pixels * 100 / area : 0))% of its pixels changed (at least 1%)" \
+    test "$area" -gt 0 -a "$((pixels * 100))" -ge "$area"
+else
+  skip "screencap saves the screen before and after, and at least 1% of its pixels changed" "needs 90-desktop"
+fi
+if command -v ffprobe >/dev/null; then
+  frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 \
+    "$evidence/flow.mp4" 2>/dev/null || true)
+  [[ $frames =~ ^[0-9]+$ ]] || frames=0
+  assert "screenrecord records the flow: $frames frames" test "$frames" -ge 2
+else
+  skip "screenrecord records the flow" "needs 90-desktop"
+fi
+peak=$(contents "$dir/a-peak")
+assert "the worlds' ends leave no emulator, no adb, and no emulator temp file, and the evidence stays (6 files; world a peaked at ${peak:-?} MB of 5,120)" \
+  worlds_left_nothing
+rm -rf "$evidence"
+evidence=
+
+finish

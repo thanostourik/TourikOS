@@ -22,15 +22,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from claims import VARIANTS as TUNING_VARIANTS
-from repos import LAKEBED, REPOS
+from repos import LAKEBED, PLAYWRIGHT, REPOS
 
 REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-         "start-desktop", "db-clone", "merge", "worktree")
-EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "merge"}
+         "start-desktop", "browser", "db-clone", "merge", "worktree")
+EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge"}
 SINGLE_ELSEWHERE = {"install-cold", "build"}
 COLD = {"clone", "install-cold"}
 PROVIDES = {"install-cold": "installed", "install-warm": "installed", "build": "built"}
@@ -61,6 +61,10 @@ PR_SET_CHILD_SUBREAPER = 36
 PNPM_STORE_ON_OTHER_DEVICE = ".pnpm-store"
 WORKTREE_READY = Path("/usr/local/lib/tourikos/worktree-ready")
 HOOKS_OFF = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
+BROWSER_DRIVE = Path(__file__).resolve().parent / "browser.sh"
+BROWSER_STEPS = ("open", "snapshot", "screenshot", "reload", "snapshot-2", "close")
+CHROME = Path("/opt/google/chrome/chrome")
+PLAYWRIGHT_CLI = Path("/usr/local/bin/playwright-cli")
 
 
 def sh(command, check=True, **kwargs):
@@ -106,7 +110,7 @@ def steps(repo, fs, everywhere=False, box=False):
              ("install-warm", None, "eatmydata")]
     found += [(task, None, "stock") for task in ("build", "typecheck", "test") if task in tasks]
     found.append(("git-status", None, "stock"))
-    found += [(task, None, "stock") for task in ("start", "start-desktop", "db-clone") if task in tasks]
+    found += [(task, None, "stock") for task in ("start", "start-desktop", "browser", "db-clone") if task in tasks]
     if postgres and "db-clone" in tasks:
         found.append(("db-clone", None, "pg-nosync"))
     found.append(("merge", None, "stock"))
@@ -606,6 +610,9 @@ class Bench:
             for mount in mounts:
                 sudo("umount", str(mount))
         result["ok"] = result["ok"] and bool(spec.get("ready") or result["exit_code"] in spec.get("ok", (0,)))
+        if task == "browser":
+            result.update(self.browser_outcome(tmp, result["log"]))
+            result["ok"] = result["ok"] and result["browser_named"] and list(result["browser_seconds"]) == list(BROWSER_STEPS)
         if fact and result["ok"] and not mounts and variant != "package-caches":
             self.state.add(fact)
         return {**context, **result}
@@ -626,7 +633,19 @@ class Bench:
             merge_base = f" --merge-base={base[0]}" if base else ""
             return {"run": f"git merge-tree --write-tree --name-only{merge_base} {ours} {theirs}", "ok": (0, 1),
                     "cwd": self.main}
+        if task == "browser":
+            browser = profile["tasks"][task]
+            cli = "playwright-cli" if self.run.args.box else f"npx --yes {PLAYWRIGHT} cli"
+            return {**browser, "run": f"cd \"$RIG_TMP\" && bash {shlex.quote(str(BROWSER_DRIVE))} "
+                                      f"{shlex.quote(browser['url'])} {cli}", "cwd": self.base}
         return {**profile["tasks"][task], "cwd": self.base}
+
+    def browser_outcome(self, tmp, log):
+        found = re.findall(r"^rig-browser (\S+) (\d+)$", (self.run.dir / log).read_text(errors="replace"), re.M)
+        names = self.profile["tasks"]["browser"]["names"]
+        snapshots = [tmp / f"{name}.txt" for name in ("snapshot", "snapshot-2")]
+        return {"browser_seconds": {name: int(micros) / 1e6 for name, micros in found},
+                "browser_named": all(path.exists() and names in path.read_text(errors="replace") for path in snapshots)}
 
     def start_helper(self, spec, variant):
         if "after" not in spec:
@@ -776,6 +795,11 @@ def prerequisites(args, items):
         template = output(["git", "config", "--system", "--get", "init.templateDir"])
         if not os.access(WORKTREE_READY, os.X_OK) or not Path(template, "hooks", "post-checkout").is_file():
             missing.append("81-worktrees for the hook strategy")
+    if any(item["task"] == "browser" for item in items):
+        if not os.access(CHROME, os.X_OK):
+            missing.append("Google Chrome for the browser task (rig/setup.sh, or 91-browser on a box)")
+        if args.box and not os.access(PLAYWRIGHT_CLI, os.X_OK):
+            missing.append("91-browser for the browser task")
     missing += [f"/opt/node-{major}" for major in (20, 22, 24) if not Path(f"/opt/node-{major}/bin/node").exists()]
     missing += [f"{tuning_file(variant)} for the {variant} variant" for variant in sorted(variants)
                 if variant in TUNING_VARIANTS and not tuning_file(variant).exists()]
@@ -840,6 +864,8 @@ def environment(args, run_id, apt, found_probes):
         "zfs": output("zfs version | head -n 1"),
         "postgres_image": output(["docker", "image", "inspect", "-f", "{{index .RepoDigests 0}}", POSTGRES_IMAGE]),
         "lakebed": LAKEBED,
+        "chrome": output(f"{CHROME} --version"),
+        "playwright": PLAYWRIGHT,
     }
     return {
         "run": run_id,

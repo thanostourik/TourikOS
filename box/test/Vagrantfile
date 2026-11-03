@@ -1,4 +1,5 @@
 VM_NAME = ENV.fetch("BOX_TEST_VM", "tourikos-box")
+MEMORY_MB = Integer(ENV.fetch("BOX_TEST_MEMORY_MB", "6144"))
 DATA_DISK_MB = 16384
 
 machine_folder = `VBoxManage list systemproperties`[/^Default machine folder:\s+(.+)$/, 1]
@@ -15,7 +16,8 @@ Vagrant.configure("2") do |config|
     vb.name = VM_NAME
     vb.linked_clone = true
     vb.cpus = 4
-    vb.memory = 8192
+    vb.memory = MEMORY_MB
+    vb.customize ["modifyvm", :id, "--nested-hw-virt", "on"]
 
     # Attach only on the first up: attaching again after a snapshot would replace
     # the snapshot's differencing image with this frozen original.

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+playwright=/opt/node-packages/node_modules/playwright
+skill=/opt/node-packages/node_modules/playwright-core/lib/tools/skills/playwright-cli
+sources=/etc/apt/sources.list.d/google-chrome.sources
+
+[[ -f $playwright/cli.js && -f $skill/SKILL.md ]] || die "needs Playwright from 71-agent-packages: apply that module first"
+
+# Chrome's postinst and its daily cron job rewrite this file once Chrome is installed, so it is written only when missing
+if [[ ! -f $sources ]]; then
+  key=$(curl -fsSL https://dl.google.com/linux/linux_signing_key.pub)
+  ensure_file "$sources" 644 root <<SOURCES
+Types: deb
+URIs: https://dl.google.com/linux/chrome-stable/deb/
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By:
+$(sed -e 's/^$/./' -e 's/^/ /' <<<"$key")
+SOURCES
+fi
+ensure_packages --latest google-chrome-stable
+ensure_file /usr/local/bin/playwright-cli 755 root <"$MODULE_DIR/playwright-cli"
+ensure_environment PLAYWRIGHT_MCP_FILE_PATHS=absolute
+ensure_skill "$skill"

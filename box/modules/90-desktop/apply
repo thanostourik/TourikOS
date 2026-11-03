@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+SCHEMAS=/usr/share/glib-2.0/schemas
+
+[[ -d $LIB/world/start.d ]] || die "needs 80-worlds: $LIB/world/start.d is missing"
+
+ensure_packages openbox xdotool wmctrl imagemagick ffmpeg at-spi2-core python3-dogtail libglib2.0-bin
+ensure_file "$SCHEMAS/90-tourikos.gschema.override" 644 root <"$MODULE_DIR/90-tourikos.gschema.override"
+if [[ $CHANGED == yes ||
+  $(GSETTINGS_BACKEND=memory gsettings get org.gnome.desktop.interface toolkit-accessibility) != true ]]; then
+  glib-compile-schemas "$SCHEMAS"
+  changed "compiled $SCHEMAS with toolkit-accessibility on"
+fi
+ensure_file "$LIB/world/start.d/20-window-manager" 755 root <"$MODULE_DIR/20-window-manager"
+ensure_skill "$MODULE_DIR/desktop"

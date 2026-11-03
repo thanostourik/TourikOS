@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+SKILL_SOURCE=/opt/node-packages/node_modules/playwright-core/lib/tools/skills/playwright-cli
+SKILL_FOLDERS=(/etc/claude-code/.claude/skills/playwright-cli /etc/codex/skills/playwright-cli)
+SOURCES=/etc/apt/sources.list.d/google-chrome.sources
+EVIDENCE=$TOURIKOS_HOME/.local/state/tourikos/evidence
+PNG='89 50 4e 47 0d 0a 1a 0a'
+WEBM='1a 45 df a3'
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+out=$tmp/out
+meet=$tmp/meet
+cd "$tmp"
+
+worlds=()
+cleanup() {
+  local pid folder
+  for pid in "${worlds[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for folder in $(sed -n 's/^evidence=//p' "$out/facts" "$meet"/out-? 2>/dev/null); do
+    if [[ $folder == "$EVIDENCE"/?* && $folder != *..* ]]; then rm -rf "$folder"; fi
+  done
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+new_nonce() {
+  od -An -N6 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+make_page() {
+  mkdir -p "$1"
+  cat >"$1/index.html" <<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>TourikOS check $2</title>
+</head>
+<body>
+<h1>TourikOS check</h1>
+<p id="status">not clicked</p>
+<button>Load data</button>
+<script>
+console.log("tourikos-check console $2");
+document.querySelector("button").onclick = async () => {
+  const response = await fetch("data.json");
+  document.getElementById("status").textContent = "loaded " + (await response.json()).nonce;
+};
+</script>
+</body>
+</html>
+HTML
+  printf '{"nonce": "%s"}\n' "$2" >"$1/data.json"
+}
+
+chrome_is_current() {
+  local installed candidate version
+  installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' google-chrome-stable 2>&1)
+  [[ $installed == "installed "* ]] || { echo "google-chrome-stable is not installed: $installed"; return 1; }
+  installed=${installed#installed }
+  candidate=$(LC_ALL=C apt-cache policy google-chrome-stable | sed -n 's/^  Candidate: //p')
+  apt-cache madison google-chrome-stable | awk -F'|' -v version="$candidate" '
+    { gsub(/ /, "", $2) } $2 == version && $3 ~ /dl\.google\.com\/linux\// { found = 1 } END { exit !found }' ||
+    { echo "the candidate $candidate of google-chrome-stable doesn't come from dl.google.com/linux/"; return 1; }
+  [[ $installed == "$candidate" ]] || { echo "Chrome $installed is installed, the candidate is $candidate"; return 1; }
+  version=$(as_user /opt/google/chrome/chrome --version 2>/dev/null)
+  [[ ${version% } == "Google Chrome ${installed%-*}" ]] || { echo "chrome --version prints: $version"; return 1; }
+}
+
+sources_ok() {
+  local signed
+  [[ $(stat -c '%a %U' "$SOURCES") == '644 root' ]] || { stat -c '%n %a %U' "$SOURCES"; return 1; }
+  grep -q '^URIs: https://dl\.google\.com/linux/' "$SOURCES" || { cat "$SOURCES"; return 1; }
+  signed=$(sed -n 's/^Signed-By: *//p' "$SOURCES")
+  if [[ -n $signed ]]; then
+    [[ -f $signed ]] || { echo "Signed-By names $signed, which is missing"; return 1; }
+  else
+    grep -q '^ -----BEGIN PGP PUBLIC KEY BLOCK-----$' "$SOURCES" || { cat "$SOURCES"; return 1; }
+  fi
+}
+
+wrapper_installed() {
+  [[ $(stat -c '%a %U' /usr/local/bin/playwright-cli) == '755 root' ]] || { stat -c '%a %U' /usr/local/bin/playwright-cli; return 1; }
+  cmp /usr/local/bin/playwright-cli "$MODULE_DIR/playwright-cli"
+}
+
+paths_absolute() {
+  grep -qxE 'PLAYWRIGHT_MCP_FILE_PATHS="?absolute"?' /etc/environment || { grep PLAYWRIGHT /etc/environment; return 1; }
+  [[ $(in_user_manager printenv PLAYWRIGHT_MCP_FILE_PATHS) == absolute ]]
+}
+
+skill_installed() {
+  local folder wrong
+  for folder in "${SKILL_FOLDERS[@]}"; do
+    prints_nothing diff -r "$SKILL_SOURCE" "$folder" || return 1
+    wrong=$(find "$folder" \( -type f ! -perm 644 \) -o \( -type d ! -perm 755 \) -o ! -user root -o ! -group root)
+    [[ -z $wrong ]] || { echo "not root-owned with mode 644 or 755: $wrong"; return 1; }
+  done
+}
+
+front_matter_ok() {
+  local name
+  name=$(sed -n '1,/^---$/s/^name: *//p' "${SKILL_FOLDERS[0]}/SKILL.md")
+  [[ $name == playwright-cli ]] || { echo "name: $name"; return 1; }
+  [[ -n $skill_description && $(printf %s "$skill_description" | wc -c) -le 300 ]] || { echo "description: $skill_description"; return 1; }
+}
+
+fact() {
+  sed -n "s/^$1=//p" "$out/facts"
+}
+
+links() {
+  grep -o '](/[^)]*)' "$out/$1" | sed 's/^](//; s/)$//'
+}
+
+signature() {
+  head -c "$2" "$1" | od -An -tx1 | xargs
+}
+
+exited_0() {
+  local name
+  for name in "$@"; do
+    [[ $(cat "$out/$name.exit" 2>/dev/null) == 0 ]] ||
+      { echo "$name exited $(cat "$out/$name.exit" 2>/dev/null)"; cat "$out/$name" 2>/dev/null; return 1; }
+  done
+}
+
+holds() {
+  local name=$1 text
+  shift
+  exited_0 "$name" || return 1
+  for text in "$@"; do
+    grep -qF -- "$text" "$out/$name" || { echo "$name lacks: $text"; cat "$out/$name"; return 1; }
+  done
+}
+
+evidence_ok() {
+  local evidence world
+  evidence=$(fact evidence)
+  world=$(fact world)
+  [[ $evidence =~ ^$EVIDENCE/[0-9]{8}T[0-9]{6}Z-$world$ && $world =~ ^[0-9a-f]{8}$ ]] || { cat "$out/facts"; return 1; }
+  [[ $(fact output) == "$evidence" ]] || { cat "$out/facts"; return 1; }
+}
+
+chrome_processes() {
+  local pid
+  for pid in $(cat "/sys/fs/cgroup$(fact cgroup)/cgroup.procs"); do
+    printf '%s\t%s\n' "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+  done
+}
+
+sandboxed() {
+  local pid line browser= renderers=0 userns
+  while IFS=$'\t' read -r pid line; do
+    [[ $line == '/opt/google/chrome/chrome '* ]] || continue
+    if [[ " $line " != *' --type='* ]]; then
+      browser=" $line "
+    elif [[ " $line " == *' --type=renderer '* ]]; then
+      renderers=$((renderers + 1))
+      userns=$(readlink "/proc/$pid/ns/user")
+      [[ $userns != "$(fact userns)" ]] || { echo "renderer $pid shares the world's user namespace $userns"; return 1; }
+    fi
+  done < <(chrome_processes)
+  [[ -n $browser ]] || { echo "no Chrome browser process in the world's cgroup:"; chrome_processes; return 1; }
+  [[ $browser =~ \ --headless[\ =] && $browser != *' --no-sandbox '* ]] || { echo "$browser"; return 1; }
+  [[ $renderers -gt 0 ]] || { echo "no renderer in the world's cgroup"; return 1; }
+}
+
+daemon_private() {
+  local dir session socket leaked
+  dir=$(fact dir)
+  session=$(compgen -G "$dir/playwright/*/default.session" | head -n 1)
+  [[ -n $session ]] || { echo "no default.session in $dir/playwright"; ls -lR "$dir/playwright" 2>&1; return 1; }
+  socket=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["socketPath"])' "$session")
+  [[ $socket == "$dir/tmp/"* ]] || { echo "socketPath $socket"; return 1; }
+  leaked=$(grep -rl -- "$dir/" "$TOURIKOS_HOME/.cache/ms-playwright/daemon" 2>/dev/null || true)
+  [[ -z $leaked ]] || { echo "the host's daemon folder names the world: $leaked"; return 1; }
+}
+
+clicked() {
+  exited_0 click && holds snapshot-2 "loaded $nonce"
+}
+
+fetch_listed() {
+  exited_0 requests && grep -qE '\[GET\] http://127\.0\.0\.1:3000/data\.json => \[200\]' "$out/requests" ||
+    { cat "$out/requests"; return 1; }
+}
+
+screenshot_saved() {
+  local link
+  exited_0 screenshot || return 1
+  link=$(links screenshot | head -n 1)
+  [[ $link =~ ^$(fact evidence)/page-[^/]+\.png$ && $(signature "$link" 8) == "$PNG" ]] || { cat "$out/screenshot"; return 1; }
+}
+
+named_saved() {
+  exited_0 named && [[ $(signature "$(fact evidence)/named.png" 8) == "$PNG" ]]
+}
+
+video_link() {
+  links video-stop | grep -E "^$(fact evidence)/video-[^/]+\\.webm\$" | head -n 1
+}
+
+video_saved() {
+  local video
+  exited_0 video-start video-stop || return 1
+  video=$(video_link)
+  [[ -n $video && $(signature "$video" 4) == "$WEBM" ]] || { cat "$out/video-stop"; return 1; }
+}
+
+video_has_frames() {
+  local frames
+  frames=$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$(video_link)")
+  [[ $frames =~ ^[0-9]+$ && $frames -gt 0 ]] || { echo "frames: $frames"; return 1; }
+}
+
+trace_link() {
+  links "$1" | grep -E "^$(fact evidence)/traces/trace-[0-9]+\\.$2\$" | head -n 1
+}
+
+trace_saved() {
+  local kind file
+  exited_0 tracing-start tracing-stop || return 1
+  for kind in trace network; do
+    [[ -n $(trace_link tracing-start "$kind") ]] || { cat "$out/tracing-start"; return 1; }
+    file=$(trace_link tracing-stop "$kind")
+    [[ -n $file && -s $file ]] || { echo "no $kind file: $file"; cat "$out/tracing-stop"; return 1; }
+  done
+}
+
+evidence_kept() {
+  local file
+  [[ -n $(fact dir) && ! -e $(fact dir) ]] || { echo "the world folder $(fact dir) is still there"; return 1; }
+  for file in "$(links screenshot | head -n 1)" "$(fact evidence)/named.png" "$(video_link)" \
+    "$(trace_link tracing-stop trace)" "$(trace_link tracing-stop network)"; do
+    [[ -s $file ]] || { echo "missing: $file"; return 1; }
+  done
+}
+
+headed_drawn() {
+  exited_0 headed-open headed-windows headed-close && grep -qE '^[0-9]+$' "$out/headed-windows"
+}
+
+MAIN='
+page=$1 out=$2 nonce=$3
+{
+  echo "world=$TOURIKOS_WORLD_ID"
+  echo "dir=$TOURIKOS_WORLD_DIR"
+  echo "evidence=$TOURIKOS_EVIDENCE_DIR"
+  echo "output=$PLAYWRIGHT_MCP_OUTPUT_DIR"
+  echo "cgroup=$(cut -d: -f3 /proc/self/cgroup)"
+  echo "userns=$(readlink /proc/self/ns/user)"
+} > "$out/facts"
+python3 -m http.server 3000 --bind 127.0.0.1 --directory "$page" > /dev/null 2>&1 &
+for i in $(seq 100); do curl -s -o /dev/null http://127.0.0.1:3000/ && break; sleep 0.05; done
+cli() {
+  local name=$1
+  shift
+  playwright-cli "$@" > "$out/$name" 2>&1
+  echo $? > "$out/$name.exit"
+}
+cli open open http://127.0.0.1:3000/
+: > "$out/opened"
+for i in $(seq 600); do [ -e "$out/inspected" ] && break; sleep 0.1; done
+cli video-start video-start
+cli tracing-start tracing-start
+cli snapshot-1 snapshot
+cli click click "getByRole('"'"'button'"'"', { name: '"'"'Load data'"'"' })"
+cli snapshot-2 snapshot
+cli console console
+cli requests requests
+cli screenshot screenshot
+cli named screenshot --filename="$TOURIKOS_EVIDENCE_DIR/named.png"
+cli tracing-stop tracing-stop
+cli video-stop video-stop
+if command -v xdotool > /dev/null; then
+  cli headed-open -s=headed open --headed http://127.0.0.1:3000/
+  timeout 10 xdotool search --sync --name "TourikOS check $nonce" > "$out/headed-windows" 2>&1
+  echo $? > "$out/headed-windows.exit"
+  cli headed-close -s=headed close
+fi
+git status --porcelain > "$out/status" 2>&1
+cli close close
+'
+
+SIDE='
+meet=$1 side=$2 other=$3 page=$4
+echo "evidence=$TOURIKOS_EVIDENCE_DIR"
+python3 -m http.server 3000 --bind 127.0.0.1 --directory "$page" > /dev/null 2>&1 &
+for i in $(seq 100); do curl -s -o /dev/null http://127.0.0.1:3000/ && break; sleep 0.05; done
+playwright-cli open http://127.0.0.1:3000/ > /dev/null 2>&1
+echo "open=$?"
+: > "$meet/open-$side"
+for i in $(seq 300); do [ -e "$meet/open-$other" ] && break; sleep 0.1; done
+playwright-cli snapshot 2>&1 | grep "Page Title"
+echo "listed=$(playwright-cli list --all 2>&1 | grep -c "^- browser \"")"
+: > "$meet/read-$side"
+for i in $(seq 300); do [ -e "$meet/read-$other" ] && break; sleep 0.1; done
+playwright-cli close > /dev/null 2>&1
+echo "close=$?"
+'
+
+own_page_only() {
+  local side=$1 own=$2 other=$3 text
+  text=$(cat "$meet/out-$side")
+  [[ $text == *$'\nopen=0\n'* && $text == *"- Page Title: TourikOS check $own"* && $text =~ $'\n'listed=[01]$'\n' &&
+    $text == *$'\nclose=0'* && $text != *"$other"* ]] || { echo "$side: $text"; return 1; }
+}
+
+two_worlds() {
+  local nonce_a nonce_b jobs=()
+  nonce_a=$(new_nonce)
+  nonce_b=$(new_nonce)
+  as_user mkdir -p "$meet/a" "$meet/b"
+  make_page "$tmp/page-a" "$nonce_a"
+  make_page "$tmp/page-b" "$nonce_b"
+  chown -R "$TOURIKOS_USER:$TOURIKOS_GROUP" "$tmp/page-a" "$tmp/page-b"
+  in_world -C "$meet/a" bash -c "$SIDE" side "$meet" a b "$tmp/page-a" >"$meet/out-a" 2>&1 &
+  jobs+=($!)
+  in_world -C "$meet/b" bash -c "$SIDE" side "$meet" b a "$tmp/page-b" >"$meet/out-b" 2>&1 &
+  jobs+=($!)
+  worlds+=("${jobs[@]}")
+  wait "${jobs[@]}" || true
+  own_page_only a "$nonce_a" "$nonce_b" && own_page_only b "$nonce_b" "$nonce_a"
+}
+
+assert "Chrome comes from Google's repository and is the candidate version" chrome_is_current
+assert "Google's apt source is root's, mode 644, and names its key" sources_ok
+assert "/usr/local/bin/playwright-cli is the module's, root-owned, mode 755" wrapper_installed
+version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' \
+  /opt/node-packages/node_modules/playwright-core/package.json)
+assert_in_shells "notty pty" "playwright-cli is on PATH and runs the box's Playwright" \
+  "^/usr/local/bin/playwright-cli"$'\n'"(Version )?${version//./\\.}\$" 'command -v playwright-cli; playwright-cli --version'
+assert "PLAYWRIGHT_MCP_FILE_PATHS is absolute in /etc/environment and the user manager" paths_absolute
+assert "both skill folders equal Playwright's skill, root-owned, files 644 and folders 755" skill_installed
+skill_description=$(sed -n '1,/^---$/s/^description: *//p' "${SKILL_FOLDERS[0]}/SKILL.md")
+assert "the skill is named playwright-cli, and its description is at most 300 bytes" front_matter_ok
+
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the playwright-cli skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts playwright-cli
+else
+  skip "the playwright-cli skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+
+if [[ ! -x /usr/local/bin/tourikos-world ]]; then
+  skip "the browser in a world" 'needs 80-worlds'
+  finish
+  exit
+fi
+
+nonce=$(new_nonce)
+make_page "$tmp/page" "$nonce"
+mkdir -p "$out" "$meet"
+chown -R "$TOURIKOS_USER:$TOURIKOS_GROUP" "$tmp/page" "$out" "$meet"
+as_user git init -q "$tmp/repo"
+as_user git -C "$tmp/repo" -c user.name=check -c user.email=check@tourikos commit -q --allow-empty -m init
+in_world -C "$tmp/repo" bash -c "$MAIN" main "$tmp/page" "$out" "$nonce" >"$out/world.log" 2>&1 &
+main_world=$!
+worlds+=("$main_world")
+for _ in {1..600}; do
+  if [[ -e $out/opened ]] || ! kill -0 "$main_world" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+
+assert "the world's evidence folder is its own, and the CLI's output folder" evidence_ok
+assert "playwright-cli open with no config opens the check page" holds open "- Page Title: TourikOS check $nonce"
+assert "Chrome runs headless with its sandbox, its renderers in their own user namespace" sandboxed
+assert "the session file is in the world's own daemon folder, its socket in the world's tmp" daemon_private
+as_user touch "$out/inspected"
+wait "$main_world" || true
+
+assert "snapshot lists the button and the page's text" holds snapshot-1 'button "Load data"' 'not clicked'
+assert "click runs the page's fetch, and the next snapshot shows it" clicked
+assert "console shows the page's log line and no error" holds console "[LOG] tourikos-check console $nonce" 'Errors: 0'
+assert "requests shows the page's fetch" fetch_listed
+assert "an unnamed screenshot lands in the evidence folder, printed absolute" screenshot_saved
+assert "a screenshot named with the evidence folder's path lands there" named_saved
+assert "the video lands in the evidence folder as WebM" video_saved
+if command -v ffprobe >/dev/null; then
+  assert "the video has frames" video_has_frames
+else
+  skip "the video has frames" 'needs 90-desktop'
+fi
+assert "the trace lands in the evidence folder's traces/" trace_saved
+assert "git status in the start folder shows nothing the browser wrote" prints_nothing cat "$out/status"
+assert "after the world ends, its folder is gone and the evidence is kept" evidence_kept
+note "the evidence folder holds $(find "$(fact evidence)" -type f | wc -l) files, $(du -sk "$(fact evidence)" | cut -f1) KB"
+assert "close exits 0" exited_0 close
+if [[ -e $out/headed-windows.exit ]]; then
+  assert "open --headed draws a window titled with the page in the world's display" headed_drawn
+else
+  skip "open --headed draws a window titled with the page in the world's display" 'needs 90-desktop'
+fi
+assert "two worlds' default sessions at once each see only their own page and browser" two_worlds
+
+finish

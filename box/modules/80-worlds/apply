@@ -4,7 +4,7 @@ source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 LIB=/usr/local/lib/tourikos
 SETTINGS=$TOURIKOS_HOME/.t3/userdata/settings.json
 
-ensure_packages passt xvfb
+ensure_packages passt xvfb dbus-daemon gnu-coreutils
 
 for dir in "$LIB" "$LIB/world" "$LIB/world/bin" "$LIB/world/start.d"; do
   ensure_dir "$dir" 755 root

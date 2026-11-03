@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+OVERRIDE=/usr/share/glib-2.0/schemas/90-tourikos.gschema.override
+SKILL_ROOTS=(/etc/claude-code/.claude/skills/desktop /etc/codex/skills/desktop)
+EVIDENCE=$TOURIKOS_HOME/.local/state/tourikos/evidence
+APP=tourikos-check-app
+START_LIMIT_US=270000
+IDLE_LIMIT_BYTES=$((54 << 20))
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+cd "$tmp"
+as_user cp "$MODULE_DIR/check-app.py" "$tmp/check-app.py"
+nonce=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+TITLE="Tourikos check $nonce"
+
+worlds=()
+probes=0
+cleanup() {
+  local id folder
+  for id in "${worlds[@]}"; do
+    for folder in "$EVIDENCE"/*-"$id"; do
+      if [[ -d $folder ]]; then rm -rf "$folder"; fi
+    done
+  done
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+median() {
+  sort -n | awk '{ value[NR] = $1 } END { print value[int((NR + 1) / 2)] }'
+}
+
+world_gone() {
+  local id=$1 left
+  for _ in {1..20}; do
+    left=()
+    if [[ -e /tmp/tourikos-worlds/$id ]]; then left+=("folder /tmp/tourikos-worlds/$id"); fi
+    if [[ -n $(user_systemctl list-units --all --plain --no-legend "tourikos-world-$id.scope") ]]; then
+      left+=("unit tourikos-world-$id.scope")
+    fi
+    if [[ ${#left[@]} -eq 0 ]]; then return 0; fi
+    sleep 0.1
+  done
+  printf 'left after 2 s: %s\n' "${left[*]}"
+  return 1
+}
+
+first_number() {
+  awk '{ print $1 + 0 }'
+}
+
+saw_world() {
+  local id
+  probes=$((probes + 1))
+  id=$(sed -n 's/^id=//p' <<<"$1" | head -n 1)
+  if [[ $id =~ ^[0-9a-f]{8}$ ]]; then worlds+=("$id"); fi
+}
+
+assert_match "the desktop packages are installed" $'^(install ok installed\n){7}install ok installed$' \
+  dpkg-query -W -f='${Status}\n' openbox xdotool wmctrl imagemagick ffmpeg at-spi2-core python3-dogtail libglib2.0-bin
+assert_match "the tools are on PATH" $'^(/[^\n]+\n){6}/[^\n]+$' command -v openbox xdotool wmctrl import compare ffmpeg ffprobe
+accessibility_on() {
+  cmp "$MODULE_DIR/90-tourikos.gschema.override" "$OVERRIDE" &&
+    [[ $(GSETTINGS_BACKEND=memory gsettings get org.gnome.desktop.interface toolkit-accessibility) == true &&
+      $(in_user_manager gsettings get org.gnome.desktop.interface toolkit-accessibility) == true ]] ||
+    { echo "compiled default or the user manager's value isn't true"; return 1; }
+}
+assert "accessibility is on box-wide" accessibility_on
+assert "the window manager's start.d program is the module's, root, 755" bash -c '
+cmp "$1" "$2" && [[ $(stat -c "%a %U" "$2") == "755 root" ]]' _ "$MODULE_DIR/20-window-manager" "$LIB/world/start.d/20-window-manager"
+skill_description=$(sed -n 's/^description: //p' "$MODULE_DIR/desktop/SKILL.md")
+skill_installed() {
+  local root kinds
+  for root in "${SKILL_ROOTS[@]}"; do
+    diff -r "$MODULE_DIR/desktop" "$root" || return 1
+    kinds=$(find "$root" -printf '%y %m %u\n' | sort -u)
+    [[ $kinds == $'d 755 root\nf 644 root' ]] || { echo "$root: $kinds"; return 1; }
+  done
+  [[ ${#skill_description} -ge 1 && ${#skill_description} -le 300 ]]
+}
+assert "the desktop skill is installed for both harnesses (description: ${#skill_description} bytes)" skill_installed
+
+display=$(in_world sh -c 'wmctrl -m; python3 -I -c "from Xlib.display import Display; s = Display().screen(); print(s.width_in_pixels, s.height_in_pixels, s.root_depth)"; echo "id=$TOURIKOS_WORLD_ID"' 2>&1)
+saw_world "$display"
+display_managed() {
+  grep -qx 'Name: Openbox' <<<"$display" && grep -qx '1280 800 24' <<<"$display" || { echo "$display"; return 1; }
+}
+assert "openbox manages the 1280x800x24 display before the command starts" display_managed
+
+FLOW='
+title=$1 app=$2
+E=$TOURIKOS_EVIDENCE_DIR
+echo "id=$TOURIKOS_WORLD_ID"
+echo "evidence=$E"
+dump() { python3 -c "from dogtail.tree import root; root.application(\"$app\").dump()" > "$E/$1" 2>&1; }
+setsid -f python3 -I check-app.py "$title" > "$TMPDIR/app.log" 2>&1
+timeout 10 xdotool search --sync --onlyvisible --name "^$title\$" windowactivate --sync > /dev/null
+activate=$?
+echo "activate=$activate"
+[ "$activate" = 0 ] || cat "$TOURIKOS_WORLD_DIR/log/20-window-manager"
+echo "active=$(xdotool getactivewindow getwindowname)"
+sleep 1
+dump tree-before.txt
+import -window root "$E/before.png"
+import -window root "$E/before-2.png"
+setsid -f sh -c "echo \$\$ > \"\$TMPDIR/ffmpeg.pid\"; exec ffmpeg -nostdin -f x11grab -framerate 15 \
+  -video_size 1280x800 -i \"\$DISPLAY\" -pix_fmt yuv420p \"\$TOURIKOS_EVIDENCE_DIR/flow.mp4\"" \
+  > "$TMPDIR/ffmpeg.log" 2>&1
+sleep 1
+xdotool type --delay 50 Ada
+python3 -c "
+from dogtail.tree import root
+app = root.application(\"$app\")
+print(\"entry=\" + app.child(name=\"Name\").text)
+app.child(roleName=\"button\", name=\"Greet\").click()
+print(\"label=\" + app.child(roleName=\"label\", name=\"Hello, Ada\").name)
+" 2>&1 | grep -E "^(entry|label)=|Error"
+sleep 1
+recorder=$(cat "$TMPDIR/ffmpeg.pid")
+kill -INT "$recorder"
+while kill -0 "$recorder" 2> /dev/null; do sleep 0.1; done
+dump tree-after.txt
+import -window root "$E/after.png"
+out=$(compare -metric AE -fuzz 1% "$E/before.png" "$E/before-2.png" "$E/diff-same.png" 2>&1)
+echo "same=$? $out"
+out=$(compare -metric AE -fuzz 1% "$E/before.png" "$E/after.png" "$E/diff.png" 2>&1)
+echo "diff=$? $out"
+echo "frames=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$E/flow.mp4")"
+'
+flow=$(in_world -C "$tmp" bash -c "$FLOW" flow "$TITLE" "$APP" 2>&1)
+saw_world "$flow"
+flow_fact() {
+  sed -n "s/^$1=//p" <<<"$flow" | head -n 1
+}
+E=$(flow_fact evidence)
+tree_lines() {
+  sed 's/^ *//' "$E/$1" 2>/dev/null
+}
+tree_has() {
+  local file=$1 line
+  shift
+  for line in "$@"; do
+    tree_lines "$file" | grep -qxF "$line" || { echo "$file lacks $line:"; cat "$E/$file" 2>&1; echo "$flow"; return 1; }
+  done
+}
+assert "dogtail reads the check app's tree with its entry and button" tree_has tree-before.txt \
+  "[frame | $TITLE]" "[text | Name]" "[button | Greet]" "[label | Waiting]"
+assert_match "xdotool windowactivate works" "^0 $TITLE\$" echo "$(flow_fact activate) $(flow_fact active)"
+assert_match "xdotool types into the entry" '^Ada$' flow_fact entry
+label_changes() {
+  [[ $(flow_fact label) == "Hello, Ada" ]] && tree_has tree-after.txt "[label | Hello, Ada]" &&
+    ! tree_lines tree-before.txt | grep -qxF "[label | Hello, Ada]" || { echo "$flow"; return 1; }
+}
+assert "dogtail clicks the button, and the label changes" label_changes
+same=$(flow_fact same)
+diff=$(flow_fact diff)
+same_pixels=$(cut -d' ' -f2- <<<"$same" | first_number)
+diff_pixels=$(cut -d' ' -f2- <<<"$diff" | first_number)
+assert "two screenshots of the same state differ by 0 pixels, and before/after by more (same: $same_pixels, diff: $diff_pixels)" \
+  bash -c '[[ $1 == "0 "* && $2 -eq 0 && $3 == "1 "* && $4 -gt 0 ]] || { echo "same=$1"; echo "diff=$3"; exit 1; }' \
+  _ "$same" "$same_pixels" "$diff" "$diff_pixels"
+frames=$(flow_fact frames)
+assert "ffmpeg records the display (${frames:-no} frames)" bash -c '[[ $1 =~ ^[0-9]+$ && $1 -gt 0 ]]' _ "$frames"
+evidence_stays() {
+  local file sizes
+  [[ $E == "$EVIDENCE/"* && -d $E ]] || { echo "evidence: $E"; return 1; }
+  for file in tree-before.txt tree-after.txt before.png before-2.png after.png diff-same.png diff.png flow.mp4; do
+    [[ -s $E/$file ]] || { echo "missing $E/$file"; ls -A "$E"; return 1; }
+  done
+  sizes=$(identify -format '%w %h\n' "$E/before.png" "$E/before-2.png" "$E/after.png" "$E/diff-same.png" "$E/diff.png")
+  [[ $sizes == "$(printf '1280 800\n%.0s' {1..5})" ]] || { echo "$sizes"; return 1; }
+}
+assert "the evidence stays after the world ends" evidence_stays
+
+CHROMIUM='
+name=$1 ready=$TMPDIR/ready done=$TMPDIR/done
+echo "id=$TOURIKOS_WORLD_ID"
+node -e "
+const fs = require(\"fs\");
+const { chromium } = require(\"playwright\");
+(async () => {
+  const browser = await chromium.launch({ headless: false, args: [\"--force-renderer-accessibility\"] });
+  const page = await browser.newPage();
+  await page.setContent(\"<button>\" + process.argv[1] + \"</button>\");
+  fs.writeFileSync(process.argv[2], \"\");
+  while (!fs.existsSync(process.argv[3])) await new Promise((resolve) => setTimeout(resolve, 100));
+  await browser.close();
+})();
+" "$name" "$ready" "$done" > "$TMPDIR/node.log" 2>&1 &
+node=$!
+for i in $(seq 300); do [ -e "$ready" ] && break; kill -0 $node 2> /dev/null || break; sleep 0.1; done
+[ -e "$ready" ] || { echo "the page never got ready"; cat "$TMPDIR/node.log"; }
+python3 -c "
+import sys, time
+from dogtail.tree import root
+started = time.monotonic()
+button = root.child(name=sys.argv[1], roleName=\"button\")
+print(\"found=\" + button.roleName + \" | \" + button.name)
+print(\"seconds=%.1f\" % (time.monotonic() - started))
+" "$name" 2>&1 | grep -E "^(found|seconds)=|Error"
+: > "$done"
+wait $node
+'
+if [[ -f /opt/node-packages/node_modules/playwright/package.json ]]; then
+  page_name="Tourikos page $nonce"
+  chromium=$(in_world bash -c "$CHROMIUM" chromium "$page_name" 2>&1)
+  saw_world "$chromium"
+  assert "a headed Chromium page from Playwright, with --force-renderer-accessibility, shows its content in the tree ($(sed -n 's/^seconds=//p' <<<"$chromium") s)" \
+    bash -c 'grep -qxF "found=button | $2" <<<"$1" || { echo "$1"; exit 1; }' _ "$chromium" "$page_name"
+else
+  skip "a headed Chromium page from Playwright shows its content in the tree" "needs 71-agent-packages"
+fi
+
+SIDE='
+meet=$1 side=$2 other=$3 title=$4
+echo "id=$TOURIKOS_WORLD_ID"
+wait_for() { for i in $(seq 400); do [ -e "$meet/$1" ] && return 0; sleep 0.05; done; return 1; }
+python3 -I check-app.py "$title" > "$TMPDIR/app.log" 2>&1 &
+timeout 10 xdotool search --sync --onlyvisible --name "^$title\$" > /dev/null
+: > "$meet/up-$side"
+wait_for "up-$other"
+python3 -c "
+from dogtail.tree import root
+for app in root.applications():
+    for window in app.children:
+        print(\"window=\" + app.name + \" | \" + window.name)
+" 2>&1 | grep -E "^window=|Error"
+: > "$meet/done-$side"
+wait_for "done-$other"
+'
+meet=$tmp/meet
+at_spi_bus=/run/user/$TOURIKOS_UID/at-spi/bus_0
+bus_absent=no
+if [[ ! -e $at_spi_bus ]]; then bus_absent=yes; fi
+as_user mkdir "$meet"
+as_user cp "$tmp/check-app.py" "$meet/"
+in_world -C "$meet" bash -c "$SIDE" side "$meet" a b "Tourikos check A-$nonce" >"$meet/out-a" 2>&1 &
+side_a=$!
+in_world -C "$meet" bash -c "$SIDE" side "$meet" b a "Tourikos check B-$nonce" >"$meet/out-b" 2>&1 &
+side_b=$!
+wait "$side_a" "$side_b" || true
+saw_world "$(cat "$meet/out-a")"
+saw_world "$(cat "$meet/out-b")"
+two_worlds() {
+  grep -qxF "window=$APP | Tourikos check A-$nonce" "$meet/out-a" && ! grep -q "B-$nonce" "$meet/out-a" &&
+    grep -qxF "window=$APP | Tourikos check B-$nonce" "$meet/out-b" && ! grep -q "A-$nonce" "$meet/out-b" &&
+    [[ $bus_absent == no || ! -e $at_spi_bus ]] ||
+    { echo "a: $(cat "$meet/out-a")"; echo "b: $(cat "$meet/out-b")"; echo "host bus_0 absent before: $bus_absent"; ls -A "${at_spi_bus%/*}"; return 1; }
+}
+assert "two worlds at once each see only their own app in the tree" two_worlds
+
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the desktop skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts desktop
+else
+  skip "the desktop skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+
+startup=$(in_user_manager env -C "$tmp" bash -c 'tourikos-world true; for i in $(seq 10); do
+  start=$EPOCHREALTIME; tourikos-world true; end=$EPOCHREALTIME; echo $(( ${end//[.,]/} - ${start//[.,]/} ))
+done' | median)
+assert "a world with the desktop starts in at most $((START_LIMIT_US / 1000)) ms: X1 measured Phase 2's world at 170 ms, plus 100 (median of 10: $startup µs)" \
+  test "$startup" -le "$START_LIMIT_US"
+idle=$(for _ in {1..5}; do
+  in_world bash -c 'sleep 3; cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.current"'
+done | median)
+assert "an idle world with the desktop holds at most $((IDLE_LIMIT_BYTES >> 20)) MB: X1 measured Phase 2's world at 4 MB, plus 50 (median of 5: $((idle >> 20)) MB)" \
+  test "$idle" -le "$IDLE_LIMIT_BYTES"
+
+worlds_gone() {
+  local id
+  [[ ${#worlds[@]} -eq $probes ]] || { echo "worlds seen: ${worlds[*]}, probes: $probes"; return 1; }
+  for id in "${worlds[@]}"; do
+    world_gone "$id" || return 1
+  done
+}
+assert "no world the check started leaves a unit or a folder" worlds_gone
+
+finish

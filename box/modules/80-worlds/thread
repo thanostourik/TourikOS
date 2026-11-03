@@ -83,7 +83,8 @@ if ! echo $$ 2> /dev/null > "/sys/fs/cgroup${cgroup#0::}/cgroup.procs"; then
 fi
 while IFS= read -r -d '' variable; do
   case $variable in
-    TOURIKOS_WORLD_ID=* | TOURIKOS_WORLD_DIR=* | TMPDIR=* | TMP=* | TEMP=* | CLAUDE_CODE_TMPDIR=* | DISPLAY=*)
+    TOURIKOS_WORLD_ID=* | TOURIKOS_WORLD_DIR=* | TMPDIR=* | TMP=* | TEMP=* | CLAUDE_CODE_TMPDIR=* | DISPLAY=* | \
+      DBUS_SESSION_BUS_ADDRESS=* | TOURIKOS_EVIDENCE_DIR=* | PLAYWRIGHT_MCP_OUTPUT_DIR=* | ANDROID_TMP=*)
       export "$variable"
       ;;
   esac

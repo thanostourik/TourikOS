@@ -1,0 +1,15 @@
+#!/bin/sh
+openbox &
+pid=$!
+for _ in $(seq 200); do
+  if wmctrl -m > /dev/null 2>&1; then
+    exit 0
+  fi
+  if ! kill -0 "$pid" 2> /dev/null; then
+    echo "openbox exited before it managed the display" >&2
+    exit 1
+  fi
+  sleep 0.01
+done
+echo "openbox didn't manage the display within 2 s" >&2
+exit 1

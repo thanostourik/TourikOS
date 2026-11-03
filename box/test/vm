@@ -23,6 +23,7 @@ Usage: box/test/vm <command>
 
 BOX_TEST_VM selects the VM (default tourikos-box). Its Vagrant state lives in
 $VAGRANT_DOTFILE_PATH, so every checkout reaches the same VM.
+BOX_TEST_MEMORY_MB sets the VM's RAM at every boot (default 6144).
 USAGE
   exit 2
 }

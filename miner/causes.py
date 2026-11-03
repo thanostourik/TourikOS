@@ -284,6 +284,11 @@ SUBCAUSES = {
         ),
     ],
     "gh deprecated-API error": [("gh deprecated-API error", "step 2", lambda call: True)],
+    "browser automation failed": [
+        ("T3's preview tools", "91-browser", lambda call: call.tool.startswith("mcp__t3-code__preview_")),
+        ("Codex's in-app browser", "91-browser", lambda call: call.tool.startswith("mcp__cua_repl__")),
+        ("missing Playwright browser", "none", matching(r"Executable doesn't exist")),
+    ],
 }
 OTHER = "other"
 CLAIMS = {(cause, name): claim for cause, rules in SUBCAUSES.items() for name, claim, _ in rules}
