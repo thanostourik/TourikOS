@@ -83,12 +83,26 @@ def cwd_of(pid: int):
         return None
 
 
-def session(scope: Path):
-    values = cgroup_values(scope)
-    pids = read(scope / "cgroup.procs")
+def members(cgroup: Path):
+    values = cgroup_values(cgroup)
+    pids = read(cgroup / "cgroup.procs")
     if values is None or pids is None:
         return None
-    procs = [p for p in map(process, map(int, pids.split())) if p]
+    return values, [p for p in map(process, map(int, pids.split())) if p]
+
+
+def session(scope: Path, worlds):
+    found = members(scope)
+    if found is None:
+        return None
+    values, procs = found
+    own = {p["pid"] for p in procs}
+    world_usage = {}
+    for name, (world_values, world_procs) in worlds.items():
+        if any(p["ppid"] in own for p in world_procs):
+            values = {key: value + (0 if key == "usage_usec" else world_values[key]) for key, value in values.items()}
+            world_usage[name] = world_values["usage_usec"]
+            procs = procs + world_procs
     pid_set = {p["pid"] for p in procs}
     harness = min((p for p in procs if p["name"] in HARNESS_NAMES), key=lambda p: p["start"], default=None)
     return {
@@ -98,6 +112,7 @@ def session(scope: Path):
         "cwd": harness and cwd_of(harness["pid"]),
         "launchers": sorted({p["ppid"] for p in procs if p["ppid"] not in pid_set}),
         **values,
+        "world_usage": world_usage,
         "procs": procs,
     }
 
@@ -148,7 +163,8 @@ def outside_harnesses(session_pids):
 
 
 def take_sample(labels):
-    sessions = [s for s in map(session, sorted(APP_SLICE.rglob("t3code-*.scope"))) if s]
+    worlds = {path.name: w for path in APP_SLICE.rglob("tourikos-world-*.scope") if (w := members(path))}
+    sessions = [s for s in (session(scope, worlds) for scope in sorted(APP_SLICE.rglob("t3code-*.scope"))) if s]
     session_pids = {p["pid"] for s in sessions for p in s["procs"]}
     launchers = sorted({pid for s in sessions for pid in s["launchers"]})
     return {
@@ -226,13 +242,19 @@ def windows(samples):
     return [(a, b) for a, b in zip(anchors, anchors[1:]) if b["t"] - a["t"] < 2 * WINDOW]
 
 
+def usage_delta(a, b):
+    before = a.get("world_usage", {})
+    worlds = sum(usage - before.get(name, 0) for name, usage in b.get("world_usage", {}).items())
+    return b["usage_usec"] - a["usage_usec"] + worlds
+
+
 def session_cores(windows_list):
     result = []
     for a, b in windows_list:
         before = {s["scope"]: s for s in a["sessions"] if not hosts_vm(s)}
         seconds = b["t"] - a["t"]
         per_scope = {
-            s["scope"]: (s["usage_usec"] - before[s["scope"]]["usage_usec"]) / 1e6 / seconds
+            s["scope"]: usage_delta(before[s["scope"]], s) / 1e6 / seconds
             for s in b["sessions"]
             if s["scope"] in before and not hosts_vm(s)
         }
@@ -295,7 +317,8 @@ def vm_table(samples):
 
 def harness_table(samples):
     pss = defaultdict(list)
-    first, last = {}, {}
+    first, last, previous = {}, {}, {}
+    session_cpu = defaultdict(float)
     for record in samples:
         for s in record["sessions"]:
             if hosts_vm(s):
@@ -305,15 +328,18 @@ def harness_table(samples):
                 continue
             if harness["pss"] is not None:
                 pss[s["harness"]].append(harness["pss"])
-            point = (harness["pid"], harness["cpu_s"], s["usage_usec"] / 1e6)
+            if s["scope"] in previous:
+                session_cpu[s["scope"]] += usage_delta(previous[s["scope"]], s) / 1e6
+            previous[s["scope"]] = s
+            point = (harness["pid"], harness["cpu_s"])
             first.setdefault(s["scope"], point)
             last[s["scope"]] = (s["harness"], point)
     cpu = defaultdict(lambda: [0.0, 0.0])
-    for scope, (kind, (pid, harness_s, session_s)) in last.items():
-        start_pid, start_harness_s, start_session_s = first[scope]
+    for scope, (kind, (pid, harness_s)) in last.items():
+        start_pid, start_harness_s = first[scope]
         if pid == start_pid:
             cpu[kind][0] += harness_s - start_harness_s
-            cpu[kind][1] += session_s - start_session_s
+            cpu[kind][1] += session_cpu[scope]
     rows = []
     for kind in sorted(pss):
         values = pss[kind]

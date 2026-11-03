@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -eu
+
+drop=(setpriv --inh-caps=-all --ambient-caps=-all --)
+
+wait_for() {
+  until [[ -e $1 ]]; do
+    kill -0 "$2" 2> /dev/null || return 1
+    sleep 0.01
+  done
+}
+
+if [[ ${1:-} == --inside ]]; then
+  shift
+  ip link set lo up
+  mount --bind "$TOURIKOS_WORLD_DIR/resolv.conf" /etc/resolv.conf
+  mount --bind "$TOURIKOS_WORLD_DIR/hosts" /etc/hosts
+  mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
+  : > "$TOURIKOS_WORLD_DIR/ready"
+  wait_for "$TOURIKOS_WORLD_DIR/go" "$PPID"
+  if [[ ${TOURIKOS_WORLD_DISPLAY:-} == xvfb ]]; then
+    exec 3< <(exec "${drop[@]}" Xvfb -displayfd 1 -nolisten tcp < /dev/null 2> "$TOURIKOS_WORLD_DIR/log/xvfb")
+    read -r number <&3 || { cat "$TOURIKOS_WORLD_DIR/log/xvfb" >&2; exit 1; }
+    exec 3<&-
+    export DISPLAY=:$number
+  fi
+  for program in /usr/local/lib/tourikos/world/start.d/*; do
+    [[ -f $program && -x $program ]] || continue
+    "${drop[@]}" timeout --foreground 10 "$program" < /dev/null > "$TOURIKOS_WORLD_DIR/log/${program##*/}" 2>&1 || true
+  done
+  exec "${drop[@]}" "$@"
+fi
+
+if [[ $# -eq 0 || $1 == --help ]]; then
+  echo "usage: tourikos-world <command> [args...]" >&2
+  exit 2
+fi
+if [[ -z ${TOURIKOS_WORLD_MEMORY_MAX:-} ]]; then
+  echo "tourikos-world: TOURIKOS_WORLD_MEMORY_MAX is unset; it comes from /etc/environment, so log in again" >&2
+  exit 1
+fi
+
+id=$(od -An -N4 -tx4 /dev/urandom)
+id=${id//[[:space:]]/}
+export TOURIKOS_WORLD_ID=$id TOURIKOS_WORLD_DIR=/tmp/tourikos-worlds/$id
+dir=$TOURIKOS_WORLD_DIR
+world_cgroup=
+child=
+cleanup() {
+  if [[ -n $world_cgroup ]]; then
+    echo 1 2> /dev/null > "/sys/fs/cgroup$world_cgroup/cgroup.kill" || true
+  elif [[ -n $child ]]; then
+    kill -KILL "$child" 2> /dev/null || true
+    # killed while systemd attaches it, the scope can stay active with no process
+    systemctl --user stop "tourikos-world-$id.scope" 2> /dev/null || true
+  fi
+  rm -rf "$dir"
+}
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+mkdir -p -m 700 /tmp/tourikos-worlds
+mkdir "$dir" "$dir/tmp" "$dir/log"
+export TMPDIR=$dir/tmp TMP=$dir/tmp TEMP=$dir/tmp CLAUDE_CODE_TMPDIR=$dir/tmp
+
+dns=169.254.1.1
+host_loopback=169.254.1.2
+{ echo "nameserver $dns"; grep -E '^(search|options)' /etc/resolv.conf || true; } > "$dir/resolv.conf"
+{ echo "$host_loopback host.docker.internal"; cat /etc/hosts; } > "$dir/hosts"
+
+port=none
+runtime=$(cat "${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json" 2> /dev/null || true)
+if [[ $runtime =~ \"port\":[[:space:]]*([0-9]+) ]]; then
+  port=${BASH_REMATCH[1]}
+fi
+
+scope=(--unit="tourikos-world-$id" -p OOMPolicy=continue -p "MemoryMax=$TOURIKOS_WORLD_MEMORY_MAX"
+  -p MemorySwapMax=0 -p TimeoutStopSec=10s)
+read -r cgroup < /proc/self/cgroup
+cgroup=${cgroup#0::}
+if [[ $cgroup == */user@"$UID".service/* ]]; then
+  parent=${cgroup%/*}
+  scope+=(-p "BindsTo=${cgroup##*/}")
+  if [[ ${parent##*/} == *.slice ]]; then
+    scope+=(--slice="${parent##*/}")
+  fi
+fi
+
+env --default-signal=INT,QUIT -- systemd-run --user --scope --quiet --collect --expand-environment=no "${scope[@]}" \
+  -- /usr/local/lib/tourikos/unshare --user --map-current-user --net --mount --propagation slave --keep-caps \
+  -- "$0" --inside "$@" 0<&0 &
+child=$!
+echo "$child" > "$dir/pid"
+if ! wait_for "$dir/ready" "$child" ||
+  ! pasta --quiet --config-net --dns-forward "$dns" --map-host-loopback "$host_loopback" \
+    -t none -u none -U none -T "$port" "$child" < /dev/null >&2 ||
+  ! read -r child_cgroup < "/proc/$child/cgroup"; then
+  cleanup
+  exit 1
+fi
+world_cgroup=${child_cgroup#0::}
+: > "$dir/go"
+
+trap 'kill -TERM "$child" 2> /dev/null || true' TERM
+trap 'kill -INT "$child" 2> /dev/null || true' INT
+trap 'kill -HUP "$child" 2> /dev/null || true' HUP
+while :; do
+  code=0
+  wait "$child" || code=$?
+  kill -0 "$child" 2> /dev/null || break
+done
+cleanup
+exit "$code"

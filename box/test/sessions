@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+CHECKOUT = SCRIPT.parent.parent.parent
+HOME = Path.home()
+UID = os.getuid()
+USER = os.environ.get("USER") or HOME.name
+PORT = 38773
+IMAGE = "postgres:12.15-alpine3.18"
+T3 = HOME / ".local/bin/t3"
+LIB = Path("/usr/local/lib/tourikos")
+WORLD_BIN = "/usr/local/lib/tourikos/world/bin/"
+PER_THREAD = {"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}
+MIRROR = "file:///srv/mirrors/site.git"
+SETTINGS = HOME / ".t3/userdata/settings.json"
+USER_SERVICE = Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service")
+AGENT_SLICE = USER_SERVICE / "app.slice/app-t3code.slice/app-t3code-agents.slice"
+MODELS = {"claudeAgent": "claude-haiku-5-5", "codex": "tourikos-stub"}
+WAIT = 300
+IDLE_LIMIT = 25 * 60
+ANCHOR_AGE = 30
+OOM_RUNS = 10
+OOM_SPACING = 5
+BLOCK = 4096
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+REQUIRED = (Path("/srv/mirrors/site.git"), T3, LIB / "world/enter", LIB / "worktree-ready", LIB / "dev-postgres",
+            LIB / "checkpoint")
+
+
+class Refused(Exception):
+    pass
+
+
+def sh(command, timeout=None, check=False, **kwargs):
+    return subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=check, **kwargs)
+
+
+def out(command, **kwargs):
+    return sh(command, check=True, **kwargs).stdout.strip()
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def own_cgroup():
+    return read("/proc/self/cgroup").split("::", 1)[1]
+
+
+def world_cgroup(cgroup):
+    path = cgroup
+    while path not in ("", "/"):
+        if read(f"/sys/fs/cgroup{path}/memory.max") not in (None, "max"):
+            return path
+        path = path.rsplit("/", 1)[0]
+    return None
+
+
+def start_time(pid):
+    stat = read(f"/proc/{pid}/stat")
+    return stat and int(stat[stat.rindex(")") + 2:].split()[19])
+
+
+def process_name(pid):
+    stat = read(f"/proc/{pid}/stat")
+    return stat and stat[stat.index("(") + 1:stat.rindex(")")]
+
+
+def parent(pid):
+    stat = read(f"/proc/{pid}/stat")
+    return stat and int(stat[stat.rindex(")") + 2:].split()[1])
+
+
+def alive(pid, started):
+    return bool(pid) and start_time(pid) == started
+
+
+def uptime():
+    return float(read("/proc/uptime").split()[0])
+
+
+def psql(sql):
+    return out(["psql", "-h", "127.0.0.1", "-U", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql])
+
+
+def wait_for_database():
+    started = time.monotonic()
+    while True:
+        try:
+            psql("select 1")
+            return round(time.monotonic() - started, 2)
+        except subprocess.CalledProcessError:
+            if time.monotonic() - started > 30:
+                raise
+            time.sleep(0.2)
+
+
+def marker():
+    result = sh(["curl", "-s", "--max-time", "1", "http://127.0.0.1:3000/marker"])
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def main_db():
+    wait_for_database()
+    psql("CREATE TABLE exit_rows (name text PRIMARY KEY); INSERT INTO exit_rows VALUES ('main'); "
+         "CREATE TABLE exit_bulk (n int, pad text);")
+
+
+def start_server(tmp, name, record):
+    (tmp / "www").mkdir(exist_ok=True)
+    (tmp / "www/marker").write_text(name)
+    with open(tmp / "www.log", "w") as log:
+        subprocess.run(["setsid", "-f", "sh", "-c",
+                        'echo $$ > "$0/www.pid"; exec python3 -m http.server 3000 --bind 127.0.0.1 --directory "$0/www"',
+                        str(tmp)], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if marker() is not None:
+            record["bind"] = "ok"
+            return
+        time.sleep(0.1)
+    record["bind"] = "failed"
+    record["bind_log"] = (read(tmp / "www.log") or "").splitlines()[-5:]
+
+
+def step(turn, results):
+    turn = int(turn)
+    # the stub asks for this at once, a model only after a second; the turn's checkpoint must finish first
+    time.sleep(1)
+    os.chdir(out(["git", "rev-parse", "--show-toplevel"]))
+    name = out(["git", "branch", "--show-current"]).rsplit("/", 1)[-1]
+    tmp = Path(os.environ.get("TMPDIR", "/tmp"))
+    record = {"name": name, "turn": turn}
+    try:
+        if turn == 1:
+            cgroup = own_cgroup()
+            world = world_cgroup(cgroup)
+            record.update(world_id=os.environ.get("TOURIKOS_WORLD_ID", ""),
+                          world_dir=os.environ.get("TOURIKOS_WORLD_DIR", ""), tmpdir=str(tmp),
+                          net=os.readlink("/proc/self/ns/net"), cgroup=cgroup, world_cgroup=world,
+                          memory_max=world and read(f"/sys/fs/cgroup{world}/memory.max"),
+                          start_folder=os.readlink(f"/proc/{read(Path(os.environ.get('TOURIKOS_WORLD_DIR', ''), 'pid'))}/cwd"))
+            start_server(tmp, name, record)
+        pid = read(tmp / "www.pid")
+        record.update(marker=marker(), server_pid=pid and int(pid), server_start=pid and start_time(int(pid)))
+        if turn == 1:
+            record["db_wait"] = wait_for_database()
+            psql(f"INSERT INTO exit_rows VALUES ('{name}') ON CONFLICT DO NOTHING")
+            record["wal_segment_size"] = psql("SHOW wal_segment_size")
+            record["data_directory"] = psql("SHOW data_directory")
+        record["rows"] = psql("SELECT string_agg(name, ',' ORDER BY name) FROM exit_rows")
+        if turn in (1, 2):
+            with open("README.md", "a") as readme:
+                readme.write(f"{name} turn {turn}\n")
+            Path(f"exit-turn-{turn}.bin").write_bytes(os.urandom(64 << 10))
+            psql("INSERT INTO exit_bulk SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g")
+            record["wrote"] = True
+    except (subprocess.CalledProcessError, OSError) as error:
+        record["error"] = f"{error} {getattr(error, 'stderr', '') or ''}".strip()
+    Path(results, f"{name}.{turn}.json").write_text(json.dumps(record))
+    for key, value in record.items():
+        print(f"{key}={value}")
+
+
+def oom_record(results):
+    cgroup = own_cgroup()
+    world = world_cgroup(cgroup)
+    harness = os.getppid()
+    while harness and harness > 1 and process_name(harness) != "claude":
+        harness = parent(harness)
+    record = {"time": time.time(), "world_id": os.environ.get("TOURIKOS_WORLD_ID", ""), "cgroup": cgroup,
+              "world_cgroup": world, "memory_max": world and read(f"/sys/fs/cgroup{world}/memory.max"),
+              "harness_pid": harness if harness and harness > 1 else None,
+              "harness_start": start_time(harness) if harness and harness > 1 else None}
+    with open(Path(results, "oom.jsonl"), "a") as log:
+        log.write(json.dumps(record) + "\n")
+
+
+def user_show(unit, prop):
+    return sh(["systemctl", "--user", "show", unit, "-p", prop, "--value"]).stdout.strip()
+
+
+def main_pids():
+    return {"throwaway": user_show("tourikos-exit-t3.service", "MainPID"),
+            "t3code": user_show("t3code.service", "MainPID"),
+            "user_manager": sh(["systemctl", "show", f"user@{UID}.service", "-p", "MainPID", "--value"]).stdout.strip(),
+            "user_manager_active": sh(["systemctl", "is-active", f"user@{UID}.service"]).stdout.strip()}
+
+
+def events(cgroup_dir):
+    text = read(Path(cgroup_dir, "memory.events"))
+    return {key: int(value) for key, value in (line.split() for line in text.splitlines())} if text else {}
+
+
+def units_in(line):
+    return set(re.findall(r"([\w@:.\\-]+\.(?:scope|service|slice))\b", line))
+
+
+def ancestry(cgroup):
+    return {part for part in cgroup.split("/") if part}
+
+
+def kernel_lines(start, end):
+    text = sh(["sudo", "-n", "journalctl", "-k", "-o", "short-unix", "--no-pager", "--since", f"@{int(start)}",
+               "--until", f"@{math.ceil(end + 2)}"]).stdout
+    return [line for line in text.splitlines() if "oom-kill:" in line]
+
+
+def journal_lines(start, end):
+    text = sh(["sudo", "-n", "journalctl", "-o", "short-unix", "--no-pager", "--since", f"@{int(start)}",
+               "--until", f"@{math.ceil(end + 2)}"]).stdout
+    return [line for line in text.splitlines() if "oom" in line.lower()]
+
+
+def field(line, name):
+    found = re.search(rf"\b{name}=([^,\s]*)", line)
+    return found and found.group(1)
+
+
+def judge_kill(kills, journal, memcg, task_memcg):
+    problems = []
+    if not kills:
+        problems.append("no oom-kill: line")
+    for line in kills:
+        if field(line, "oom_memcg") != memcg:
+            problems.append(f"oom_memcg is {field(line, 'oom_memcg')}")
+        task = field(line, "task_memcg") or ""
+        if not (task == task_memcg if task_memcg else (task == memcg or task.startswith(memcg + "/"))):
+            problems.append(f"task_memcg is {task}")
+        if field(line, "constraint") == "CONSTRAINT_NONE":
+            problems.append("constraint=CONSTRAINT_NONE")
+    allowed = ancestry(task_memcg or memcg)
+    strays = [line for line in journal if units_in(line) - allowed]
+    unnamed = [line for line in journal if not units_in(line)]
+    problems += [f"journal names another unit: {line}" for line in strays]
+    return problems, unnamed
+
+
+def checkpoint_objects(git, ref):
+    return set(out([*git, "rev-list", "--objects", "--no-object-names", ref, f"^{ref}^"]).split())
+
+
+class Exit:
+    def __init__(self, count):
+        self.count = count
+        self.name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        self.dir = HOME / ".cache/tourikos-exit" / self.name
+        self.results = self.dir / "results"
+        self.logs = self.dir / "logs"
+        self.repo = self.dir / "site"
+        self.t3_home = self.dir / "t3"
+        self.numbers = list(range(1, count + 1))
+        self.sessions = {n: {"n": n, "instance": "codex" if n % 3 == 0 else "claudeAgent", "calls": []}
+                         for n in self.numbers}
+        self.summary = {"run": self.name, "sessions": count, "stages": [], "criterion_1": None, "criterion_2": None}
+        self.idle_since = {}
+        self.turn_ended = {}
+        self.oom_thread = None
+        self.oom_runs = []
+        self.box_checks = {}
+        self.disk = []
+        self.lock = threading.Lock()
+
+    def say(self, text):
+        print(text, flush=True)
+        self.summary["stages"].append(text)
+
+    def log(self, label, result):
+        self.logs.mkdir(parents=True, exist_ok=True)
+        Path(self.logs, f"{label}.txt").write_text(
+            f"$ {shlex.join(result.args)}\nexit {result.returncode}\n--- stdout\n{result.stdout}\n--- stderr\n{result.stderr}")
+
+    def t3(self, label, *args):
+        command = [str(T3), *args[:2], "--base-dir", str(self.t3_home), *args[2:]]
+        try:
+            result = sh(command, timeout=WAIT, env=dict(os.environ, T3CODE_HOME=str(self.t3_home)))
+        except subprocess.TimeoutExpired as error:
+            result = subprocess.CompletedProcess(command, 124, error.stdout or "", f"timed out after {WAIT} s")
+        self.log(label, result)
+        try:
+            parsed = json.loads(result.stdout)
+        except ValueError:
+            parsed = {}
+        return {"code": result.returncode, "json": parsed}
+
+    def guard_idle(self):
+        if self.idle_since and time.time() - min(self.idle_since.values()) > IDLE_LIMIT:
+            raise RuntimeError("a session would sit idle for more than 25 minutes, and T3 releases it at 30")
+
+    def preflight(self):
+        active = sh(["systemctl", "--user", "list-units", "--plain", "--no-legend", "--state=active", "tourikos-exit-*"])
+        if active.stdout.strip():
+            raise Refused(f"a tourikos-exit unit is active: {active.stdout.strip()}")
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+                raise Refused(f"port {PORT} is taken")
+        if sh(["sudo", "-n", "true"]).returncode != 0:
+            raise Refused("sudo -n true fails; the script needs it for journalctl")
+        missing = [str(path) for path in REQUIRED if not path.exists()]
+        if missing:
+            raise Refused(f"missing: {', '.join(missing)}")
+        if sh(["docker", "image", "inspect", IMAGE]).returncode != 0:
+            raise Refused(f"the image {IMAGE} isn't present")
+        free = out(["free", "-m"]).splitlines()[1].split()
+        self.before = {"settings_sha256": hashlib.sha256(SETTINGS.read_bytes()).hexdigest(), **main_pids(),
+                       "agent_slice_memory_high": user_show("app-t3code-agents.slice", "MemoryHigh"),
+                       "agent_slice_memory_max": user_show("app-t3code-agents.slice", "MemoryMax"),
+                       "agent_slice_events": events(AGENT_SLICE),
+                       "oomd": sh(["systemctl", "is-active", "systemd-oomd"]).stdout.strip(), "used_mb": int(free[2])}
+        self.summary["before"] = self.before
+        self.dir.mkdir(parents=True)
+        self.results.mkdir()
+        self.say(f"preflight: ok, run folder {self.dir}")
+
+    def prepare_repo(self):
+        out(["git", "clone", "-q", MIRROR, str(self.repo)])
+        install = sh(["pnpm", "install", "--frozen-lockfile"], cwd=self.repo)
+        self.log("pnpm-install", install)
+        if install.returncode:
+            raise RuntimeError("pnpm install in the main worktree failed")
+        main_db = sh(["tourikos-world", "python3", "-I", str(SCRIPT), "main-db"], cwd=self.repo, timeout=120)
+        self.log("main-db", main_db)
+        if main_db.returncode:
+            raise RuntimeError("the main worktree's database failed")
+        self.head = out(["git", "-C", str(self.repo), "rev-parse", "HEAD"])
+        self.say(f"repo: {self.repo} at {self.head[:12]}, main database made")
+
+    def start_stubs(self):
+        session_turns = [[f"python3 -I {SCRIPT} step 1 {self.results}",
+                          {"tool": "t3_environment_read", "input": {}}],
+                         [f"python3 -I {SCRIPT} step 2 {self.results}"],
+                         [f"python3 -I {SCRIPT} step 3 {self.results}"],
+                         ["true"]]
+        oom_turn = [f"python3 -I {SCRIPT} oom-record {self.results}",
+                    "python3 -c 'x = b\"\\x01\" * (2 << 30)'"]
+        Path(self.dir, "turns-sessions.json").write_text(json.dumps(session_turns))
+        Path(self.dir, "turns-oom.json").write_text(json.dumps([oom_turn] * OOM_RUNS))
+        self.ports = {}
+        for kind, stub, turns in (("claude", "anthropic", "sessions"), ("codex", "openai", "sessions"),
+                                  ("oom", "anthropic", "oom")):
+            port_file = self.dir / f"stub-{kind}.port"
+            out(["systemd-run", "--user", f"--unit=tourikos-exit-stub-{kind}", "--collect", "--quiet",
+                 "-p", f"StandardOutput=file:{port_file}", "python3", "-I", str(CHECKOUT / f"box/stub/{stub}.py"),
+                 str(self.dir / f"stub-{kind}.log"), str(self.dir / f"turns-{turns}.json")])
+            for _ in range(100):
+                if read(port_file):
+                    break
+                time.sleep(0.1)
+            if not read(port_file):
+                raise RuntimeError(f"the {kind} stub didn't print its port within 10 s")
+            self.ports[kind] = int(read(port_file).splitlines()[0])
+        self.say(f"stubs: {self.ports}")
+
+    def write_settings(self):
+        settings = json.loads(SETTINGS.read_text())
+        worlds = {name: json.loads(json.dumps(instance))
+                  for name, instance in settings.get("providerInstances", {}).items()
+                  if instance.get("config", {}).get("binaryPath", "").startswith(WORLD_BIN)
+                  or PER_THREAD in instance.get("environment", [])}
+        self.instances = {}
+        for name, instance in worlds.items():
+            self.instances.setdefault(instance.get("driver"), name)
+            claude = instance.get("driver") == "claudeAgent"
+            instance.setdefault("config", {})["homePath"] = str(self.dir / ("claude-home" if claude else "codex-home"))
+            if claude:
+                instance["environment"] = instance.get("environment", []) + self.claude_environment("claude")
+            else:
+                instance["config"]["launchArgs"] = (
+                    "-c model_provider=stub -c model_providers.stub.name=stub "
+                    f"-c model_providers.stub.base_url=http://127.0.0.1:{self.ports['codex']}/v1 "
+                    "-c model_providers.stub.wire_api=responses")
+        missing = {"claudeAgent", "codex"} - set(self.instances)
+        if missing:
+            raise RuntimeError(f"the box has no instance in a world for {', '.join(sorted(missing))}")
+        oom = json.loads(json.dumps(settings["providerInstances"][self.instances["claudeAgent"]]))
+        oom["config"]["homePath"] = str(self.dir / "claude-home")
+        oom["environment"] = oom.get("environment", []) + self.claude_environment("oom") + [
+            {"name": "TOURIKOS_WORLD_MEMORY_MAX", "value": "1G"}]
+        worlds["claudeOom"] = oom
+        for home in ("claude-home", "codex-home"):
+            (self.dir / home).mkdir()
+        (self.t3_home / "userdata").mkdir(parents=True)
+        settings["providerInstances"] = worlds
+        (self.t3_home / "userdata/settings.json").write_text(json.dumps(settings, indent=2))
+
+    def claude_environment(self, kind):
+        values = {"ANTHROPIC_BASE_URL": f"http://host.docker.internal:{self.ports[kind]}",
+                  "ANTHROPIC_API_KEY": "tourikos-exit", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                  "DISABLE_AUTOUPDATER": "1", "ENABLE_TOOL_SEARCH": "false"}
+        return [{"name": key, "value": value} for key, value in values.items()]
+
+    def start_t3(self):
+        self.write_settings()
+        environment = shlex.split(user_show("t3code.service", "Environment"))
+        setenv = [f"--setenv={entry}" for entry in environment if not entry.startswith("T3CODE_HOME=")]
+        out(["systemd-run", "--user", "--unit=tourikos-exit-t3", "--collect", "--quiet", "--expand-environment=no",
+             f"--setenv=T3CODE_HOME={self.t3_home}", *setenv, f"--working-directory={self.repo}", str(T3), "serve",
+             "--base-dir", str(self.t3_home), "--port", str(PORT), "--host", "127.0.0.1", "--no-browser"])
+        for _ in range(60):
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                        f"http://127.0.0.1:{PORT}/", timeout=2) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError(f"the throwaway T3 server didn't answer 200 on port {PORT} within 60 s")
+        added = self.t3("project-add", "project", "add", str(self.repo))
+        if added["code"]:
+            raise RuntimeError("t3 project add failed")
+        found = sorted(self.t3_home.rglob("environment-id"))
+        self.environment_id = read(found[0]) if found else None
+        self.summary["environment_id"] = self.environment_id
+        self.say(f"throwaway T3: port {PORT}, environment {self.environment_id}")
+
+    def in_parallel(self, work):
+        threads = [threading.Thread(target=work, args=(n,)) for n in self.numbers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def start_session(self, n):
+        session = self.sessions[n]
+        instance = session["instance"]
+        result = self.t3(f"exit-{n}.turn-1", "thread", "start", "--provider", self.instances[instance], "--model",
+                         MODELS[instance], "--worktree", self.head, "--branch", f"exit-{n}", "--wait", "--json",
+                         str(self.repo), f"Session exit-{n} of the TourikOS exit check, turn 1.")
+        with self.lock:
+            session["calls"].append(result["code"])
+            session["thread"] = result["json"].get("threadId")
+            self.idle_since[n] = time.time()
+
+    def send_turn(self, turn):
+        def send(n):
+            session = self.sessions[n]
+            if not session.get("thread"):
+                session["calls"].append(None)
+                return
+            result = self.t3(f"exit-{n}.turn-{turn}", "thread", "send", "--wait", "--json", session["thread"],
+                             f"Session exit-{n}, turn {turn}.")
+            with self.lock:
+                session["calls"].append(result["code"])
+                self.idle_since[n] = time.time()
+        return send
+
+    def turn(self, number):
+        started = time.time()
+        self.guard_idle()
+        self.in_parallel(self.start_session if number == 1 else self.send_turn(number))
+        if number == 1:
+            for session in self.sessions.values():
+                if session.get("thread"):
+                    shown = self.t3(f"exit-{session['n']}.show", "thread", "show", "--json", session["thread"])
+                    thread = shown["json"].get("thread", {})
+                    session["worktree"] = thread.get("worktreePath")
+                    session["branch"] = thread.get("branch")
+                    if session["worktree"]:
+                        session["git_dir"] = out(["git", "-C", session["worktree"], "rev-parse", "--absolute-git-dir"])
+        self.turn_ended[number] = time.time()
+        codes = [self.sessions[n]["calls"][-1] for n in self.numbers]
+        self.say(f"turn {number}: {time.time() - started:.1f} s, exit codes {codes}")
+        self.measure_disk(number)
+
+    def box_check(self, label):
+        listening = sh(["ss", "-Hltn", "sport = :3000"]).stdout.strip()
+        curls = [sh(["curl", "-s", "--max-time", "2", url]).returncode
+                 for url in ("http://127.0.0.1:3000/", "http://[::1]:3000/")]
+        passed = not listening and curls == [7, 7]
+        self.box_checks[label] = {"listening": listening, "curl_exits": curls, "pass": passed}
+        self.say(f"box checks {label}: {'pass' if passed else 'FAIL'} (ss: {listening or 'nothing'}, curl exits {curls})")
+
+    def start_meter(self):
+        out(["systemd-run", "--user", "--unit=tourikos-exit-meter", "--collect", "--quiet", "python3", "-I",
+             str(CHECKOUT / "meter/meter.py"), "sample", "--hours", "2", "--interval", "2", "--out",
+             str(self.dir / "meter")])
+
+    def stop_meter(self):
+        sh(["systemctl", "--user", "stop", "tourikos-exit-meter"])
+
+    def step_results(self, n, turn):
+        text = read(self.results / f"exit-{n}.{turn}.json")
+        return json.loads(text) if text else {}
+
+    def worlds(self):
+        return {n: self.step_results(n, 1).get("world_cgroup") for n in self.numbers
+                if self.step_results(n, 1).get("world_cgroup")}
+
+    def anchors(self):
+        now = uptime()
+        found = {}
+        for n, cgroup in self.worlds().items():
+            for pid in map(int, (read(f"/sys/fs/cgroup{cgroup}/cgroup.procs") or "").split()):
+                started = start_time(pid)
+                if started is not None and now - started / CLOCK_TICKS >= ANCHOR_AGE:
+                    found[pid] = (n, started, process_name(pid))
+        return found
+
+    def world_kills(self):
+        return {n: events(f"/sys/fs/cgroup{cgroup}").get("oom_kill") for n, cgroup in self.worlds().items()}
+
+    def survivors(self, anchors, kills, pids):
+        problems = [f"anchor {pid} ({name}) of exit-{n} is gone" for pid, (n, started, name) in anchors.items()
+                    if not alive(pid, started)]
+        problems += [f"exit-{n}'s world oom_kill moved from {count} to {self.world_kills().get(n)}"
+                     for n, count in kills.items() if self.world_kills().get(n) != count]
+        now = main_pids()
+        problems += [f"{key} was {value}, now {now[key]}" for key, value in pids.items() if now[key] != value]
+        return problems
+
+    def last_tool_result(self):
+        lines = (read(self.dir / "stub-oom.log") or "").splitlines()
+        if not lines:
+            return None
+        messages = (json.loads(lines[-1]).get("body") or {}).get("messages", [])
+        last = json.dumps([message for message in messages if message.get("role") == "user"][-1:])
+        return "Exit code 137" in last or "Killed" in last
+
+    def oom_run(self, index):
+        self.guard_idle()
+        anchors, world_kills, pids = self.anchors(), self.world_kills(), main_pids()
+        recorded = len((read(self.results / "oom.jsonl") or "").splitlines())
+        start = time.time()
+        if self.oom_thread is None:
+            result = self.t3(f"oom.run-{index}", "thread", "start", "--wait", "--json", "--provider", "claudeOom",
+                             "--model", MODELS["claudeAgent"], str(self.repo), f"OOM session, run {index}.")
+            self.oom_thread = result["json"].get("threadId")
+        else:
+            result = self.t3(f"oom.run-{index}", "thread", "send", "--wait", "--json", self.oom_thread,
+                             f"OOM run {index}.")
+        end = time.time()
+        time.sleep(2)
+        records = [json.loads(line) for line in (read(self.results / "oom.jsonl") or "").splitlines()[recorded:]]
+        record = records[0] if records else {}
+        world = record.get("world_cgroup") or ""
+        kills = kernel_lines(start, end)
+        problems, unnamed = judge_kill(kills, journal_lines(start, end), world, None)
+        if not world:
+            problems.append("no oom.jsonl record for this run")
+        problems += self.survivors(anchors, world_kills, pids)
+        harness_kept = alive(record.get("harness_pid"), record.get("harness_start"))
+        if not harness_kept:
+            problems.append(f"the harness {record.get('harness_pid')} is gone")
+        if result["code"] != 0:
+            problems.append(f"the turn exited {result['code']}")
+            self.oom_thread = None
+        run = {"run": index, "start": start, "end": end, "exit": result["code"], "world_cgroup": world,
+               "memory_max": record.get("memory_max"), "oom_memcg": sorted({field(line, "oom_memcg") for line in kills}),
+               "victims": [field(line, "task") for line in kills], "anchors": len(anchors),
+               "harness_kept": harness_kept, "tool_result_seen": self.last_tool_result(), "kills": kills,
+               "unnamed": unnamed, "problems": problems, "pass": not problems}
+        self.oom_runs.append(run)
+        self.say(f"oom run {index}: {'pass' if run['pass'] else 'FAIL'} in {end - start:.1f} s, "
+                 f"victims {run['victims']}, harness kept {harness_kept}" + "".join(f"\n  {p}" for p in problems))
+        time.sleep(OOM_SPACING)
+
+    def capped_docker_cgroup(self):
+        sh(["docker", "rm", "-f", "tourikos-exit-probe"])
+        out(["docker", "run", "-d", "-q", "--name", "tourikos-exit-probe", IMAGE, "sleep", "60"])
+        try:
+            pid = out(["docker", "inspect", "-f", "{{.State.Pid}}", "tourikos-exit-probe"])
+            return world_cgroup(read(f"/proc/{pid}/cgroup").split("::", 1)[1])
+        finally:
+            sh(["docker", "rm", "-f", "tourikos-exit-probe"])
+
+    def container_run(self):
+        capped = self.capped_docker_cgroup()
+        anchors, world_kills, pids = self.anchors(), self.world_kills(), main_pids()
+        cap_mb = int(read(f"/sys/fs/cgroup{capped}/memory.max")) >> 20 if capped else 0
+        start = time.time()
+        result = sh(["docker", "run", "--name", "tourikos-exit-oom", IMAGE, "dd", "if=/dev/zero", "of=/dev/null",
+                     f"bs={cap_mb + 512}M", "count=1", "iflag=fullblock"], timeout=WAIT)
+        end = time.time()
+        self.log("container-run", result)
+        container = sh(["docker", "inspect", "-f", "{{.Id}}", "tourikos-exit-oom"]).stdout.strip()
+        sh(["docker", "rm", "-f", "tourikos-exit-oom"])
+        time.sleep(2)
+        scope = f"{capped}/docker-{container}.scope"
+        kills = kernel_lines(start, end)
+        problems, unnamed = judge_kill(kills, journal_lines(start, end), capped or "", scope)
+        if not capped:
+            problems.append("no ancestor of the container's cgroup has a memory.max")
+        if result.returncode != 137:
+            problems.append(f"docker run exited {result.returncode}")
+        problems += self.survivors(anchors, world_kills, pids)
+        run = {"run": "container", "start": start, "end": end, "exit": result.returncode, "capped": capped,
+               "cap_mb": cap_mb, "oom_memcg": sorted({field(line, "oom_memcg") for line in kills}),
+               "victims": [field(line, "task") for line in kills], "anchors": len(anchors), "kills": kills,
+               "unnamed": unnamed, "problems": problems, "pass": not problems}
+        self.oom_runs.append(run)
+        self.say(f"container run: {'pass' if run['pass'] else 'FAIL'} in {end - start:.1f} s, exit {result.returncode},"
+                 f" capped cgroup {capped}" + "".join(f"\n  {p}" for p in problems))
+
+    def criterion_2(self):
+        time.sleep(max(0.0, self.turn_ended[1] + ANCHOR_AGE - time.time()))
+        self.summary["agent_slice_after_criterion_1"] = {
+            "memory_high": user_show("app-t3code-agents.slice", "MemoryHigh"),
+            "memory_max": user_show("app-t3code-agents.slice", "MemoryMax"), "events": events(AGENT_SLICE)}
+        for index in range(1, OOM_RUNS + 1):
+            self.oom_run(index)
+        self.container_run()
+
+    def measure_disk(self, turn):
+        for n in self.numbers:
+            session = self.sessions[n]
+            worktree = session.get("worktree")
+            if not worktree:
+                continue
+            git = ["git", "-C", worktree]
+            state = Path(out([*git, "rev-parse", "--absolute-git-dir"]), "tourikos")
+            for _ in range(100):
+                refs = out([*git, "for-each-ref", "--format=%(refname)", "refs/worktree/tourikos/checkpoints/"]).split()
+                if len(refs) >= turn:
+                    break
+                time.sleep(0.1)
+            known = session.setdefault("refs", [])
+            objects = 0
+            for ref in refs[len(known):]:
+                added = checkpoint_objects(git, ref) - (checkpoint_objects(git, known[-1]) if known else set())
+                if added:
+                    sizes = out([*git, "cat-file", "--batch-check=%(objectsize:disk)"], input="\n".join(added) + "\n")
+                    objects += sum(math.ceil(int(size) / BLOCK) * BLOCK for size in sizes.split())
+                known.append(ref)
+            sizes = {}
+            for key, path in (("checkpoint", state / "checkpoint"), ("wal", state / "postgres/wal"),
+                              ("base", state / "postgres/base"), ("data", state / "postgres/data")):
+                sizes[key] = int(out(["du", "-sB1", str(path)]).split()[0]) if path.exists() else 0
+            self.disk.append({"n": n, "turn": turn, "refs": len(refs), "objects": objects, **sizes})
+
+    def teardown(self):
+        throwaway_peak = user_show("tourikos-exit-t3.service", "MemoryPeak")
+        self.summary["throwaway_memory_peak"] = throwaway_peak
+        slices = sorted({part for cgroup in self.all_worlds() for part in cgroup.split("/")
+                         if part.startswith("app-t3code-agents-")})
+        scopes = sorted({cgroup.rsplit("/", 1)[1] for cgroup in self.all_worlds()})
+        sh(["systemctl", "--user", "stop", "tourikos-exit-t3.service"])
+        sh(["systemctl", "--user", "stop", *slices, *scopes])
+        world_ids = {cgroup.rsplit("tourikos-world-", 1)[1].removesuffix(".scope") for cgroup in self.all_worlds()
+                     if "tourikos-world-" in cgroup}
+        for _ in range(300):
+            if not any(Path("/tmp/tourikos-worlds", world).exists() for world in world_ids):
+                break
+            time.sleep(0.1)
+        sh(["systemctl", "--user", "stop", "tourikos-exit-meter", "tourikos-exit-stub-claude",
+            "tourikos-exit-stub-codex", "tourikos-exit-stub-oom"])
+        sh(["docker", "rm", "-f", "tourikos-exit-probe", "tourikos-exit-oom"])
+        journal = sh(["sudo", "-n", "journalctl", "-o", "short-unix", "--no-pager",
+                      f"_UID={UID}", "_SYSTEMD_USER_UNIT=tourikos-exit-t3.service"])
+        self.logs.mkdir(parents=True, exist_ok=True)
+        Path(self.logs, "t3.journal").write_text(journal.stdout)
+        for session in self.sessions.values():
+            if session.get("worktree"):
+                sh(["git", "-C", str(self.repo), "worktree", "remove", "--force", session["worktree"]])
+        for path in (self.repo, self.t3_home, self.dir / "claude-home", self.dir / "codex-home"):
+            shutil.rmtree(path, ignore_errors=True)
+        left = []
+        active = sh(["systemctl", "--user", "list-units", "--plain", "--no-legend", "--state=active",
+                     "tourikos-exit-*", *slices, *scopes]).stdout.strip()
+        if active:
+            left.append(f"active units: {active}")
+        left += [f"world folder /tmp/tourikos-worlds/{world}" for world in sorted(world_ids)
+                 if Path("/tmp/tourikos-worlds", world).exists()]
+        processes = sh(["pgrep", "-a", "-u", USER, "-f", str(self.dir)]).stdout.strip()
+        if processes:
+            left.append(f"processes: {processes}")
+        containers = sh(["docker", "ps", "-a", "--filter", "name=tourikos-exit-", "--format", "{{.Names}}"]).stdout.strip()
+        if containers:
+            left.append(f"containers: {containers}")
+        if hashlib.sha256(SETTINGS.read_bytes()).hexdigest() != self.before["settings_sha256"]:
+            left.append("the box's settings.json changed")
+        if user_show("t3code.service", "MainPID") != self.before["t3code"]:
+            left.append("t3code.service's MainPID changed")
+        self.summary["leftovers"] = left
+        self.say(f"teardown: {'nothing left' if not left else 'LEFT ' + '; '.join(left)}")
+        return not left
+
+    def all_worlds(self):
+        found = list(self.worlds().values())
+        found += [json.loads(line).get("world_cgroup") or "" for line in
+                  (read(self.results / "oom.jsonl") or "").splitlines()]
+        return [cgroup for cgroup in found if cgroup]
+
+    def environment_seen(self, n):
+        log = self.dir / ("stub-codex.log" if self.sessions[n]["instance"] == "codex" else "stub-claude.log")
+        prompt = f"Session exit-{n} of"
+        for line in (read(log) or "").splitlines():
+            if prompt in line and self.environment_id and self.environment_id in line:
+                return True
+        return False
+
+    def criterion_1(self):
+        nets, worlds = {}, {}
+        box_net = os.readlink("/proc/self/ns/net")
+        rows = []
+        for n in self.numbers:
+            session = self.sessions[n]
+            first, second, third = (self.step_results(n, turn) for turn in (1, 2, 3))
+            nets[n], worlds[n] = first.get("net"), first.get("world_cgroup")
+            problems = []
+            if session["calls"] != [0, 0, 0, 0]:
+                problems.append(f"exit codes {session['calls']}")
+            if first.get("bind") != "ok":
+                problems.append(f"bind {first.get('bind')} {first.get('bind_log', '')}")
+            for record in (first, second, third):
+                if record.get("marker") != f"exit-{n}":
+                    problems.append(f"turn {record.get('turn', '?')} marker {record.get('marker')}")
+                if record.get("rows") != f"exit-{n},main":
+                    problems.append(f"turn {record.get('turn', '?')} rows {record.get('rows')}")
+                if record.get("error"):
+                    problems.append(f"turn {record.get('turn', '?')} error {record['error']}")
+            for record in (second, third):
+                if (record.get("server_pid"), record.get("server_start")) != (first.get("server_pid"), first.get("server_start")):
+                    problems.append(f"turn {record.get('turn', '?')} server {record.get('server_pid')} "
+                                    f"started {record.get('server_start')}, turn 1's {first.get('server_pid')}")
+            if not first.get("world_id"):
+                problems.append("no TOURIKOS_WORLD_ID")
+            if first.get("data_directory") != f"{session.get('git_dir')}/tourikos/postgres/data":
+                problems.append(f"its database is {first.get('data_directory')}, not its worktree's")
+            seen = self.environment_seen(n)
+            if not seen:
+                problems.append("the T3 tool's result isn't in the stub log")
+            rows.append({"n": n, "harness": session["instance"], "world_id": first.get("world_id"),
+                         "net": first.get("net"), "world_cgroup": first.get("world_cgroup"),
+                         "start_folder": first.get("start_folder"), "data_directory": first.get("data_directory"),
+                         "markers": [r.get("marker") for r in (first, second, third)], "rows": first.get("rows"),
+                         "db_wait": first.get("db_wait"), "tool_result": seen, "exit_codes": session["calls"],
+                         "problems": problems})
+        for row in rows:
+            if not row["net"] or row["net"] == box_net or list(nets.values()).count(row["net"]) > 1:
+                row["problems"].append(f"network namespace {row['net']} isn't its own")
+            if not row["world_cgroup"] or list(worlds.values()).count(row["world_cgroup"]) > 1:
+                row["problems"].append(f"world cgroup {row['world_cgroup']} isn't its own")
+        box = all(check["pass"] for check in self.box_checks.values()) and len(self.box_checks) == 2
+        passed = box and all(not row["problems"] for row in rows)
+        self.summary["criterion_1_rows"] = rows
+        return passed
+
+    def report(self, failure):
+        criterion_1 = self.summary["criterion_1"] = bool(self.sessions and self.criterion_1() and not failure)
+        criterion_2 = self.summary["criterion_2"] = (
+            len(self.oom_runs) == OOM_RUNS + 1 and all(run["pass"] for run in self.oom_runs) and not failure)
+        self.summary.update(failure=failure, box_checks=self.box_checks, oom_runs=self.oom_runs, disk=self.disk,
+                            session_records={n: {k: v for k, v in s.items()} for n, s in self.sessions.items()})
+        meter = self.dir / "meter"
+        if (meter / "samples.jsonl").exists():
+            report = sh(["python3", "-I", str(CHECKOUT / "meter/meter.py"), "report", "--in", str(meter), "--os-mb",
+                         str(self.before["used_mb"])])
+            self.log("meter-report", report)
+        Path(self.dir, "summary.json").write_text(json.dumps(self.summary, indent=2, default=str))
+        Path(self.dir, "report.md").write_text(self.markdown())
+        copy = CHECKOUT / ".plans/scratch/phase-2/exit" / self.name
+        if (CHECKOUT / ".plans").is_dir():
+            shutil.copytree(self.dir, copy, dirs_exist_ok=True)
+            where = copy
+        else:
+            print(f"{CHECKOUT}/.plans doesn't exist, so the run stays in {self.dir}")
+            where = self.dir
+        print(f"criterion 1: {'PASS' if criterion_1 else 'FAIL'}")
+        print(f"criterion 2: {'PASS' if criterion_2 else 'FAIL'}")
+        print(f"report: {where / 'report.md'}")
+        return criterion_1 and criterion_2
+
+    def markdown(self):
+        lines = [f"# Exit run {self.name}", "", f"{self.count} sessions. Failure: {self.summary.get('failure') or 'none'}.",
+                 "", "## Stages", "", *[f"- {stage}" for stage in self.summary["stages"]], "",
+                 f"## Criterion 1: {'PASS' if self.summary['criterion_1'] else 'FAIL'}", "",
+                 "| Session | Harness | World | Network | Markers 1, 2, 3 | Rows | DB wait s | T3 tool result | Exit codes | Problems |",
+                 "|---|---|---|---|---|---|---|---|---|---|"]
+        for row in self.summary.get("criterion_1_rows", []):
+            lines.append(f"| exit-{row['n']} | {row['harness']} | {row['world_id']} | {row['net']} | "
+                         f"{', '.join(map(str, row['markers']))} | {row['rows']} | {row['db_wait']} | "
+                         f"{'found' if row['tool_result'] else 'missing'} | {row['exit_codes']} | "
+                         f"{'; '.join(row['problems']) or '-'} |")
+        lines += ["", *[f"- Box checks {label}: {'pass' if check['pass'] else 'FAIL'}, ss `{check['listening'] or 'nothing'}`, "
+                        f"curl exits {check['curl_exits']}" for label, check in self.box_checks.items()], "",
+                  f"## Criterion 2: {'PASS' if self.summary['criterion_2'] else 'FAIL'}", "",
+                  "| Run | Exit | oom_memcg | Victims | Anchors kept | Harness kept | Tool result seen | Problems |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for run in self.oom_runs:
+            anchors_kept = not any("anchor" in p for p in run["problems"])
+            lines.append(f"| {run['run']} | {run['exit']} | `{', '.join(run['oom_memcg'])}` | {', '.join(run['victims'])} | "
+                         f"{run['anchors'] if anchors_kept else 'NO'} | {run.get('harness_kept', '-')} | "
+                         f"{run.get('tool_result_seen', '-')} | {'; '.join(run['problems']) or '-'} |")
+        unnamed = sorted({line for run in self.oom_runs for line in run["unnamed"]})
+        lines += ["", "Journal lines matching `oom` that name no unit:", "", "```", *unnamed, "```", "",
+                  "## Disk per worktree, after each turn", "",
+                  "| Session | Turn | Checkpoint refs | New objects B | checkpoint/ B | WAL archive B | Base backup B | Live cluster B |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for row in self.disk:
+            lines.append(f"| exit-{row['n']} | {row['turn']} | {row['refs']} | {row['objects']:,} | {row['checkpoint']:,} | "
+                         f"{row['wal']:,} | {row['base']:,} | {row['data']:,} |")
+        lines += ["", "## Memory", "", f"- Before: {json.dumps(self.before)}",
+                  f"- Agent slice after criterion 1: {json.dumps(self.summary.get('agent_slice_after_criterion_1'))}",
+                  f"- Throwaway T3 MemoryPeak: {self.summary.get('throwaway_memory_peak')}",
+                  "- Meter report: `meter/report.md`", "",
+                  f"## Teardown: {'; '.join(self.summary.get('leftovers') or []) or 'nothing left'}", ""]
+        return "\n".join(lines)
+
+    def run(self):
+        failure = None
+        try:
+            self.prepare_repo()
+            self.start_stubs()
+            self.start_t3()
+            self.start_meter()
+            self.turn(1)
+            self.summary["agent_slice_during_criterion_1"] = {
+                "memory_high": user_show("app-t3code-agents.slice", "MemoryHigh"),
+                "memory_max": user_show("app-t3code-agents.slice", "MemoryMax")}
+            self.box_check("A")
+            self.turn(2)
+            self.box_check("B")
+            self.stop_meter()
+            self.criterion_2()
+            self.turn(3)
+            self.turn(4)
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            failure = f"{type(error).__name__}: {error}"
+            self.say(f"stopped: {failure}")
+        try:
+            clean = self.teardown()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            clean = False
+            self.say(f"teardown failed: {error}")
+        if not clean and not failure:
+            failure = "the teardown found leftovers"
+        return self.report(failure)
+
+
+def main():
+    inside = {"main-db": main_db, "step": step, "oom-record": oom_record}
+    if len(sys.argv) > 1 and sys.argv[1] in inside:
+        inside[sys.argv[1]](*sys.argv[2:])
+        return 0
+    parser = argparse.ArgumentParser(description="Prove Phase 2's exit criteria 1 and 2 on this box.")
+    parser.add_argument("--sessions", type=int, default=6)
+    args = parser.parse_args()
+    run = Exit(args.sessions)
+    try:
+        run.preflight()
+    except Refused as reason:
+        print(f"refused: {reason}")
+        return 2
+    return 0 if run.run() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

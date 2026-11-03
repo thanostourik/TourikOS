@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+TEMPLATE=/usr/local/share/tourikos/git-template
+READY=/usr/local/lib/tourikos/worktree-ready
+ZEROS=0000000000000000000000000000000000000000
+
+PROBE=$(cat <<'PROBE'
+set -uo pipefail
+commit() {
+  git add -A && git -c user.name=check -c user.email=check@localhost commit -qm "$1"
+}
+
+repo() {
+  local name=$1 manager=$2 dep=$3 extra=$4
+  mkdir -p "$name/dep" && cd "$name" && git init -q || return
+  echo '{"name": "dep", "version": "1.0.0"}' >dep/package.json
+  cat >postinstall.sh <<'SCRIPT'
+cgroup=$(cut -d: -f3 /proc/self/cgroup)
+{
+  node -v
+  echo "$cgroup"
+  cat "/sys/fs/cgroup$cgroup/memory.max" 2>/dev/null || echo none
+  cat "/sys/fs/cgroup$cgroup/memory.swap.max" 2>/dev/null || echo none
+} >.postinstall
+SCRIPT
+  printf '%s\n' node_modules/ .env.local secret.txt data/ vendor/ .postinstall .yarn/ '.pnp.*' >.gitignore
+  printf '{"name": "%s", "version": "1.0.0", "private": true, %s%s"dependencies": {"dep": "%s"}, "scripts": {"postinstall": "sh postinstall.sh"}}\n' \
+    "$name" "${manager:+\"packageManager\": \"$manager\", }" "$extra" "$dep" >package.json
+}
+
+setup() {
+  set -e
+  local root=$PWD
+  repo pnpm pnpm@11.26.0 file:./dep ''
+  echo 22 >.nvmrc
+  printf '%s\n' .env.local notes.txt data/ cache/ 'vendor/**/a.txt' tracked.json >.worktreeinclude
+  echo committed >tracked.json
+  pnpm install >"$root/pnpm-install.log" 2>&1
+  commit pnpm
+  mkdir -p data/db cache/local vendor/keep node_modules/x
+  echo main-env >.env.local
+  echo main-secret >secret.txt
+  echo main-notes >notes.txt
+  echo main-data >data/db/file
+  echo '/*' >cache/.gitignore
+  echo main-cache >cache/local/db
+  echo main-vendor >vendor/keep/a.txt
+  echo main-node-modules >node_modules/x/.env.local
+  echo main >tracked.json
+  cd "$root"
+  repo yarn yarn@4.3.1 portal:./dep ''
+  echo 'nodeLinker: node-modules' >.yarnrc.yml
+  yarn install >"$root/yarn-install.log" 2>&1
+  commit yarn
+  echo main-env >.env.local
+  echo .env.local >.worktreeinclude
+  cd "$root"
+  repo npm '' file:./dep '"engines": {"node": ">=20"}, '
+  npm install >"$root/npm-install.log" 2>&1
+  commit npm
+  cd "$root"
+  mkdir empty && cd empty && git init -q && echo plain >README && commit empty
+}
+
+worktree() {
+  local repo=$1 path=$2 branch=$3 start=${4:-HEAD}
+  cut -d: -f3 /proc/self/cgroup >"$path.cgroup"
+  cd "$repo" && git branch "$branch" "$start" || return
+  git -c checkout.workers=0 worktree add -- "$path" "$branch" >"$path.out" 2>"$path.err"
+  echo $? >"$path.code"
+}
+
+checkouts() {
+  cd "$1" && git checkout -q -b other && git checkout -q -
+}
+
+stale_lockfile() {
+  cd "$1" && git checkout -q -b stale &&
+    sed -i 's/"dependencies": {/"dependencies": {"left-pad": "1.3.0", /' package.json &&
+    git -c user.name=check -c user.email=check@localhost commit -qm stale -- package.json && git checkout -q -
+}
+
+"$@"
+PROBE
+)
+
+dir=$(user_tmpdir)
+OFFLINE=(npm_config_registry=http://127.0.0.1:9 COREPACK_NPM_REGISTRY=http://127.0.0.1:9
+  YARN_NPM_REGISTRY_SERVER=http://127.0.0.1:9 npm_config_audit=false npm_config_fund=false
+  npm_config_update_notifier=false pnpm_config_store_dir="$dir/pnpm-store" npm_config_cache="$dir/npm-cache"
+  YARN_GLOBAL_FOLDER="$dir/yarn-global")
+
+probe() {
+  in_user_manager env -C "$dir" -u TOURIKOS_WORLD_ID "${OFFLINE[@]}" TOURIKOS_WORLD_MEMORY_MAX=1G \
+    bash -c "$PROBE" probe "$@"
+}
+
+new_worktree() {
+  local repo=$1 name=$2
+  shift 2
+  in_user_manager env -C "$dir" -u TOURIKOS_WORLD_ID "${OFFLINE[@]}" TOURIKOS_WORLD_MEMORY_MAX=1G "$@" \
+    bash -c "$PROBE" probe worktree "$dir/$repo" "$dir/$name" "$name"
+}
+
+summary_matches() {
+  local wt=$dir/$1 regex=$2 last
+  last=$(tail -n 1 "$wt.err")
+  [[ $(cat "$wt.code") == 0 && $last =~ $regex ]] && ! grep -q tourikos "$wt.out" ||
+    { echo "exit $(cat "$wt.code"), stdout:"; cat "$wt.out"; echo "stderr:"; cat "$wt.err"; return 1; }
+}
+
+log_of() {
+  echo "$(as_user git -C "$dir/$1" rev-parse --absolute-git-dir)/tourikos/worktree-ready.log"
+}
+
+postinstall_line() {
+  sed -n "$2p" "$dir/$1/.postinstall"
+}
+
+same_text() {
+  local path
+  for path in "$@"; do
+    cmp "$dir/pnpm/$path" "$dir/pnpm-wt/$path" || return
+  done
+}
+
+absent() {
+  local path
+  for path in "$@"; do
+    [[ ! -e $dir/pnpm-wt/$path ]] || { echo "$path was copied"; return 1; }
+  done
+}
+
+pnpm_worktree_files() {
+  same_text .env.local data/db/file cache/.gitignore cache/local/db vendor/keep/a.txt &&
+    absent secret.txt notes.txt node_modules/x &&
+    [[ $(cat "$dir/pnpm-wt/tracked.json") == committed ]] &&
+    prints_nothing as_user git -C "$dir/pnpm-wt" status --porcelain
+}
+
+in_own_scope() {
+  local wt=$1
+  [[ $(postinstall_line "$wt" 2) =~ /app\.slice/tourikos-worktree-ready-[0-9]+-1\.scope$ ]] &&
+    [[ $(postinstall_line "$wt" 3) == 1073741824 && $(postinstall_line "$wt" 4) == 0 ]] ||
+    { cat "$dir/$wt/.postinstall"; return 1; }
+}
+
+in_probe_cgroup() {
+  local wt=$1 scope=$2
+  [[ $(postinstall_line "$wt" 2) == "$(cat "$dir/$wt.cgroup")" ]] && grep -qF "scope: $scope" "$(log_of "$wt")" ||
+    { cat "$dir/$wt/.postinstall" "$dir/$wt.cgroup" "$(log_of "$wt")"; return 1; }
+}
+
+plain_checkout_is_quiet() {
+  local log lines output
+  log=$(log_of pnpm-wt)
+  lines=$(wc -l <"$log")
+  output=$(probe checkouts "$dir/pnpm-wt" 2>&1) &&
+    [[ $output != *tourikos:* && $(wc -l <"$log") == "$lines" ]] || { echo "$output"; return 1; }
+}
+
+clone_installs_nothing() {
+  local clone=$dir/clone output
+  output=$(probe git clone -q "$dir/pnpm" "$clone" 2>&1) &&
+    [[ $output != *tourikos:* && -x $clone/.git/hooks/post-checkout && ! -e $clone/node_modules &&
+      ! -e $clone/.git/tourikos ]] || { echo "$output"; ls -a "$clone" "$clone/.git"; return 1; }
+}
+
+missing_program_exits_0() {
+  local copy=$dir/post-checkout-copy
+  sed 's|/usr/local/lib/tourikos/worktree-ready|/nonexistent/worktree-ready|g' "$TEMPLATE/hooks/post-checkout" >"$copy"
+  sh "$copy" "$ZEROS" "$ZEROS" 1
+}
+
+log_names_install() {
+  local wt
+  for wt in "$@"; do
+    grep -qE '^install: (pnpm install|yarn install|npm ci)[^,]*, Node [^ ]+ .*\(.+\), scope ' "$(log_of "$wt")" &&
+      grep -q '^scope: ' "$(log_of "$wt")" || { echo "$wt:"; cat "$(log_of "$wt")"; return 1; }
+  done
+}
+
+assert_match "init.templateDir names the TourikOS template" "^$TEMPLATE\$" git config --system --get init.templateDir
+assert_match "the template is git's own plus hooks/post-checkout" \
+  "^Only in $TEMPLATE/hooks: post-checkout\$" bash -c "diff -r /usr/share/git-core/templates $TEMPLATE || true"
+assert_match "the hook and worktree-ready are root-owned mode 755" $'^755 root\n755 root$' \
+  stat -c '%a %U' "$TEMPLATE/hooks/post-checkout" "$READY"
+
+assert "the offline pnpm, yarn, and npm repos install from local dependencies" probe setup
+new_worktree pnpm pnpm-wt || true
+assert "a pnpm worktree installs and copies 4 paths, with nothing on stdout" summary_matches pnpm-wt \
+  '^tourikos: pnpm install in [0-9]+\.[0-9] s; copied 4 paths listed in \.worktreeinclude$'
+assert_match "its install ran with Node 22 from .nvmrc" "^$(/opt/node-22/bin/node -v)\$" \
+  bash -c "test -f $dir/pnpm-wt/node_modules/dep/package.json && head -n 1 $dir/pnpm-wt/.postinstall"
+assert "it holds only the ignored matches, the tracked file as committed, and a clean status" pnpm_worktree_files
+assert_match "worktree-ready --list prints the ignored matches, one per line" \
+  $'^\\.env\\.local\ncache/\ndata/\nvendor/keep/a\\.txt$' as_user env -C "$dir/pnpm" "$READY" --list
+
+new_worktree yarn yarn-wt || true
+assert "a yarn worktree installs and copies the main worktree's own include file's path" summary_matches yarn-wt \
+  '^tourikos: yarn install in [0-9]+\.[0-9] s; copied 1 path listed in \.worktreeinclude$'
+assert_match "it holds dep and .env.local, installed with the caller's Node 24" "^$(/opt/node-24/bin/node -v)\$" \
+  bash -c "test -e $dir/yarn-wt/node_modules/dep && cmp $dir/yarn/.env.local $dir/yarn-wt/.env.local && head -n 1 $dir/yarn-wt/.postinstall"
+
+new_worktree npm npm-wt || true
+assert "an npm worktree runs npm ci" summary_matches npm-wt '^tourikos: npm ci in [0-9]+\.[0-9] s$'
+assert_match "it holds dep, installed with Node 20 from engines.node" "^$(/opt/node-20/bin/node -v)\$" \
+  bash -c "test -e $dir/npm-wt/node_modules/dep && head -n 1 $dir/npm-wt/.postinstall"
+assert "its install ran in its own user scope with MemoryMax=1G and no swap" in_own_scope npm-wt
+
+new_worktree npm npm-world TOURIKOS_WORLD_ID=check-world || true
+assert "inside a world the install stays in the caller's cgroup" in_probe_cgroup npm-world "none, inside world check-world"
+new_worktree npm npm-unset TOURIKOS_WORLD_MEMORY_MAX= || true
+assert "without TOURIKOS_WORLD_MEMORY_MAX the install stays in the caller's cgroup" \
+  in_probe_cgroup npm-unset "none, TOURIKOS_WORLD_MEMORY_MAX is unset"
+
+if [[ -x /usr/local/bin/tourikos-world ]] && declare -F in_world >/dev/null; then
+  in_user_manager env -C "$dir" -u TOURIKOS_WORLD_ID "${OFFLINE[@]}" TOURIKOS_WORLD_MEMORY_MAX=1G \
+    /usr/local/bin/tourikos-world bash -c "$PROBE" probe worktree "$dir/npm" "$dir/npm-real-world" npm-real-world
+  assert_match "inside a real world the install gets no scope of its own" '^scope: none, inside world [0-9a-f]+$' \
+    bash -c "! grep -q tourikos-worktree-ready- $dir/npm-real-world/.postinstall && grep '^scope: ' $(log_of npm-real-world)"
+else
+  skip "an install inside a real world" "needs 80-worlds"
+fi
+
+assert "each worktree's log names the install, the Node and its source, and the scope" \
+  log_names_install pnpm-wt yarn-wt npm-wt npm-world npm-unset
+
+assert "a plain checkout in a worktree prints nothing and writes nothing to its log" plain_checkout_is_quiet
+assert "a clone gets the hook but installs nothing and has no state folder" clone_installs_nothing
+
+probe stale_lockfile "$dir/pnpm" || true
+probe worktree "$dir/pnpm" "$dir/pnpm-stale" pnpm-stale stale || true
+assert "a failed install leaves exit 0 and a line that names the log" summary_matches pnpm-stale \
+  '^tourikos: pnpm install failed \(exit [0-9]+\) after [0-9]+\.[0-9] s; copied 4 paths listed in \.worktreeinclude; see .*/tourikos/worktree-ready\.log$'
+assert "its log holds pnpm's reason" grep -q ERR_PNPM_OUTDATED_LOCKFILE "$(log_of pnpm-stale)"
+
+probe worktree "$dir/empty" "$dir/empty-wt" empty-wt || true
+assert "a repo with no lockfile and no include file says so" summary_matches empty-wt \
+  '^tourikos: nothing listed in \.worktreeinclude and no lockfile$'
+assert "the hook exits 0 when worktree-ready is missing" missing_program_exits_0
+
+finish

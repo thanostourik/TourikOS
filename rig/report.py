@@ -29,6 +29,7 @@ NOISE_FLOOR = 0.05
 CLEAR_GAIN = 0.90
 BIG_LOSS = 1.25
 STAND_IN_WEIGHT = 5
+HOOK_TARGET = 5.0
 TASK_ORDER = (*BASELINE_TASKS, "worktree")
 
 
@@ -137,6 +138,8 @@ def worktree_text(cell):
     status = ", ".join(lines)
     if not first.get("check_ok"):
         problems.append(f"check exit {first['check_exit_code']}, base {first['base_check_exit_code']}")
+    if first.get("included_ok") is False:
+        problems.append("include copy differs")
     verdict = "; ".join(problems) or ("ok" + (f", like base: {status}" if status else ""))
     stale = f", {first['stale_paths']} stale" if first.get("stale_paths") else ""
     return f"{text} / {seconds(first['check_seconds'])} ({verdict}{stale})"
@@ -145,7 +148,7 @@ def worktree_text(cell):
 def worktrees(found):
     rows = []
     for repo in repos_in(found):
-        for strategy in STRATEGIES:
+        for strategy in (*STRATEGIES, "hook"):
             values = [worktree_text(found.get((repo, fs, "worktree", strategy, "stock"))) for fs in FILESYSTEMS]
             if any(value != "n/a" for value in values):
                 rows.append([f"`{repo}`", strategy, *values])
@@ -320,7 +323,7 @@ def span_text(found):
 
 def row_correct(row):
     extra = set((row.get("git_status") or "").splitlines()) - set((row.get("base_git_status") or "").splitlines())
-    return row["check_ok"] and not extra and row.get("head_ok", True)
+    return row["check_ok"] and not extra and row.get("head_ok", True) and row.get("included_ok", True)
 
 
 def correct(cell):
@@ -734,7 +737,38 @@ def verdict_box(stock_runs, box_runs, fs):
                 "## Worktree strategy on the box (rule 3)", worktree_text_]
     if winner:
         sections.append(f"- {target_text(box_runs, fs, winner)}.")
+    if any(key[3] == "hook" for run in box_runs for key in run["cells"]):
+        sections.append(hook_section(box_runs, fs))
     return "\n\n".join(sections) + "\n"
+
+
+def hook_section(runs, fs):
+    rows = []
+    for repo in REPO_ORDER:
+        hooks = [worktree_cell(run, repo, fs, "hook") for run in runs]
+        if not any(hooks):
+            continue
+        plains = [worktree_cell(run, repo, fs, "plain") for run in runs]
+        rows.append([f"`{repo}`", *[("correct" if cell and correct(cell) else "NOT correct") for cell in hooks],
+                     *[span_text(span(cell)) for cell in hooks],
+                     *[span_text(span(cell)) if cell else "n/a" for cell in plains]])
+    n = range(1, len(runs) + 1)
+    readies = [span(worktree_cell(run, STAND_IN, fs, "hook")) for run in runs]
+    if None in readies:
+        line = f"`{STAND_IN}` hook: a cell is missing or failed, so the {HOOK_TARGET:g} s target fails"
+    else:
+        largest = max(ready["median"] for ready in readies)
+        line = (f"`{STAND_IN}` hook ready median in the larger run: {seconds(largest)} s against {HOOK_TARGET:g} s, "
+                + ("holds" if largest < HOOK_TARGET else "fails"))
+    return "\n\n".join([f"## The hook strategy on {fs} (Phase 2, exit criterion 3)",
+                         table(["Repo", *[f"Hook correct, run {i}" for i in n], *[f"Hook ready s, run {i}" for i in n],
+                                *[f"Plain ready s, run {i}" for i in n]], rows),
+                         f"- {line}."])
+
+
+def verdict_hook(runs, fs):
+    fs = only_filesystem(runs, fs)
+    return "\n\n".join([f"# Verdict: the hook strategy on {fs}", runs_text(runs), hook_section(runs, fs)]) + "\n"
 
 
 def verdict_main(argv):
@@ -751,11 +785,16 @@ def verdict_main(argv):
     box.add_argument("--stock", nargs="+", required=True)
     box.add_argument("--box", nargs="+", required=True)
     box.add_argument("--fs")
+    hook = modes.add_parser("hook", help="Phase 2: the hook strategy's correctness and monorepo' ready median against 5 s")
+    hook.add_argument("runs", nargs="+")
+    hook.add_argument("--fs")
     args = parser.parse_args(argv)
     if args.mode == "filesystem":
         print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
     elif args.mode == "changes":
         print(verdict_changes([load_run(spec) for spec in args.runs], args.fs), end="")
+    elif args.mode == "hook":
+        print(verdict_hook([load_run(spec) for spec in args.runs], args.fs), end="")
     else:
         print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
 

@@ -2,22 +2,27 @@
 set -euo pipefail
 
 VAGRANT_CWD=$(dirname "$(readlink -f "$0")")
-export VAGRANT_CWD
-VM_NAME=tourikos-box
-LOCK=${XDG_RUNTIME_DIR:-/tmp}/tourikos-box.lock
+VM_NAME=${BOX_TEST_VM:-tourikos-box}
+VAGRANT_DOTFILE_PATH=${XDG_STATE_HOME:-$HOME/.local/state}/tourikos/$VM_NAME/vagrant
+export VAGRANT_CWD VAGRANT_DOTFILE_PATH BOX_TEST_VM=$VM_NAME
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/$VM_NAME.lock
 
 usage() {
   cat >&2 <<USAGE
 Usage: box/test/vm <command>
   create           create the VM, provision it to stock Ubuntu, and save the snapshot stock
-  reset            restore the snapshot stock and boot it
+  reset [name]     restore a snapshot (default stock) and boot it; /vagrant is this checkout
   boot             boot the VM as it is
   run <command>    run a command in the VM over ssh, without a terminal
   ssh-config       print the ssh config that reaches the VM
+  save <name>      halt the VM and save or replace snapshot <name>
   halt             shut the VM down
   status           show the VM's state and snapshots
   destroy          delete the VM, its disks, and its snapshots
   lock <command>   run a host command while holding the VM lock
+
+BOX_TEST_VM selects the VM (default tourikos-box). Its Vagrant state lives in
+$VAGRANT_DOTFILE_PATH, so every checkout reaches the same VM.
 USAGE
   exit 2
 }
@@ -26,7 +31,7 @@ in_scope() {
   local op=$1
   shift
   systemd-run --user --scope --quiet --collect --expand-environment=no \
-    --unit="tourikos-box-$op-$(date +%s%N)" "$@" 9>&-
+    --unit="$VM_NAME-$op-$(date +%s%N)" "$@" 9>&-
 }
 
 timed() {
@@ -76,15 +81,25 @@ create() {
   timed "vagrant snapshot save stock" in_scope create vagrant snapshot save stock
 }
 
+save() {
+  timed "vagrant halt" in_scope save vagrant halt
+  timed "vagrant snapshot save $1" in_scope save vagrant snapshot save --force "$1"
+}
+
 case ${1:-} in
   create)
     take_lock create
     create
     ;;
   reset)
-    take_lock reset
+    take_lock reset "${2:-stock}"
     refuse_if_vboxsvc_in_session
-    timed "vagrant snapshot restore stock" in_scope reset vagrant snapshot restore --no-provision stock
+    timed "vagrant snapshot restore ${2:-stock}" in_scope reset vagrant snapshot restore --no-provision "${2:-stock}"
+    ;;
+  save)
+    [[ $# -eq 2 ]] || usage
+    take_lock save "$2"
+    save "$2"
     ;;
   boot)
     take_lock boot

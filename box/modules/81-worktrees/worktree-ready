@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# git worktree add returns the hook's exit code: a failed install must not fail the worktree
+trap 'exit 0' EXIT
+set -uo pipefail
+shopt -s nullglob
+
+count() {
+  if [[ $1 -eq 1 ]]; then echo "1 $2"; else echo "$1 $2s"; fi
+}
+
+elapsed() {
+  local now=${EPOCHREALTIME/[.,]/} started=${1/[.,]/} micros
+  micros=$((now - started))
+  printf '%d.%d' $((micros / 1000000)) $((micros / 100000 % 10))
+}
+
+leaves() {
+  local entries=() i
+  mapfile -d '' entries < <(LC_ALL=C sort -z)
+  for ((i = 0; i < ${#entries[@]}; i++)); do
+    if [[ ${entries[i]} == */ && ${entries[i + 1]:-} == "${entries[i]}"* ]]; then
+      continue
+    fi
+    printf '%s\0' "${entries[i]}"
+  done
+}
+
+reaches() {
+  local pattern=$1 folder=$2 first fixed name names
+  if [[ ${pattern%/} != */* || $pattern == '**/'* ]]; then
+    first=${pattern#'**/'}
+    first=${first%%/*}
+    IFS=/ read -ra names <<<"${folder%/}"
+    for name in "${names[@]}"; do
+      if [[ $name == $first ]]; then return 0; fi
+    done
+    return 1
+  fi
+  fixed=${pattern%%[*?[\\]*}
+  [[ $fixed == "$folder"* || $folder == "$fixed"* ]]
+}
+
+included() {
+  local source=$1 include=$2 line folder pattern match path reached
+  local patterns=() folders=() exclusions=() matches=() specs=() loose=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%"${line##*[![:space:]]}"}
+    if [[ -z $line || $line == '#'* || $line == '!'* ]]; then continue; fi
+    patterns+=("${line#/}")
+  done <"$include"
+  mapfile -d '' folders < <(git -C "$source" ls-files -z --others --ignored --exclude-standard --directory | leaves)
+  for folder in "${folders[@]}"; do
+    [[ $folder == */ ]] || continue
+    reached=no
+    for pattern in "${patterns[@]}"; do
+      if reaches "$pattern" "$folder"; then
+        reached=yes
+        break
+      fi
+    done
+    if [[ $reached == no ]]; then exclusions+=(":(exclude,literal)$folder"); fi
+  done
+  mapfile -d '' matches < <(git -C "$source" ls-files -z --others --ignored --exclude-from="$include" --directory \
+    -- . "${exclusions[@]}" | leaves)
+  [[ ${#matches[@]} -gt 0 ]] || return 0
+  for match in "${matches[@]}"; do specs+=(":(literal)$match"); done
+  mapfile -d '' loose < <(git -C "$source" ls-files -z --others --exclude-standard -- "${specs[@]}")
+  for match in "${matches[@]}"; do
+    for path in "${loose[@]}"; do
+      if [[ $path == "$match" || $match == */ && $path == "$match"* ]]; then
+        git -C "$source" ls-files -z --others --ignored --exclude-standard --directory -- ":(literal)$match" | leaves
+        continue 2
+      fi
+    done
+    printf '%s\0' "$match"
+  done
+}
+
+nearest_node() {
+  local want=$((10#$1)) best= best_gap= gap bin major
+  for bin in /opt/node-*/bin/node; do
+    major=${bin#/opt/node-}
+    major=${major%%/*}
+    [[ $major =~ ^[0-9]+$ ]] || continue
+    gap=$((major > want ? major - want : want - major))
+    if [[ -z $best ]] || ((gap < best_gap || gap == best_gap && major > best)); then
+      best=$major
+      best_gap=$gap
+    fi
+  done
+  echo "$best"
+}
+
+# Sets node and node_source for one lockfile folder, by Phase 1's rule in 40-toolchains' instructions.
+pick_node() {
+  local folder=$1 prefix file workflow value i
+  local prefixes=("") engines=("$3") sources=() values=()
+  if [[ $folder != . ]]; then
+    prefixes=("$folder/" "")
+    engines=("$2" "$3")
+  fi
+  for i in "${!prefixes[@]}"; do
+    prefix=${prefixes[i]}
+    for file in .nvmrc .node-version; do
+      if [[ -f $worktree/$prefix$file ]]; then
+        sources+=("$prefix$file")
+        values+=("$(head -n 1 "$worktree/$prefix$file")")
+      fi
+    done
+    sources+=("engines.node in ${prefix}package.json")
+    values+=("${engines[i]}")
+  done
+  while IFS= read -r -d '' workflow; do
+    while IFS= read -r value; do
+      sources+=("node-version in $workflow")
+      values+=("${value#*node-version:}")
+    done < <(grep -o 'node-version:.*' "$worktree/$workflow")
+  done < <(cd "$worktree" && printf '%s\0' .github/workflows/*.yml .github/workflows/*.yaml | LC_ALL=C sort -z)
+  node=
+  node_source="nothing pinned"
+  for i in "${!sources[@]}"; do
+    if [[ ${values[i]} =~ [0-9]+ ]]; then
+      node=$(nearest_node "${BASH_REMATCH[0]}")
+      node_source="${sources[i]} says ${values[i]# }"
+      return
+    fi
+  done
+}
+
+package_fields() {
+  python3 -I -c '
+import json, sys
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def text(value):
+    return value.replace("\n", " ") if isinstance(value, str) else ""
+
+own, root = load(sys.argv[1]), load(sys.argv[2])
+print(text(own.get("packageManager")).split("@")[0])
+for data in (own, root):
+    engines = data.get("engines")
+    print(text(engines.get("node") if isinstance(engines, dict) else None))
+' "$@"
+}
+
+git_dir=$(git rev-parse --absolute-git-dir) || exit
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit
+worktree=$(git rev-parse --show-toplevel) || exit
+{
+  read -r main
+  read -r second
+} < <(git -C "$worktree" worktree list --porcelain)
+main=${main#worktree }
+if [[ ${second:-} == bare ]]; then main=; fi
+include=
+if [[ -f $worktree/.worktreeinclude ]]; then
+  include=$worktree/.worktreeinclude
+elif [[ -n $main && -f $main/.worktreeinclude ]]; then
+  include=$main/.worktreeinclude
+fi
+
+if [[ ${1:-} == --list ]]; then
+  if [[ -n $include ]]; then included "$worktree" "$include" | tr '\0' '\n'; fi
+  exit
+fi
+
+[[ $git_dir != "$common" ]] || exit
+log=$git_dir/tourikos/worktree-ready.log
+mkdir -p "${log%/*}" || exit
+exec 4>&2 >>"$log" 2>&1
+echo "date: $(date -Is)"
+echo "worktree: $worktree"
+echo "main worktree: ${main:-none, the repo is bare}"
+echo "TOURIKOS_WORLD_ID: ${TOURIKOS_WORLD_ID:-unset}"
+echo "TOURIKOS_WORLD_MEMORY_MAX: ${TOURIKOS_WORLD_MEMORY_MAX:-unset}"
+
+parts=()
+failed=no
+copied=
+if [[ -n $include && -n $main ]]; then
+  mapfile -d '' paths < <(included "$main" "$include")
+  echo "include file: $include"
+  printf 'copy: %s\n' "${paths[@]}"
+  if [[ ${#paths[@]} -eq 0 ]] ||
+    (cd "$main" && cp -a --reflink=auto --update=none --parents -t "$worktree" -- "${paths[@]}"); then
+    copied="copied $(count ${#paths[@]} path) listed in .worktreeinclude"
+  else
+    copied="copying the .worktreeinclude paths failed"
+    failed=yes
+  fi
+fi
+
+mapfile -d '' folders < <(git -C "$worktree" ls-files -z -- ':(glob)**/pnpm-lock.yaml' ':(glob)**/yarn.lock' \
+  ':(glob)**/package-lock.json' | while IFS= read -r -d '' lockfile; do
+  if [[ $lockfile == */* ]]; then printf '%s\0' "${lockfile%/*}"; else printf '.\0'; fi
+done | LC_ALL=C sort -zu)
+
+if [[ -n ${TOURIKOS_WORLD_ID:-} ]]; then
+  scope="none, inside world $TOURIKOS_WORLD_ID"
+elif [[ -z ${TOURIKOS_WORLD_MEMORY_MAX:-} ]]; then
+  scope="none, TOURIKOS_WORLD_MEMORY_MAX is unset"
+elif [[ ! -S ${XDG_RUNTIME_DIR:-/nonexistent}/bus ]]; then
+  scope="none, no user manager bus"
+else
+  scope="MemoryMax=$TOURIKOS_WORLD_MEMORY_MAX, MemorySwapMax=0"
+fi
+echo "scope: $scope"
+
+n=0
+for folder in "${folders[@]}"; do
+  dir=$worktree/$folder
+  {
+    read -r manager
+    read -r own_engines
+    read -r root_engines
+  } < <(package_fields "$dir/package.json" "$worktree/package.json")
+  lockfile=
+  case ${manager:-} in
+    pnpm) lockfile=pnpm-lock.yaml ;;
+    yarn) lockfile=yarn.lock ;;
+    npm) lockfile=package-lock.json ;;
+  esac
+  if [[ -z $lockfile || ! -f $dir/$lockfile ]]; then
+    for lockfile in pnpm-lock.yaml yarn.lock package-lock.json; do
+      if [[ -f $dir/$lockfile ]]; then break; fi
+    done
+  fi
+  case $lockfile in
+    pnpm-lock.yaml) name="pnpm install" command=(pnpm install --frozen-lockfile --prefer-offline) ;;
+    yarn.lock) name="yarn install" command=(yarn install --immutable) ;;
+    package-lock.json) name="npm ci" command=(npm ci --prefer-offline) ;;
+  esac
+  pick_node "$folder" "${own_engines:-}" "${root_engines:-}"
+  path=$PATH
+  if [[ -n $node ]]; then path=/opt/node-$node/bin:$PATH; fi
+  n=$((n + 1))
+  run=(env -C "$dir" PATH="$path" timeout -k 10s 10m "${command[@]}")
+  if [[ $scope == MemoryMax=* ]]; then
+    run=(systemd-run --user --scope --quiet --collect --unit="tourikos-worktree-ready-$$-$n"
+      -p MemoryMax="$TOURIKOS_WORLD_MEMORY_MAX" -p MemorySwapMax=0 -- "${run[@]}")
+  fi
+  where=
+  if [[ $folder != . ]]; then where=" in $folder/"; fi
+  echo "install$where: ${command[*]}, Node ${node:-first on PATH} ($node_source), scope ${scope%%,*}"
+  started=$EPOCHREALTIME
+  "${run[@]}" </dev/null 4>&-
+  status=$?
+  seconds=$(elapsed "$started")
+  echo "install$where: exit $status after $seconds s"
+  if [[ $status -eq 0 ]]; then
+    parts+=("$name$where in $seconds s")
+  else
+    parts+=("$name$where failed (exit $status) after $seconds s")
+    failed=yes
+  fi
+done
+
+if [[ -n $copied ]]; then parts+=("$copied"); fi
+if [[ ${#parts[@]} -eq 0 ]]; then parts=("nothing listed in .worktreeinclude and no lockfile"); fi
+if [[ $failed == yes ]]; then parts+=("see $log"); fi
+printf -v summary '%s; ' "${parts[@]}"
+summary="tourikos: ${summary%; }"
+echo "$summary"
+echo "$summary" >&4

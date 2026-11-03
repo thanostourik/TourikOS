@@ -26,7 +26,7 @@ from repos import LAKEBED, REPOS
 
 REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
-STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone")
+STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
          "start-desktop", "db-clone", "merge", "worktree")
@@ -59,6 +59,8 @@ BOX_MODULES = TOURIKOS / "box" / "modules"
 USER = pwd.getpwuid(os.getuid()).pw_name
 PR_SET_CHILD_SUBREAPER = 36
 PNPM_STORE_ON_OTHER_DEVICE = ".pnpm-store"
+WORKTREE_READY = Path("/usr/local/lib/tourikos/worktree-ready")
+HOOKS_OFF = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
 
 
 def sh(command, check=True, **kwargs):
@@ -84,8 +86,9 @@ def plan(args):
     items = []
     for repo in repos:
         for fs in args.fs or FILESYSTEMS:
-            for task, strategy, variant in steps(repo, fs, args.everywhere):
-                if args.task and task not in args.task or args.variant and variant not in args.variant:
+            for task, strategy, variant in steps(repo, fs, args.everywhere, args.box):
+                if (args.task and task not in args.task or args.variant and variant not in args.variant
+                        or args.strategy and strategy not in args.strategy):
                     continue
                 single = fs != "ext4" and task in SINGLE_ELSEWHERE and not args.reps and not args.everywhere
                 reps = 1 if args.quick or single else args.reps or REPS
@@ -95,7 +98,7 @@ def plan(args):
     return items
 
 
-def steps(repo, fs, everywhere=False):
+def steps(repo, fs, everywhere=False, box=False):
     profile = REPOS[repo]
     tasks = profile["tasks"]
     postgres = "postgres" in profile
@@ -108,7 +111,8 @@ def steps(repo, fs, everywhere=False):
         found.append(("db-clone", None, "pg-nosync"))
     found.append(("merge", None, "stock"))
     found += [("worktree", strategy, "stock") for strategy in STRATEGIES
-              if not (strategy == "reflink" and fs == "ext4" or strategy == "zfs-clone" and fs != "zfs")]
+              if not (strategy == "reflink" and fs == "ext4" or strategy == "zfs-clone" and fs != "zfs"
+                      or strategy == "hook" and not box)]
     if postgres and "start" in tasks:
         found.append(("start", None, "pg-nosync"))
     found.append(("build", None, "tmpfs-out"))
@@ -374,8 +378,9 @@ class Bench:
         self.base_status = None
         self.worktrees = 0
         self.commit = None
+        self.hook_ready = False
 
-    def env(self, extra=None, variant=None):
+    def env(self, extra=None, variant=None, hooks=False):
         node = self.profile["node"]
         values = {
             **self.box_env,
@@ -392,6 +397,8 @@ class Bench:
         values.update({key: value.format(home=self.home, root=self.root) for key, value in self.profile["env"].items()})
         values.update(extra or {})
         values.update(self.variant_env(variant))
+        if not hooks:
+            values.update(HOOKS_OFF)
         return values
 
     def variant_env(self, variant):
@@ -457,6 +464,19 @@ class Bench:
                 raise RuntimeError(f"{self.repo} setup failed, see {result['log']}")
             self.state.add("setup")
 
+    def prepare_hook(self):
+        self.ensure({"setup"})
+        include = self.profile.get("worktreeinclude", [])
+        found = [path for path in include if (self.base / path).exists()]
+        if found:
+            self.bash("cp -a --reflink=auto --parents -t " + shlex.quote(str(self.main)) + " -- "
+                      + " ".join(map(shlex.quote, found)))
+        if include:
+            (self.main / ".worktreeinclude").write_text("".join(f"{path}\n" for path in include))
+        if self.profile["deps"]:
+            self.bash(self.profile["install"], cwd=self.main)
+        self.hook_ready = True
+
     def needs(self, item):
         task = item["task"]
         needs = set(NEEDS.get(task, ("installed", "built")))
@@ -502,6 +522,8 @@ class Bench:
         if item["strategy"] and not probes.get(item["strategy"], {}).get(self.fs, True):
             self.record(item, 1, False, {"skipped": f"{item['strategy']} doesn't work on {self.fs}"})
             return
+        if item["strategy"] == "hook" and not self.hook_ready:
+            self.prepare_hook()
         if item["task"] == "worktree" and self.base_check is None:
             self.base_check = self.check(self.base)
             self.base_status = self.bash("git status --porcelain").stdout
@@ -636,7 +658,10 @@ class Bench:
         reset = f"git -C {wt} reset -q"
         clone = f"{self.dataset}-wt{n}"
         snapshot = f"{self.dataset}@wt{n}"
-        if strategy == "plain":
+        hooks = strategy == "hook"
+        if hooks:
+            command = (f"git -C {self.main} -c checkout.workers=0 worktree add -q -b {branch} -- {wt} {self.commit}")
+        elif strategy == "plain":
             install = f" && cd {wt} && {self.profile['install']}" if self.profile["deps"] else ""
             command = (f"git -C {self.main} worktree add -q -b {branch} {wt} {self.commit} && "
                        f"{self.env_files_script(wt)}{install}")
@@ -654,10 +679,16 @@ class Bench:
                        f"mv {layer}/.git {wt}/.git && {reset}")
         sh("sync")
         context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
-        result = self.run.measure(command, self.root, self.env(variant=variant))
+        bus = {name: os.environ[name] for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if name in os.environ}
+        result = self.run.measure(command, self.root, self.env(bus if hooks else None, variant, hooks=hooks))
         result["ok"] = result["exit_code"] == 0
+        if hooks:
+            result.update(self.hook_outcome(wt, result["log"]))
+            result["ok"] = result["ok"] and bool(result["hook_line"]) and " failed" not in result["hook_line"]
         if check and result["ok"]:
             result.update(self.correctness(wt, branch, variant))
+            if hooks:
+                result.update(self.included(wt))
         if strategy == "overlay":
             sudo("umount", str(wt), check=False)
         if strategy == "zfs-clone":
@@ -666,6 +697,23 @@ class Bench:
         sudo("rm", "-rf", str(wt), str(layer))
         self.bash(f"git worktree prune && git branch -D -q {branch}", cwd=self.main, check=False)
         return {**context, **result}
+
+    def hook_outcome(self, wt, log):
+        lines = [line for line in (self.run.dir / log).read_text(errors="replace").splitlines()
+                 if line.startswith("tourikos: ")]
+        git_dir = self.bash("git rev-parse --absolute-git-dir", cwd=wt, check=False).stdout.strip()
+        hook_log = Path(git_dir) / "tourikos" / "worktree-ready.log"
+        copied = None
+        if git_dir and hook_log.exists():
+            copied = f"{Path(log).stem}-worktree-ready.log"
+            shutil.copyfile(hook_log, self.run.dir / "logs" / copied)
+        return {"hook_line": lines[-1] if lines else None, "hook_log": copied}
+
+    def included(self, wt):
+        found = [path for path in self.profile.get("worktreeinclude", []) if (self.main / path).exists()]
+        differs = [path for path in found
+                   if sh(["diff", "-rq", "--no-dereference", self.main / path, wt / path], check=False).returncode]
+        return {"included_ok": not differs, "included_paths": len(found), "included_differs": differs}
 
     def correctness(self, wt, branch, variant):
         status = self.bash("git status --porcelain", cwd=wt, check=False).stdout
@@ -724,6 +772,10 @@ def prerequisites(args, items):
     tools = ["git", "docker", "psql", "pg_isready", "java", "xvfb-run", "systemd-run"]
     tools += ["eatmydata"] * ("eatmydata" in variants) + ["zfs"] * ("zfs" in filesystems)
     missing = [tool for tool in tools if not shutil.which(tool)]
+    if any(item["strategy"] == "hook" for item in items):
+        template = output(["git", "config", "--system", "--get", "init.templateDir"])
+        if not os.access(WORKTREE_READY, os.X_OK) or not Path(template, "hooks", "post-checkout").is_file():
+            missing.append("81-worktrees for the hook strategy")
     missing += [f"/opt/node-{major}" for major in (20, 22, 24) if not Path(f"/opt/node-{major}/bin/node").exists()]
     missing += [f"{tuning_file(variant)} for the {variant} variant" for variant in sorted(variants)
                 if variant in TUNING_VARIANTS and not tuning_file(variant).exists()]
@@ -883,6 +935,7 @@ def main():
     parser.add_argument("--fs", type=split)
     parser.add_argument("--task", type=split)
     parser.add_argument("--variant", type=split)
+    parser.add_argument("--strategy", type=split, help="only the worktree cells of these strategies")
     parser.add_argument("--reps", type=int)
     parser.add_argument("--quick", action="store_true", help=f"{', '.join(QUICK_REPOS)} only, one rep, no warm-up")
     parser.add_argument("--everywhere", action="store_true",
@@ -893,10 +946,13 @@ def main():
     parser.add_argument("--zfs-parent", default=ZFS_PARENT, help="the ZFS dataset that holds the base worktrees' datasets")
     parser.add_argument("--rig-commit", help="the TourikOS commit, recorded in env.json (git can't read /vagrant)")
     args = parser.parse_args()
-    for name, allowed in (("repo", REPO_ORDER), ("fs", FILESYSTEMS), ("task", TASKS), ("variant", VARIANTS)):
+    for name, allowed in (("repo", REPO_ORDER), ("fs", FILESYSTEMS), ("task", TASKS), ("variant", VARIANTS),
+                          ("strategy", STRATEGIES)):
         unknown = set(getattr(args, name) or ()) - set(allowed)
         if unknown:
             parser.error(f"unknown --{name} {', '.join(sorted(unknown))}; choose from {', '.join(allowed)}")
+    if "hook" in (args.strategy or ()) and not args.box:
+        parser.error("the hook strategy needs --box")
     if "{fs}" not in args.root and len(args.fs or FILESYSTEMS) > 1:
         parser.error("a --root without {fs} needs exactly one --fs")
     items = plan(args)

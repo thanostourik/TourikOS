@@ -1,0 +1,12 @@
+#!/bin/bash
+[[ -n ${TOURIKOS_WORLD_PER_THREAD:-} && -z ${TOURIKOS_WORLD_ID:-} ]] || exit 0
+input=$(< /dev/stdin)
+thread='"session_id":"([A-Za-z0-9._-]+)"'
+command='"tool_input":\{"command":"(([^"\\]|\\.)*)"\}'
+[[ $input == *'"permission_mode":"bypassPermissions"'* && $input == *'"tool_name":"Bash"'* &&
+  $input =~ $thread ]] || exit 0
+thread=${BASH_REMATCH[1]}
+[[ $input =~ $command ]] || exit 0
+delimiter=TOURIKOS_COMMAND_$SRANDOM$SRANDOM
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"%s"}}}\n' \
+  "exec /usr/local/lib/tourikos/world/thread $thread \\\"\$0\\\" 3<<'$delimiter'\\n${BASH_REMATCH[1]}\\n$delimiter"

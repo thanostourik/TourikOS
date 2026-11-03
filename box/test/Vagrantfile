@@ -1,4 +1,4 @@
-VM_NAME = "tourikos-box"
+VM_NAME = ENV.fetch("BOX_TEST_VM", "tourikos-box")
 DATA_DISK_MB = 16384
 
 machine_folder = `VBoxManage list systemproperties`[/^Default machine folder:\s+(.+)$/, 1]

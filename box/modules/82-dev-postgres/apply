@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+
+[[ -d $LIB/world/start.d ]] || die "needs 80-worlds: $LIB/world/start.d is missing"
+
+ensure_dir /etc/postgresql-common 755 root
+ensure_dir /etc/postgresql-common/createcluster.d 755 root
+# before the package: configuring postgresql-18 creates the cluster 18/main unless this is off
+ensure_file /etc/postgresql-common/createcluster.d/50-tourikos.conf 644 root <<<'create_main_cluster = false'
+ensure_packages postgresql-18
+ensure_file "$LIB/dev-postgres" 755 root <"$MODULE_DIR/dev-postgres"
+ensure_file "$LIB/dev-postgres-relay.py" 644 root <"$MODULE_DIR/relay.py"
+ensure_file "$LIB/world/start.d/50-dev-postgres" 755 root <"$MODULE_DIR/50-dev-postgres"
+ensure_module_env
+ensure_instructions

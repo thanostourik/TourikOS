@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -eu
-[[ -n ${T3CODE_THREAD_ID:-} ]] || exec claude "$@"
-world=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-exec "$world/enter" claude --plugin-dir "$world/claude-plugin" "$@"

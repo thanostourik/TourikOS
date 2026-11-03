@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+GIT_TEMPLATE=/usr/share/git-core/templates
+TEMPLATE=/usr/local/share/tourikos/git-template
+
+ensure_dir /usr/local/share/tourikos 755 root
+ensure_dir "$TEMPLATE" 755 root
+while IFS= read -r -d '' dir; do
+  ensure_dir "$TEMPLATE/$dir" 755 root
+done < <(cd "$GIT_TEMPLATE" && find . -mindepth 1 -type d -printf '%P\0' | sort -z)
+while IFS= read -r -d '' file; do
+  ensure_file "$TEMPLATE/$file" "$(stat -c %a "$GIT_TEMPLATE/$file")" root <"$GIT_TEMPLATE/$file"
+done < <(cd "$GIT_TEMPLATE" && find . -type f -printf '%P\0' | sort -z)
+ensure_file "$TEMPLATE/hooks/post-checkout" 755 root <"$MODULE_DIR/post-checkout"
+ensure_dir /usr/local/lib/tourikos 755 root
+ensure_file /usr/local/lib/tourikos/worktree-ready 755 root <"$MODULE_DIR/worktree-ready"
+ensure_git_config init.templateDir "$TEMPLATE"
+ensure_instructions

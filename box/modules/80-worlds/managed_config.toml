@@ -1,0 +1,2 @@
+[hooks]
+PreToolUse = [{ hooks = [{ type = "command", command = "/usr/local/lib/tourikos/world/codex-hook" }] }]

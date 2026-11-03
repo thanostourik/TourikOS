@@ -1,9 +1,0 @@
-#!/usr/bin/env bash
-set -eu
-[[ ${1:-} == app-server ]] || exec codex "$@"
-world=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-export TOURIKOS_PROBE=$world/hooks/probe
-# Codex trusts a -c hook only when the SHA-256 of its normalized config is in hooks.state
-exec "$world/enter" codex "$@" \
-  -c 'hooks.PostToolUse=[{matcher="Bash|Edit|Write|apply_patch", hooks=[{type="command", command="\"$TOURIKOS_PROBE\""}]}]' \
-  -c 'hooks.state={"/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="sha256:2a3cfdbcf5e0fca8ab4d33950c9f4f84ce4f70fb9ea9e76dda66c4034c9b26a3"}}'

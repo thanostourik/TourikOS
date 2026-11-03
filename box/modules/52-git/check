@@ -4,7 +4,7 @@ source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 dir=$(user_tmpdir)
 probe='
 git init -q "$1/repo" && cd "$1/repo" && git -c user.name=check -c user.email=check@localhost commit -q --allow-empty -m init &&
-  git worktree add -q "$1/worktree" && touch "$1/repo/untracked" "$1/worktree/untracked" &&
+  git -c core.hooksPath=/dev/null worktree add -q "$1/worktree" && touch "$1/repo/untracked" "$1/worktree/untracked" &&
   for folder in "$1/repo" "$1/worktree"; do
     git -C "$folder" config --show-origin core.untrackedCache && git -C "$folder" status --porcelain >/dev/null &&
       grep -c UNTR "$(git -C "$folder" rev-parse --path-format=absolute --git-path index)"

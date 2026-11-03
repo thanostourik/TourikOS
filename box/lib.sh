@@ -333,6 +333,15 @@ in_user_manager() {
     -p RuntimeMaxSec=300 "$@"
 }
 
+in_world() {
+  local dir=$PWD
+  if [[ ${1:-} == -C ]]; then
+    dir=$2
+    shift 2
+  fi
+  in_user_manager env -C "$dir" /usr/local/bin/tourikos-world "$@"
+}
+
 _CHECK_OK=0
 _CHECK_FAILED=0
 _CHECK_SKIPPED=0

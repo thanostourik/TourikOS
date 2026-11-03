@@ -1,3 +1,4 @@
 {
-  "host-gateway-ip": "10.0.2.2"
+  "host-gateway-ip": "10.0.2.2",
+  "cgroup-parent": "tourikos-containers.slice"
 }

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/setsid -f /usr/bin/python3 -I /usr/local/lib/tourikos/checkpoints.py capture "$@" >/dev/null 2>&1

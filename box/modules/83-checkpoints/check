@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+REFS=refs/worktree/tourikos/checkpoints/
+P='gc.*refs/worktree/tourikos/checkpoints/*'
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+cd "$tmp"
+
+stubs=()
+t3_unit=
+t3_slices=()
+cleanup() {
+  local pid
+  for pid in "${stubs[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+ugit() {
+  as_user git -C "$@"
+}
+
+fixture() {
+  as_user bash -c 'mkdir -p "$1" && cd "$1" && git init -q -b main && git config user.name check &&
+    git config user.email check@tourikos && git commit -q --allow-empty -m base' _ "$1"
+}
+
+hook_input() {
+  python3 -I -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+data["cwd"], data["prompt"] = sys.argv[2], sys.argv[3]
+print(json.dumps(data))
+' "$MODULE_DIR/input-$1.json" "$2" "$3"
+}
+
+hook_shell() {
+  if [[ $1 == codex ]]; then echo bash; else echo sh; fi
+}
+
+results() {
+  local n
+  n=$(grep -cE ' ok [0-9]+ ms$| error: ' "$1" 2>/dev/null) || true
+  echo "${n:-0}"
+}
+
+capture_log() {
+  echo "$(ugit "$1" rev-parse --absolute-git-dir)/tourikos/checkpoint/log"
+}
+
+wait_results() {
+  local log=$1 wanted=$2
+  for _ in {1..50}; do
+    if [[ $(results "$log") -ge $wanted ]]; then
+      grep -E ' ok [0-9]+ ms$| error: ' "$log" | tail -n 1 | grep ' ok ' && return 0
+      tail -n 5 "$log"
+      return 1
+    fi
+    sleep 0.1
+  done
+  echo "no capture logged within 5 s"
+  return 1
+}
+
+run_hook() {
+  local harness=$1 repo=$2 prompt=${3:-check} log before
+  log=$(capture_log "$repo")
+  before=$(results "$log")
+  hook_input "$harness" "$repo" "$prompt" | as_user "$(hook_shell "$harness")" -c "$LIB/checkpoint $harness"
+  wait_results "$log" $((before + 1))
+}
+
+newest() {
+  ugit "$1" for-each-ref --sort=-refname --count=1 --format='%(refname)' "$REFS"
+}
+
+hook_is_quiet() {
+  local output status=0
+  output=$(as_user "$(hook_shell "$1")" -c "$LIB/checkpoint $1" 2>&1) || status=$?
+  [[ $status -eq 0 && -z $output ]] || { echo "exit $status, output: $output"; return 1; }
+}
+
+assert_match "the hook, the helper, and tourikos-undo are installed" $'^755 0:0\n644 0:0\n755 0:0$' \
+  stat -c '%a %u:%g' "$LIB/checkpoint" "$LIB/checkpoints.py" /usr/local/bin/tourikos-undo
+assert "managed-settings.json is the module's file and valid JSON" bash -c '
+cmp "$1" /etc/claude-code/managed-settings.json &&
+  python3 -I -c "import json, sys; json.load(open(sys.argv[1]))" /etc/claude-code/managed-settings.json' \
+  _ "$MODULE_DIR/managed-settings.json"
+assert "config.toml is the module's file, and Codex's hook command is the checkpoint" bash -c '
+cmp "$1" /etc/codex/config.toml && python3 -I -c "
+import sys, tomllib
+command = tomllib.load(open(sys.argv[1], \"rb\"))[\"hooks\"][\"UserPromptSubmit\"][0][\"hooks\"][0][\"command\"]
+sys.exit(command != \"/usr/local/lib/tourikos/checkpoint codex\" and command)" /etc/codex/config.toml' \
+  _ "$MODULE_DIR/config.toml"
+assert_match "checkpoint reflogs never expire" $'^never\nnever$' \
+  bash -c 'git config --system --get-all "$1.reflogExpire" && git config --system --get-all "$1.reflogExpireUnreachable"' _ "$P"
+
+quiet=$tmp/quiet
+outside=$tmp/outside
+fixture "$quiet"
+as_user mkdir "$outside"
+hook_input claude "$quiet" check >"$tmp/claude.json"
+hook_input codex "$quiet" check >"$tmp/codex.json"
+hook_input claude "$outside" check >"$tmp/outside.json"
+echo 'not JSON' >"$tmp/not-json"
+assert "the hook prints nothing and exits 0 [claude input]" hook_is_quiet claude <"$tmp/claude.json"
+wait_results "$(capture_log "$quiet")" 1 >/dev/null || true
+assert "the hook prints nothing and exits 0 [codex input]" hook_is_quiet codex <"$tmp/codex.json"
+wait_results "$(capture_log "$quiet")" 2 >/dev/null || true
+assert "the hook prints nothing and exits 0 [outside git]" hook_is_quiet claude <"$tmp/outside.json"
+assert "the hook prints nothing and exits 0 [not JSON]" hook_is_quiet claude <"$tmp/not-json"
+sleep 1
+assert "outside git the hook writes nothing" prints_nothing ls -A "$outside"
+
+contents=$tmp/contents
+fixture "$contents"
+as_user bash -c '
+cd "$1"
+printf "%s\n" .env.local "*.secret" build/ node_modules/ "packages/*/.convex/" apps/web/.env.local > .gitignore
+printf "%s\n" .env.local apps/web/.env.local "packages/*/.convex/local/" "*.secret" "!keep.secret" > .worktreeinclude
+echo base > a.txt
+git add -A && git commit -qm files
+echo changed > a.txt
+echo u > u.txt
+mkdir -p apps/web packages/c/.convex/local packages/c/.convex/other build node_modules/p
+for file in .env.local apps/web/.env.local packages/c/.convex/local/db packages/c/.convex/other/f x.secret keep.secret \
+  build/out node_modules/p/.env.local; do
+  echo "$file" > "$file"
+done' _ "$contents"
+checkpoint_contents() {
+  local wanted
+  run_hook claude "$contents" >/dev/null || return 1
+  wanted=$(printf '%s\n' .env.local .gitignore .worktreeinclude a.txt apps/web/.env.local packages/c/.convex/local/db \
+    u.txt x.secret | LC_ALL=C sort)
+  diff <(echo "$wanted") <(ugit "$contents" ls-tree -r --name-only "$(newest "$contents")" | LC_ALL=C sort)
+}
+assert "a checkpoint holds tracked changes, untracked files, and .worktreeinclude matches only" checkpoint_contents
+
+main=$tmp/main
+linked=$tmp/linked
+fixture "$main"
+as_user bash -c 'cd "$1" && echo .env.local > .gitignore && git add .gitignore && git commit -qm ignore &&
+  echo .env.local > .worktreeinclude && echo main > .env.local && git worktree add -q "$2" -b linked 2>/dev/null &&
+  echo linked > "$2/.env.local"' _ "$main" "$linked"
+linked_include() {
+  run_hook claude "$linked" >/dev/null || return 1
+  [[ $(ugit "$linked" show "$(newest "$linked"):.env.local") == linked ]] ||
+    { ugit "$linked" ls-tree -r --name-only "$(newest "$linked")"; return 1; }
+}
+assert "a linked worktree uses the main worktree's .worktreeinclude" linked_include
+
+subject_and_parent() {
+  local ref session
+  run_hook claude "$quiet" "$long" >/dev/null || return 1
+  ref=$(newest "$quiet")
+  session=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["session_id"])' "$MODULE_DIR/input-claude.json")
+  diff <(printf '%s\n' "$(ugit "$quiet" rev-parse HEAD)" "claude $session: ${line:0:72}") \
+    <(ugit "$quiet" log -1 --format='%P%n%s' "$ref")
+}
+line=$(printf 'L%.0s' {1..100})
+long=$'\n'$line$'\nsecond line'
+assert "the checkpoint's parent is HEAD and its subject names harness, session, and first line" subject_and_parent
+
+timing=$tmp/timing
+fixture "$timing"
+as_user python3 -I -c '
+import os, sys
+root = sys.argv[1]
+for d in range(100):
+    os.makedirs(f"{root}/src/d{d}")
+    for f in range(50):
+        with open(f"{root}/src/d{d}/f{f}.txt", "w") as file:
+            file.write("x" * 1023 + "\n")
+for d in range(200):
+    os.makedirs(f"{root}/node_modules/p{d}")
+    for f in range(100):
+        with open(f"{root}/node_modules/p{d}/f{f}.js", "w") as file:
+            file.write("x\n")
+os.makedirs(f"{root}/data")
+with open(f"{root}/data/big.db", "wb") as file:
+    file.write(os.urandom(20 * 2**20))
+with open(f"{root}/.env.local", "w") as file:
+    file.write("v=0\n")
+with open(f"{root}/.gitignore", "w") as file:
+    file.write("node_modules/\ndata/\n.env.local\n")
+with open(f"{root}/.worktreeinclude", "w") as file:
+    file.write("data/\n.env.local\n")
+' "$timing"
+ugit "$timing" add -A
+ugit "$timing" commit -qm files
+TIMING_DRIVER='
+import json, os, statistics, subprocess, sys, time
+hook, harness, shell, input_path, repo, log = sys.argv[1:]
+data = json.load(open(input_path))
+data["cwd"], data["prompt"] = repo, "timing"
+payload = json.dumps(data).encode()
+
+def results():
+    try:
+        with open(log) as file:
+            return [line.split() for line in file if line.rstrip().endswith(" ms") or " error: " in line]
+    except FileNotFoundError:
+        return []
+
+hooks, ends, problems = [], [], []
+for run in range(100):
+    for path in ("src/d0/f0.txt", ".env.local"):
+        with open(os.path.join(repo, path), "a") as file:
+            file.write(f"{run}\n")
+    before = len(results())
+    start = time.perf_counter()
+    status = subprocess.run([shell, "-c", f"{hook} {harness}"], input=payload).returncode
+    hooks.append(time.perf_counter() - start)
+    while len(results()) == before and time.perf_counter() - start < 10:
+        time.sleep(0.001)
+    ends.append(time.perf_counter() - start)
+    if status:
+        problems.append(f"run {run}: exit {status}")
+lines = results()
+if len(lines) != 100 or any(line[2] != "ok" for line in lines):
+    problems.append(f"{len(lines)} log lines, not all ok: {lines[:3]}")
+ids = [line[0] for line in lines]
+if ids != sorted(set(ids)):
+    problems.append("ids are not strictly increasing")
+ms = lambda values: f"{statistics.median(values) * 1000:.1f} {max(values) * 1000:.1f}"
+print(ms(hooks), ms(ends), "; ".join(problems) or "none")
+'
+for harness in claude codex; do
+  timing_log=$(ugit "$timing" rev-parse --absolute-git-dir)/tourikos/checkpoint/log
+  as_user rm -f "$timing_log"
+  read -r hook_median hook_max end_median end_max problems < <(as_user python3 -I -c "$TIMING_DRIVER" \
+    "$LIB/checkpoint" "$harness" "$(hook_shell "$harness")" "$MODULE_DIR/input-$harness.json" "$timing" "$timing_log")
+  assert "the hook takes under 20 ms, median of 100 runs [$harness] (median $hook_median ms, max $hook_max ms)" \
+    awk -v m="$hook_median" 'BEGIN { exit !(m < 20) }'
+  assert "every capture ends within 1 s of its hook [$harness] (median $end_median ms, max $end_max ms; problems: $problems)" \
+    awk -v m="$end_max" -v p="$problems" 'BEGIN { exit !(m < 1000 && p == "none") }'
+done
+
+undo_outside() {
+  local output status=0
+  output=$(as_user env -C "$outside" tourikos-undo 2>&1) || status=$?
+  [[ $status -eq 1 && $output == 'tourikos-undo: not inside a git worktree' ]] || { echo "exit $status: $output"; return 1; }
+}
+undo_unknown() {
+  local output status=0
+  output=$(as_user env -C "$quiet" tourikos-undo 20000101T000000Z-0000 2>&1) || status=$?
+  [[ $status -eq 1 && $output == 'tourikos-undo: no checkpoint 20000101T000000Z-0000 in this worktree; run tourikos-undo to list them' ]] ||
+    { echo "exit $status: $output"; return 1; }
+}
+assert "tourikos-undo outside a worktree exits 1" undo_outside
+assert "tourikos-undo <unknown id> exits 1 and says how to list" undo_unknown
+
+objects_kept() {
+  local ref missing
+  ugit "$2" -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc --prune=now -q
+  for ref in $(ugit "$1" for-each-ref --format='%(refname)' "$REFS"); do
+    missing=$(ugit "$1" rev-list --objects "$ref" | cut -d' ' -f1 | ugit "$1" cat-file --batch-check | grep missing) || true
+    [[ -z $missing ]] || { echo "$ref: $missing"; return 1; }
+  done
+  [[ -n ${ref:-} ]] || { echo "no checkpoints in $1"; return 1; }
+}
+assert "git gc in the main worktree keeps a linked worktree's checkpoints" objects_kept "$linked" "$main"
+
+linked_gitdir=$(ugit "$linked" rev-parse --absolute-git-dir)
+worktree_removed() {
+  ugit "$main" worktree remove --force "$linked"
+  [[ ! -e $linked_gitdir && -z $(ugit "$main" for-each-ref refs/worktree/) ]] &&
+    ! grep -q tourikos "$main/.git/packed-refs" 2>/dev/null || { ls -a "$linked_gitdir" 2>&1; return 1; }
+}
+assert "git worktree remove takes the worktree's checkpoints along" worktree_removed
+
+if [[ ! -x $bin/claude || ! -x $bin/codex ]]; then
+  skip "turns through T3" "needs 21-harnesses"
+  finish
+  exit
+fi
+if [[ ! -x $bin/t3 ]]; then
+  skip "turns through T3" "needs 22-t3"
+  finish
+  exit
+fi
+
+worlds=no
+database=no
+if [[ -x $LIB/world/enter ]]; then worlds=yes; fi
+if [[ $worlds == yes && -x $LIB/dev-postgres ]]; then database=yes; fi
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for_file() {
+  for _ in {1..300}; do
+    if [[ -s $1 ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+start_stub() {
+  local kind=$1 script=$2 port_file=$tmp/stub-$3.port
+  python3 -I "$BOX_DIR/stub/$kind.py" "$tmp/stub-$3.log" "$script" >"$port_file" 2>/dev/null &
+  stubs+=($!)
+  wait_for_file "$port_file" || die "the $kind stub didn't start"
+  head -n 1 "$port_file"
+}
+
+scenario_fixture() {
+  as_user bash -c '
+cd "$1"
+echo base > a.txt
+echo "{\"name\":\"fixture\"}" > package.json
+printf "%s\n" "{" "  \"name\": \"fixture\"," "  \"lockfileVersion\": 3," "  \"requires\": true," "  \"packages\": {" \
+  "    \"\": {" "      \"name\": \"fixture\"" "    }" "  }" "}" > package-lock.json
+printf "%s\n" .env.local build/ node_modules/ > .gitignore
+echo .env.local > .worktreeinclude
+git add -A && git commit -qm files' _ "$1"
+}
+
+local_files() {
+  as_user bash -c 'mkdir -p "$1/build" && echo secret-0 > "$1/.env.local" && echo b0 > "$1/build/out"' _ "$1"
+}
+
+claude_repo=$tmp/claude-repo
+codex_main=$tmp/codex-main
+codex_repo=$tmp/codex-wt
+fixture "$claude_repo"
+scenario_fixture "$claude_repo"
+local_files "$claude_repo"
+fixture "$codex_main"
+scenario_fixture "$codex_main"
+ugit "$codex_main" worktree add -q "$codex_repo" -b work 2>/dev/null
+local_files "$codex_repo"
+claude_base=$(ugit "$claude_repo" rev-parse HEAD)
+codex_base=$(ugit "$codex_repo" rev-parse HEAD)
+
+turn_script() {
+  python3 -I -c '
+import json, sys
+out, database = sys.argv[1], sys.argv[2] == "yes"
+db = lambda command: [command] if database else []
+undo = (f"tourikos-undo \"$(tourikos-undo | grep \" turn-two$\" | cut -d\" \" -f1)\" > {out}/undo.out 2>&1; "
+        f"echo $? > {out}/undo.code")
+json.dump([
+    ["sleep 1", "echo t1 > a.txt", "echo u1 > untracked.txt", "echo secret-1 > .env.local",
+     *db("psql -qc \"create table t (n int); insert into t values (1)\"")],
+    ["sleep 1", "echo t2 > a.txt", "rm untracked.txt", "echo u2 > new2.txt", "echo secret-2 > .env.local", "echo b2 > build/out",
+     *db("psql -qc \"insert into t values (2)\"")],
+    ["sleep 1", "npm pkg set version=1.0.0 && npm install --package-lock-only --offline", "git add -A && git commit -qm three",
+     "echo t3 > a.txt && git add a.txt", *db("psql -qc \"insert into t values (3)\"")],
+    ["sleep 1", undo, f"tourikos-undo > {out}/list.out",
+     *db(f"psql -tAc \"select string_agg(n::text, \x27,\x27 order by n) from t\" > {out}/db.out")],
+], sys.stdout)
+' "$1" "$database"
+}
+
+claude_out=$tmp/claude-out
+codex_out=$tmp/codex-out
+as_user mkdir "$claude_out" "$codex_out" "$tmp/t3" "$tmp/t3/userdata"
+turn_script "$claude_out" >"$tmp/claude-turns.json"
+turn_script "$codex_out" >"$tmp/codex-turns.json"
+anthropic_port=$(start_stub anthropic "$tmp/claude-turns.json" anthropic)
+openai_port=$(start_stub openai "$tmp/codex-turns.json" openai)
+
+t3_home=$tmp/t3
+t3_port=$(free_port)
+python3 -I -c '
+import json, sys
+path, worlds, anthropic, openai = sys.argv[1:]
+host = "host.docker.internal" if worlds == "yes" else "127.0.0.1"
+claude = {"driver": "claudeAgent", "environment": [
+    {"name": "ANTHROPIC_BASE_URL", "value": f"http://{host}:{anthropic}"},
+    {"name": "ANTHROPIC_API_KEY", "value": "tourikos-check"},
+    {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
+    {"name": "DISABLE_AUTOUPDATER", "value": "1"}]}
+codex = {"driver": "codex", "config": {"launchArgs": (
+    "-c model_provider=stub -c model_providers.stub.name=stub "
+    f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")}}
+if worlds == "yes":
+    claude["config"] = {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}
+    codex["environment"] = [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}]
+json.dump({"providerInstances": {"claudeAgent": claude, "codex": codex}}, open(path, "w"), indent=2)
+' "$t3_home/userdata/settings.json" "$worlds" "$anthropic_port" "$openai_port"
+chown "$TOURIKOS_USER:" "$t3_home/userdata/settings.json"
+
+t3_unit=tourikos-check-t3-$$.service
+as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+  --working-directory="$tmp" --setenv=T3CODE_HOME="$t3_home" \
+  --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "$bin/t3" serve --base-dir "$t3_home" --port "$t3_port" --host 127.0.0.1 --no-browser
+for _ in {1..60}; do
+  if curl -s -o /dev/null "http://127.0.0.1:$t3_port/"; then break; fi
+  sleep 1
+done
+t3() {
+  as_user env T3CODE_HOME="$t3_home" "$bin/t3" "$1" "$2" --base-dir "$t3_home" "${@:3}"
+}
+t3 project add "$claude_repo" >/dev/null
+t3 project add "$codex_repo" >/dev/null
+
+turn() {
+  local status=0 result
+  result=$(t3 thread "$@" 2>&1) || status=$?
+  python3 -I -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[1])
+except ValueError:
+    result = {"status": f"no JSON (exit {sys.argv[2]})", "error": sys.argv[1]}
+print(result.get("threadId", ""), result.get("status"), result.get("error") or "", sep="\t")
+' "$result" "$status"
+}
+
+scenario_subjects() {
+  ugit "$2" for-each-ref --format='%(subject)' "$REFS" | grep -E "^$1 [^ ]+: turn-(one|two|three|four)\$" |
+    sed 's/.*: //' | paste -sd ' '
+}
+
+declare -A turns_log three_seen
+run_scenario() {
+  local harness=$1 provider=$2 model=$3 repo=$4 line id prompt
+  line=$(turn start --provider "$provider" --model "$model" --wait --json "$repo" turn-one)
+  turns_log[$harness]=$line
+  id=${line%%$'\t'*}
+  for prompt in turn-two turn-three; do
+    turns_log[$harness]+=$'\n'$(turn send --wait --json "$id" "$prompt")
+  done
+  three_seen[$harness]=
+  for _ in {1..50}; do
+    three_seen[$harness]=$(scenario_subjects "$harness" "$repo")
+    if [[ ${three_seen[$harness]} == 'turn-one turn-two turn-three' ]]; then break; fi
+    sleep 0.1
+  done
+  turns_log[$harness]+=$'\n'$(turn send --wait --json "$id" turn-four)
+}
+agent_slices() {
+  user_systemctl list-units --plain --no-legend 'app-t3code-agents-*.slice' | awk '{ print $1 }' | sort
+}
+slices_before=$(agent_slices)
+run_scenario claude claudeAgent claude-haiku-5-5 "$claude_repo"
+run_scenario codex codex tourikos-stub "$codex_repo"
+mapfile -t t3_slices < <(comm -13 <(echo "$slices_before") <(agent_slices))
+
+three_checkpoints() {
+  local harness=$1 repo=$2 base=$3 ref
+  [[ ${three_seen[$harness]} == 'turn-one turn-two turn-three' ]] ||
+    { echo "subjects before turn four: ${three_seen[$harness]}"; echo "${turns_log[$harness]}"; return 1; }
+  ref=$(ugit "$repo" for-each-ref --format='%(refname) %(subject)' "$REFS" | grep -E ": turn-one\$" | cut -d' ' -f1)
+  [[ $(ugit "$repo" log -1 --format=%P "$ref") == "$base" ]] || { echo "turn one's parent isn't $base"; return 1; }
+}
+undo_restores() {
+  local repo=$1 out=$2
+  diff <(printf '%s\n' t1 u1 secret-1 0) <(cat "$repo/a.txt" "$repo/untracked.txt" "$repo/.env.local" "$out/undo.code" 2>&1)
+}
+undo_removes() {
+  [[ ! -e $1/new2.txt && $(cat "$1/build/out") == b2 ]] || { ls -A "$1"; cat "$1/build/out"; return 1; }
+}
+undo_keeps_head() {
+  local repo=$1 out=$2
+  [[ $(ugit "$repo" log -1 --format=%s HEAD) == three ]] || { ugit "$repo" log --oneline; return 1; }
+  grep -qE 'HEAD moved since then, from [0-9a-f]{7,} to [0-9a-f]{7,}.*git reset [0-9a-f]{7,}' "$out/undo.out" ||
+    { cat "$out/undo.out"; return 1; }
+}
+undo_lockfile() {
+  local repo=$1 out=$2 base=$3
+  grep -q 'package-lock.json changed; reinstall: npm ci --prefer-offline' "$out/undo.out" || { cat "$out/undo.out"; return 1; }
+  diff <(ugit "$repo" show "$base:package-lock.json") "$repo/package-lock.json"
+}
+undo_unstages() {
+  ugit "$1" diff --cached --quiet -- a.txt || { ugit "$1" status --short; return 1; }
+}
+undo_deletes_later() {
+  grep -q ' turn-one$' "$1/list.out" && [[ $(tail -n 1 "$1/list.out") == *' turn-two' ]] || { cat "$1/list.out"; return 1; }
+}
+
+for harness in claude codex; do
+  if [[ $harness == claude ]]; then repo=$claude_repo out=$claude_out base=$claude_base
+  else repo=$codex_repo out=$codex_out base=$codex_base; fi
+  assert "three turns make three checkpoints, in order [$harness]" three_checkpoints "$harness" "$repo" "$base"
+  assert "undo restores the tracked change, the untracked file, and the .worktreeinclude file [$harness]" \
+    undo_restores "$repo" "$out"
+  assert "undo removes a later file and leaves other ignored files alone [$harness]" undo_removes "$repo"
+  assert "undo keeps HEAD and says how to drop the commits [$harness]" undo_keeps_head "$repo" "$out"
+  assert "undo reports the changed lockfile [$harness]" undo_lockfile "$repo" "$out" "$base"
+  assert "undo unstages what it restored [$harness]" undo_unstages "$repo"
+  assert "undo deletes the later checkpoints [$harness]" undo_deletes_later "$out"
+  if [[ $database == yes ]]; then
+    assert_match "the database is back to turn two's start [$harness]" '^1$' cat "$out/db.out"
+  else
+    skip "the database is back to turn two's start [$harness]" "needs 80-worlds and 82-dev-postgres"
+  fi
+done
+
+codex_kept() {
+  objects_kept "$codex_repo" "$codex_main" || return 1
+  [[ $(as_user env -C "$codex_repo" tourikos-undo | grep -cE ' turn-(one|two)$') -eq 2 ]] ||
+    { as_user env -C "$codex_repo" tourikos-undo; return 1; }
+}
+assert "git gc in the main worktree keeps the Codex worktree's checkpoints" codex_kept
+
+finish

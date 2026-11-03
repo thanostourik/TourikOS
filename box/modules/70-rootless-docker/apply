@@ -47,13 +47,17 @@ ensure_linger
 for dir in "$CONFIG" "$CONFIG/systemd" "$CONFIG/systemd/user" "$CONFIG/docker"; do
   [[ -d $dir ]] || ensure_dir "$dir" 755 "$TOURIKOS_USER"
 done
+reload=no
 restart=no
 ensure_file "$CONFIG/systemd/user/docker.service" 644 "$TOURIKOS_USER" <"$MODULE_DIR/docker.service"
-if [[ $CHANGED == yes ]]; then restart=yes; fi
+if [[ $CHANGED == yes ]]; then reload=yes restart=yes; fi
+ensure_file "$CONFIG/systemd/user/tourikos-containers.slice" 644 "$TOURIKOS_USER" \
+  <"$MODULE_DIR/tourikos-containers.slice"
+if [[ $CHANGED == yes ]]; then reload=yes; fi
 ensure_file "$CONFIG/docker/daemon.json" 644 "$TOURIKOS_USER" <"$MODULE_DIR/daemon.json"
 if [[ $CHANGED == yes ]]; then restart=yes; fi
 
-if [[ $restart == yes ]]; then
+if [[ $reload == yes ]]; then
   user_systemctl daemon-reload
 fi
 if ! user_systemctl is-enabled --quiet docker.service; then

@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+IMAGE=postgres:12.15-alpine3.18
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+cd "$tmp"
+
+stubs=()
+sleepers=()
+container=
+start_program=
+t3_unit=
+t3_slices=()
+cleanup() {
+  local pid
+  for pid in "${stubs[@]}" "${sleepers[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $container ]]; then as_user docker rm -f "$container" >/dev/null 2>&1 || true; fi
+  if [[ -n $start_program ]]; then rm -f "$start_program"; fi
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+median() {
+  sort -n | awk '{ value[NR] = $1 } END { print value[int((NR + 1) / 2)] }'
+}
+
+wait_for_file() {
+  for _ in {1..300}; do
+    if [[ -s $1 ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+refused() {
+  if "$@" >/dev/null 2>&1; then
+    echo "it succeeded"
+    return 1
+  fi
+}
+
+exits_with() {
+  local wanted=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [[ $status -eq $wanted ]] || { echo "exit $status, wanted $wanted"; return 1; }
+}
+
+userns_lo_up() {
+  as_user "$1" --user --map-current-user --net --keep-caps -- ip link set lo up
+}
+
+world_bin_not_on_path() {
+  local path
+  path=$(in_user_manager printenv PATH)
+  [[ :$path: != *:$LIB/world/bin:* ]] || { echo "PATH: $path"; return 1; }
+}
+
+world_gone() {
+  local id=$1 pid left
+  shift
+  for _ in {1..20}; do
+    left=()
+    for pid in "$@"; do
+      if kill -0 "$pid" 2>/dev/null; then left+=("process $pid"); fi
+    done
+    if [[ -e /tmp/tourikos-worlds/$id ]]; then left+=("folder /tmp/tourikos-worlds/$id"); fi
+    if [[ -n $(user_systemctl list-units --all --plain --no-legend "tourikos-world-$id.scope") ]]; then
+      left+=("unit tourikos-world-$id.scope")
+    fi
+    if [[ ${#left[@]} -eq 0 ]]; then return 0; fi
+    sleep 0.1
+  done
+  printf 'left after 2 s: %s\n' "${left[*]}"
+  return 1
+}
+
+instances_installed() {
+  python3 -I -c '
+import json, sys
+wanted = json.load(open(sys.argv[1]))
+instances = json.load(open(sys.argv[2])).get("providerInstances", {})
+for name, fields in wanted.items():
+    for key, value in fields.items():
+        have = instances.get(name, {}).get(key)
+        if key == "config":
+            have = {k: (have or {}).get(k) for k in value}
+        elif key == "environment":
+            ours = {entry["name"] for entry in value}
+            have = [entry for entry in have or [] if entry.get("name") in ours]
+        if have != value:
+            sys.exit(f"{name}.{key} is {have!r}, wanted {value!r}")
+' "$MODULE_DIR/t3-instances.json" "$TOURIKOS_HOME/.t3/userdata/settings.json"
+}
+
+memory_kb=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+memory_gib=$(((memory_kb + 1048576) / 2097152))
+memory_gib=$((memory_gib > 10 ? 10 : memory_gib < 1 ? 1 : memory_gib))
+host_net=$(in_user_manager readlink /proc/self/ns/net)
+
+assert_match "passt and xvfb are installed" $'^install ok installed\ninstall ok installed$' \
+  dpkg-query -W -f='${Status}\n' passt xvfb
+assert "the unshare copy has the bytes of /usr/bin/unshare" cmp /usr/bin/unshare "$LIB/unshare"
+assert "AppArmor has the profile tourikos-unshare loaded" \
+  grep -qx 'tourikos-unshare (unconfined)' /sys/kernel/security/apparmor/profiles
+assert_match "Ubuntu's restriction on user namespaces stays on" '^1$' \
+  sysctl -n kernel.apparmor_restrict_unprivileged_userns
+assert "/usr/bin/unshare can't use a user namespace's capabilities" refused userns_lo_up unshare
+assert "the unshare copy can" userns_lo_up "$LIB/unshare"
+assert_match "the launcher, the Claude shim, codex-hook, and thread belong to root, mode 755" $'^(755 root\n){3}755 root$' \
+  stat -c '%a %U' "$LIB/world/enter" "$LIB/world/bin/claude" "$LIB/world/codex-hook" "$LIB/world/thread"
+assert "managed_config.toml is the module's file, and Codex's PreToolUse command is codex-hook" bash -c '
+cmp "$1" /etc/codex/managed_config.toml && python3 -I -c "
+import sys, tomllib
+command = tomllib.load(open(sys.argv[1], \"rb\"))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]
+sys.exit(command != \"/usr/local/lib/tourikos/world/codex-hook\" and command)" /etc/codex/managed_config.toml' \
+  _ "$MODULE_DIR/managed_config.toml"
+assert_match "tourikos-world links to the launcher" "^$LIB/world/enter\$" readlink /usr/local/bin/tourikos-world
+assert "the Claude shim's folder isn't on the user manager's PATH" world_bin_not_on_path
+assert_match "/etc/environment sets TOURIKOS_WORLD_MEMORY_MAX=${memory_gib}G" \
+  "^TOURIKOS_WORLD_MEMORY_MAX=\"?${memory_gib}G\"?\$" grep '^TOURIKOS_WORLD_MEMORY_MAX=' /etc/environment
+assert_match "the user manager has it" "^${memory_gib}G\$" in_user_manager printenv TOURIKOS_WORLD_MEMORY_MAX
+if [[ -x $bin/t3 ]]; then
+  assert "T3's settings.json holds the four provider instances" instances_installed
+else
+  skip "T3's settings.json holds the four provider instances" "needs 22-t3"
+fi
+
+facts=$(in_world sh -c '
+cgroup=$(cut -d: -f3 /proc/self/cgroup)
+echo "id=$TOURIKOS_WORLD_ID dir=$TOURIKOS_WORLD_DIR"
+echo "tmp=$TMPDIR $TMP $TEMP $CLAUDE_CODE_TMPDIR"
+echo "cgroup=$cgroup"
+echo "net=$(readlink /proc/self/ns/net)"
+echo "uid=$(id -u) cap=$(awk "/^CapEff/ { print \$2 }" /proc/self/status)"
+echo "memory=$(cat /sys/fs/cgroup$cgroup/memory.max) $(cat /sys/fs/cgroup$cgroup/memory.swap.max)"
+echo "oom=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p OOMPolicy --value)"
+echo "binds=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p BindsTo --value)"
+' 2>&1)
+fact() {
+  [[ $facts =~ (^|$'\n')$1= ]] || { echo "no $1 in: $facts"; return 1; }
+  sed -n "s/^$1=//p" <<<"$facts"
+}
+id=$(fact id | sed 's/ .*//')
+assert_match "a world has an id of 8 hex digits and its folder" '^[0-9a-f]{8} dir=/tmp/tourikos-worlds/[0-9a-f]{8}$' fact id
+assert_match "its four temp variables name the world's tmp" \
+  "^(/tmp/tourikos-worlds/$id/tmp ){3}/tmp/tourikos-worlds/$id/tmp\$" fact tmp
+assert_match "it runs in its own scope in the caller's slice" "/app\\.slice/tourikos-world-$id\\.scope\$" fact cgroup
+assert "it has its own network namespace" bash -c "[[ \$1 == net:* && \$1 != \"\$2\" ]]" _ "$(fact net)" "$host_net"
+assert_match "it runs as the box user with no capabilities" "^$TOURIKOS_UID cap=0000000000000000\$" fact uid
+assert_match "its memory limit is TOURIKOS_WORLD_MEMORY_MAX, without swap" "^$((memory_gib << 30)) 0\$" fact memory
+assert_match "its scope has OOMPolicy=continue" '^continue$' fact oom
+assert_match "its scope is bound to the caller's unit" '^run-.*\.service$' fact binds
+
+stdin_reaches_command() {
+  printf 'hi\n' | in_world cat
+}
+assert_match "stdin reaches the command" '^hi$' stdin_reaches_command
+assert_match "arguments pass unchanged" '^arg \$\{HOME\} \$HOME$' in_world printf '%s\n' 'arg ${HOME} $HOME'
+assert "the exit code passes through" exits_with 7 in_world sh -c 'exit 7'
+
+leftovers_end() {
+  local started id pid
+  started=$(_now)
+  id=$(in_world sh -c "sleep 300 & echo \$! > $tmp/leftover.pid; echo \$TOURIKOS_WORLD_ID")
+  [[ $(($(_now) - started)) -lt 2000000 ]] || { echo "took $(_seconds_since "$started") s"; return 1; }
+  pid=$(cat "$tmp/leftover.pid")
+  world_gone "$id" "$pid"
+}
+assert "a process left behind ends with its world" leftovers_end
+
+signal_ends_world() {
+  local started output status=0 id pid
+  started=$(_now)
+  output=$(in_world sh -c 'echo $TOURIKOS_WORLD_ID; sleep 5 & echo $!; kill -TERM $PPID; wait') || status=$?
+  [[ $status -eq 143 && $(($(_now) - started)) -lt 2000000 ]] ||
+    { echo "exit $status after $(_seconds_since "$started") s"; return 1; }
+  { read -r id; read -r pid; } <<<"$output"
+  world_gone "$id" "$pid"
+}
+assert "a TERM to the launcher ends the world with 143 within 2 s" signal_ends_world
+
+assert_match "a world resolves names" 'STREAM' in_world getent ahostsv4 github.com
+assert_match "a world reaches HTTPS" '^[0-9]{3}$' \
+  in_world curl -sS -o /dev/null -w '%{http_code}' https://api.anthropic.com
+
+PAGE_SIDE='
+meet=$1 side=$2 other=$3
+python3 -m http.server 3000 --bind 127.0.0.1 >/dev/null 2>&1 &
+server=$!
+for i in $(seq 100); do curl -s -o /dev/null http://127.0.0.1:3000/ && break; sleep 0.05; done
+: > "$meet/up-$side"
+for i in $(seq 200); do [ -e "$meet/up-$other" ] && break; sleep 0.05; done
+kill -0 $server && echo bound=yes
+echo "read=$(curl -s http://127.0.0.1:3000/marker)"
+for i in $(seq 200); do [ -e "$meet/host-done" ] && break; sleep 0.05; done
+kill $server
+'
+private_localhost() {
+  local meet=$tmp/meet side jobs=() nonce_a nonce_b host
+  as_user mkdir "$meet" "$meet/a" "$meet/b"
+  nonce_a=a-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+  nonce_b=b-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+  as_user tee "$meet/a/marker" <<<"$nonce_a" >/dev/null
+  as_user tee "$meet/b/marker" <<<"$nonce_b" >/dev/null
+  in_world -C "$meet/a" bash -c "$PAGE_SIDE" page "$meet" a b >"$meet/out-a" 2>&1 &
+  jobs+=($!)
+  in_world -C "$meet/b" bash -c "$PAGE_SIDE" page "$meet" b a >"$meet/out-b" 2>&1 &
+  jobs+=($!)
+  for _ in {1..200}; do
+    if [[ -e $meet/up-a && -e $meet/up-b ]]; then break; fi
+    sleep 0.05
+  done
+  host=$(curl -s -m 2 http://127.0.0.1:3000/marker || true)
+  as_user touch "$meet/host-done"
+  wait "${jobs[@]}" || true
+  grep -qx 'bound=yes' "$meet/out-a" && grep -qx 'bound=yes' "$meet/out-b" &&
+    grep -qx "read=$nonce_a" "$meet/out-a" && grep -qx "read=$nonce_b" "$meet/out-b" &&
+    [[ $host != *"$nonce_a"* && $host != *"$nonce_b"* ]] ||
+    { echo "a: $(cat "$meet/out-a")"; echo "b: $(cat "$meet/out-b")"; echo "host: $host"; return 1; }
+}
+assert "two worlds bind 127.0.0.1:3000 at once, and each reads its own page" private_localhost
+
+runtime=$(cat "$TOURIKOS_HOME/.t3/userdata/server-runtime.json" 2>/dev/null || true)
+if [[ $runtime =~ \"port\":[[:space:]]*([0-9]+) ]]; then
+  assert_match "a world reaches T3's port ${BASH_REMATCH[1]} on its own 127.0.0.1" '^200$' \
+    in_world curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${BASH_REMATCH[1]}/"
+else
+  skip "a world reaches T3's port" "needs 22-t3"
+fi
+
+assert_match "a world names host.docker.internal" '^169\.254\.1\.2 +host\.docker\.internal$' \
+  in_world getent hosts host.docker.internal
+container_port_from_world() {
+  local port nonce
+  port=$(free_port)
+  nonce=container-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+  as_user docker run -d -q --name "$container" -p "127.0.0.1:$port:80" "$IMAGE" \
+    sh -c "while true; do printf 'HTTP/1.0 200 OK\r\n\r\n$nonce' | nc -l -p 80; done" >/dev/null
+  in_world sh -c "for i in \$(seq 50); do curl -s http://host.docker.internal:$port/ && exit; sleep 0.1; done; exit 1" |
+    grep -qx "$nonce" || { echo "host.docker.internal:$port didn't serve $nonce"; return 1; }
+  if in_world curl -s -m 2 "http://127.0.0.1:$port/" >/dev/null; then
+    echo "the world's own 127.0.0.1:$port reached the container"
+    return 1
+  fi
+}
+if user_systemctl is-active --quiet docker.service; then
+  container=tourikos-check-page-$$
+  assert "a world reaches a container's published port at host.docker.internal, not at 127.0.0.1" \
+    container_port_from_world
+  as_user docker rm -f "$container" >/dev/null 2>&1 || true
+  container=
+else
+  skip "a world reaches a container's published port at host.docker.internal" "needs 70-rootless-docker"
+fi
+
+in_world sleep 30 >/dev/null 2>&1 &
+sleeper=
+for _ in {1..50}; do
+  for dir in /tmp/tourikos-worlds/*/; do
+    if [[ -s $dir/pid && $(ps -o args= -p "$(cat "$dir/pid")" 2>/dev/null) == "sleep 30" ]]; then
+      sleeper=$(cat "$dir/pid")
+    fi
+  done
+  if [[ -n $sleeper ]]; then break; fi
+  sleep 0.1
+done
+sleepers+=("$sleeper")
+pid_file_enters_world() {
+  [[ -n $sleeper ]] || { echo "no world folder's pid names sleep 30"; return 1; }
+  [[ $(as_user nsenter -t "$sleeper" --user --net --mount --preserve-credentials readlink /proc/self/ns/net) == \
+    "$(readlink "/proc/$sleeper/ns/net")" ]] || { echo "nsenter didn't reach the namespace of $sleeper"; return 1; }
+}
+assert "nsenter through a world's pid file enters its network" pid_file_enters_world
+kill "$sleeper" 2>/dev/null || true
+
+start_program=$LIB/world/start.d/00-tourikos-check-$$
+cat >"$start_program" <<'EOF'
+#!/bin/sh
+[ -n "${TOURIKOS_CHECK_START_D:-}" ] || exit 0
+sleep 1
+sleep 300 &
+{
+  pwd
+  readlink /proc/self/ns/net
+  awk '/^CapEff/ { print $2 }' /proc/self/status
+  readlink /proc/self/fd/0
+  echo $!
+} > "$TOURIKOS_CHECK_START_D.tmp"
+mv "$TOURIKOS_CHECK_START_D.tmp" "$TOURIKOS_CHECK_START_D"
+EOF
+chmod 755 "$start_program"
+start_d_runs() {
+  local folder=$tmp/start-folder report=$tmp/start.d-report output lines
+  as_user mkdir "$folder"
+  output=$(in_user_manager env -C "$folder" TOURIKOS_CHECK_START_D="$report" /usr/local/bin/tourikos-world sh -c "
+    if [ -e $report ]; then echo existed=yes; else echo existed=no; fi
+    for i in \$(seq 30); do [ -e $report ] && break; sleep 0.1; done
+    echo net=\$(readlink /proc/self/ns/net)
+    echo logs=\$(ls \$TOURIKOS_WORLD_DIR/log)")
+  mapfile -t lines <"$report"
+  [[ $output == *existed=yes* && ${lines[0]} == "$folder" && $output == *"net=${lines[1]}"* &&
+    ${lines[2]} == 0000000000000000 && ${lines[3]} == /dev/null && $output == *"logs=${start_program##*/}"* ]] ||
+    { echo "command: $output"; echo "program: ${lines[*]}"; return 1; }
+  for _ in {1..20}; do
+    if ! kill -0 "${lines[4]}" 2>/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  echo "the start.d program's service ${lines[4]} outlived its world"
+  return 1
+}
+assert "start.d programs run in the world, in its start folder, without capabilities, and finish before the command; their services end with it" start_d_runs
+rm -f "$start_program"
+start_program=
+
+xvfb_display() {
+  local output
+  output=$(in_user_manager env TOURIKOS_WORLD_DISPLAY=xvfb /usr/local/bin/tourikos-world sh -c 'echo $DISPLAY; ls -A /tmp/.X11-unix')
+  [[ $output =~ ^:([0-9]+)$'\n'X([0-9]+)$ && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] || { echo "$output"; return 1; }
+}
+assert "TOURIKOS_WORLD_DISPLAY=xvfb gives the world a display" xvfb_display
+assert "without it, the world's /tmp/.X11-unix is empty" prints_nothing in_world ls -A /tmp/.X11-unix
+
+hook_input() {
+  python3 -I -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+data["session_id"], data["tool_input"] = sys.argv[2], {"command": sys.argv[3]}
+data.update(pair.split("=", 1) for pair in sys.argv[4:])
+print(json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+' "$MODULE_DIR/input-codex.json" "$@"
+}
+codex_hook() {
+  env -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1 "$LIB/world/codex-hook"
+}
+rewrite_of() {
+  python3 -I -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["hookSpecificOutput"]["updatedInput"]["command"])'
+}
+ORIGINAL=$'printf \'%s|\' "a \\"b\\" c" \'$HOME\' "x\\\\y" "$HOME"\ncat <<EOF\nline $((1 + 1)) \\$HOME\nEOF\nprintf last'
+hook_rewrites() {
+  local output
+  output=$(hook_input check-hook "$ORIGINAL" | codex_hook | rewrite_of) || return 1
+  python3 -I -c '
+import re, sys
+lines = sys.argv[1].split("\n")
+first = re.fullmatch(r"exec /usr/local/lib/tourikos/world/thread check-hook \"\$0\" 3<<\x27(TOURIKOS_COMMAND_[0-9]+)\x27", lines[0])
+sys.exit(0 if first and lines[-1] == first.group(1) and "\n".join(lines[1:-1]) == sys.argv[2] else sys.argv[1])
+' "$output" "$ORIGINAL"
+}
+assert "codex-hook rewrites a full-access shell call into thread, with the command unchanged" hook_rewrites
+hook_input check-hook true >"$tmp/hook-input"
+hook_input check-hook true permission_mode=default >"$tmp/hook-default"
+hook_input check-hook true tool_name=apply_patch >"$tmp/hook-patch"
+hook_leaves_alone() {
+  local case output failed=()
+  for case in "hook-input -u TOURIKOS_WORLD_PER_THREAD -u TOURIKOS_WORLD_ID" \
+    "hook-input TOURIKOS_WORLD_PER_THREAD=1 TOURIKOS_WORLD_ID=0badc0de" \
+    "hook-default -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1" \
+    "hook-patch -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1"; do
+    set -- $case
+    output=$(env "${@:2}" "$LIB/world/codex-hook" <"$tmp/$1" 2>&1)
+    if [[ -n $output ]]; then failed+=("$case: $output"); fi
+  done
+  [[ ${#failed[@]} -eq 0 ]] || { printf '%s\n' "${failed[@]}"; return 1; }
+}
+assert "codex-hook leaves a call alone without the Codex instance's variable, in a world, outside full access, or for another tool" \
+  hook_leaves_alone
+
+threads=$tmp/threads
+prefix=check-$$
+as_user mkdir "$threads"
+thread_command() {
+  hook_input "$2" "$3" | codex_hook | rewrite_of >"$threads/$1"
+  chown "$TOURIKOS_USER:" "$threads/$1"
+}
+SERVE='echo "id=$TOURIKOS_WORLD_ID"; mkdir -p "$TMPDIR/www"; echo page-@ > "$TMPDIR/www/marker"
+setsid -f python3 -m http.server 3000 --bind 127.0.0.1 --directory "$TMPDIR/www" > /dev/null 2>&1 < /dev/null
+for i in $(seq 50); do curl -s 127.0.0.1:3000/marker && break; sleep 0.1; done'
+thread_command a-serve "$prefix-a" "${SERVE//@/a}"
+thread_command b-serve "$prefix-b" "${SERVE//@/b}"
+thread_command a-read "$prefix-a" 'echo "id=$TOURIKOS_WORLD_ID"; curl -s 127.0.0.1:3000/marker'
+thread_command a-facts "$prefix-a" 'echo "uid=$(id -u) cap=$(awk "/^CapEff/ { print \$2 }" /proc/self/status)"
+echo "pwd=$PWD"
+echo "tmp=$TMPDIR $TOURIKOS_WORLD_DIR"
+echo "cgroup=$(cut -d: -f3 /proc/self/cgroup)"
+echo "net=$(readlink /proc/self/ns/net)"'
+thread_command a-original "$prefix-a" "$ORIGINAL"
+thread_command a-sleep "$prefix-a" 'sleep 20'
+thread_command c-id "$prefix-c" 'echo "id=$TOURIKOS_WORLD_ID"'
+thread_command d-id "$prefix-d" 'echo "id=$TOURIKOS_WORLD_ID"'
+printf '%s' "$ORIGINAL" | as_user tee "$threads/original" >/dev/null
+THREADS='
+dir=$1 state=/tmp/tourikos-worlds/codex-$2
+run() { bash -c "$(<"$dir/$1")"; }
+id_of() { sed -n "s/^id=//p" "$dir/out-$1"; }
+run a-serve > "$dir/out-a-serve"
+run b-serve > "$dir/out-b-serve"
+run a-read > "$dir/out-a-read"
+run a-facts > "$dir/out-a-facts"
+{ echo "net=$(readlink /proc/self/ns/net)"; echo "pwd=$PWD"; } > "$dir/out-harness"
+run a-original > "$dir/out-a-original" 2>&1
+bash -c "$(<"$dir/original")" > "$dir/out-original" 2>&1
+bash -c "$(<"$dir/c-id")" > "$dir/out-c1" &
+bash -c "$(<"$dir/c-id")" > "$dir/out-c2" &
+bash -c "$(<"$dir/c-id")" > "$dir/out-c3" &
+wait
+bash -c "bash -c \"\$1\"; true" sub "$(<"$dir/d-id")" > "$dir/out-d"
+bash -c "$(<"$dir/a-sleep")" &
+sleeper=$!
+sleep 1
+a=$(id_of a-serve) c=$(id_of c1) d=$(id_of d)
+printf "%s %s\n" "$a" $((EPOCHSECONDS - 1860)) > "$state-a.new" && mv -f "$state-a.new" "$state-a"
+printf "%s %s\n" "$c" $((EPOCHSECONDS - 1860)) > "$state-c.new" && mv -f "$state-c.new" "$state-c"
+for i in $(seq 150); do
+  [ -e "/tmp/tourikos-worlds/$c" ] || [ -e "/tmp/tourikos-worlds/$d" ] || break
+  sleep 0.1
+done
+for world in a c d; do
+  if [ -e "/tmp/tourikos-worlds/${!world}" ]; then echo "$world=alive"; else echo "$world=gone"; fi
+done > "$dir/out-ends"
+wait "$sleeper"
+'
+in_user_manager env -C "$threads" bash -c "$THREADS" threads "$threads" "$prefix" >/dev/null 2>&1 || true
+thread_fact() {
+  sed -n "s/^$2=//p" "$threads/out-$1" 2>/dev/null
+}
+world_a=$(thread_fact a-serve id)
+world_b=$(thread_fact b-serve id)
+threads_serve() {
+  [[ $world_a =~ ^[0-9a-f]{8}$ && $world_b =~ ^[0-9a-f]{8}$ && $world_a != "$world_b" &&
+    $(thread_fact a-read id) == "$world_a" ]] && grep -qx page-a "$threads/out-a-serve" &&
+    grep -qx page-b "$threads/out-b-serve" && grep -qx page-a "$threads/out-a-read" ||
+    { tail -n +1 "$threads/out-a-serve" "$threads/out-b-serve" "$threads/out-a-read" 2>&1; return 1; }
+}
+assert "two Codex threads get two worlds, each serves its own page on 127.0.0.1:3000, and a later command reaches it" \
+  threads_serve
+thread_world_facts() {
+  [[ $(thread_fact a-facts uid) == "$TOURIKOS_UID cap=0000000000000000" &&
+    $(thread_fact a-facts pwd) == "$(thread_fact harness pwd)" &&
+    $(thread_fact a-facts tmp) == "/tmp/tourikos-worlds/$world_a/tmp /tmp/tourikos-worlds/$world_a" &&
+    $(thread_fact a-facts cgroup) == */tourikos-world-$world_a.scope && $(thread_fact a-facts net) == net:* &&
+    $(thread_fact a-facts net) != "$(thread_fact harness net)" ]] &&
+    cmp "$threads/out-a-original" "$threads/out-original" ||
+    { tail -n +1 "$threads/out-a-facts" "$threads/out-harness" "$threads/out-a-original" "$threads/out-original" 2>&1; return 1; }
+}
+assert "a thread world's command runs as the box user without capabilities, in its folder, in the world's cgroup, unchanged" \
+  thread_world_facts
+one_world_for_parallel_commands() {
+  local ids
+  ids=$(cat "$threads/out-c1" "$threads/out-c2" "$threads/out-c3" 2>&1 | sort -u)
+  [[ $ids =~ ^id=[0-9a-f]{8}$ ]] || { echo "$ids"; return 1; }
+}
+assert "three first commands of one thread at once share one world" one_world_for_parallel_commands
+assert_match "a thread world ends 30 idle minutes after its last command, and a running command keeps it" \
+  $'(^|\n)a=alive\nc=gone(\n|$)' cat "$threads/out-ends"
+assert_match "a thread world ends when its harness exits" $'(^|\n)d=gone$' cat "$threads/out-ends"
+thread_worlds_gone() {
+  world_gone "$world_a" && world_gone "$world_b"
+}
+assert "the thread worlds end with the unit that started them" thread_worlds_gone
+
+SPEED_SCRIPT='
+cd "$1"
+git status >/dev/null
+for i in $(seq 100); do
+  start=$EPOCHREALTIME
+  git status >/dev/null
+  end=$EPOCHREALTIME
+  echo $(( ${end//[.,]/} - ${start//[.,]/} ))
+done
+'
+speed_repo=$tmp/speed
+as_user bash -c 'mkdir "$1" && cd "$1" && git init -q && for i in $(seq 1000); do echo "$i" > "file-$i"; done &&
+  git add -A && git -c user.name=check -c user.email=check@tourikos commit -qm files' _ "$speed_repo"
+outside=$(in_user_manager bash -c "$SPEED_SCRIPT" speed "$speed_repo" | median)
+inside=$(in_world bash -c "$SPEED_SCRIPT" speed "$speed_repo" | median)
+assert "git status in a world is within 20 ms of outside (medians of 100: $outside µs outside, $inside µs inside)" \
+  test "$((inside - outside))" -le 20000
+startup=$(in_user_manager bash -c 'for i in $(seq 10); do
+  start=$EPOCHREALTIME; tourikos-world true; end=$EPOCHREALTIME; echo $(( ${end//[.,]/} - ${start//[.,]/} ))
+done' | median)
+assert "a world starts in under 1 s (median of 10: $startup µs)" test "$startup" -lt 1000000
+
+TIMES_SCRIPT='
+command=$(<"$1")
+bash -c "$command" > /dev/null 2>&1 < /dev/null
+for i in $(seq 100); do
+  start=$EPOCHREALTIME
+  bash -c "$command" > /dev/null 2>&1 < /dev/null
+  end=$EPOCHREALTIME
+  echo $(( ${end//[.,]/} - ${start//[.,]/} ))
+done
+'
+hook_input "$prefix-e" true >"$threads/e-input"
+echo "TOURIKOS_WORLD_PER_THREAD=1 $LIB/world/codex-hook < $threads/e-input" >"$threads/e-hook"
+echo true >"$threads/plain"
+chown "$TOURIKOS_USER:" "$threads/e-input" "$threads/e-hook" "$threads/plain"
+thread_command e-true "$prefix-e" true
+hook_cost=$(in_user_manager bash -c "$TIMES_SCRIPT" times "$threads/e-hook" | median)
+join_cost=$(in_user_manager bash -c "$TIMES_SCRIPT" times "$threads/e-true" | median)
+plain_cost=$(in_user_manager bash -c "$TIMES_SCRIPT" times "$threads/plain" | median)
+assert "a Codex command in its thread world costs at most 20 ms more (medians of 100: hook $hook_cost µs, command $join_cost µs, plain $plain_cost µs)" \
+  test "$((hook_cost + join_cost - plain_cost))" -le 20000
+
+assert_match "a command past its world's limit is killed with 137, and the world goes on" $'(^|\n)after=137$' \
+  in_user_manager env TOURIKOS_WORLD_MEMORY_MAX=256M /usr/local/bin/tourikos-world \
+  sh -c 'python3 -c "b = bytearray(512 * 2**20)"; echo after=$?'
+
+if [[ ! -x $bin/t3 ]]; then
+  skip "Claude Code and Codex run in worlds through T3's instances" "needs 22-t3"
+  finish
+  exit
+fi
+
+t3_home=$tmp/t3
+t3_repo=$tmp/t3-repo
+out=$tmp/out
+t3_port=$(free_port)
+as_user mkdir -p "$t3_home/userdata" "$t3_repo" "$out"
+as_user bash -c 'cd "$1" && git init -q && git -c user.name=check -c user.email=check@tourikos commit -q --allow-empty -m init' \
+  _ "$t3_repo"
+
+start_stub() {
+  local kind=$1 script=$2 port_file=$tmp/stub-$3.port
+  python3 -I "$BOX_DIR/stub/$kind.py" "$tmp/stub-$3.log" "$script" >"$port_file" 2>/dev/null &
+  stubs+=($!)
+  wait_for_file "$port_file" || die "the $kind stub didn't start"
+  head -n 1 "$port_file"
+}
+
+probe_command() {
+  printf '{ echo "world=${TOURIKOS_WORLD_ID:-none}"; echo "net=$(readlink /proc/self/ns/net)"; '
+  printf 'echo "cg=$(cut -d: -f3 /proc/self/cgroup)"; '
+  printf 'echo "t3=$(curl -s -o /dev/null -w %%{http_code} http://127.0.0.1:%s/)"; } ' "$t3_port"
+  printf '> "$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL-%s"' "$1"
+}
+python3 -I -c 'import json, sys; json.dump([[sys.argv[1]], [sys.argv[2]]], sys.stdout)' \
+  "$(probe_command 1)" "$(probe_command 2)" >"$tmp/probe.json"
+python3 -I -c '
+import json, sys
+command = "sleep 1; python3 -c \"b = bytearray(2 * 2**30)\"; echo $? >> \"$TOURIKOS_CHECK_OUT/oom\""
+first = "{ echo \"world=$TOURIKOS_WORLD_ID\"; echo \"cg=$(cut -d: -f3 /proc/self/cgroup)\"; } > \"$TOURIKOS_CHECK_OUT/claudeOom-1\""
+json.dump([[first] + [command] * 10], sys.stdout)
+' >"$tmp/oom.json"
+anthropic_port=$(start_stub anthropic "$tmp/probe.json" anthropic)
+oom_port=$(start_stub anthropic "$tmp/oom.json" oom)
+openai_port=$(start_stub openai "$tmp/probe.json" openai)
+python3 -I -c '
+import json, sys
+first = ("{ echo \"world=$TOURIKOS_WORLD_ID\"; echo \"cg=$(cut -d: -f3 /proc/self/cgroup)\"; mkdir -p \"$TMPDIR/www\"; "
+         "echo \"$CODEX_THREAD_ID\" > \"$TMPDIR/www/marker\"; "
+         "setsid -f python3 -m http.server 3000 --bind 127.0.0.1 --directory \"$TMPDIR/www\" > /dev/null 2>&1 < /dev/null; "
+         "for i in $(seq 50); do curl -s 127.0.0.1:3000/marker && break; sleep 0.1; done; } "
+         "> \"$TOURIKOS_CHECK_OUT/serve-$CODEX_THREAD_ID-1\"")
+second = "{ echo \"world=$TOURIKOS_WORLD_ID\"; curl -s 127.0.0.1:3000/marker; } > \"$TOURIKOS_CHECK_OUT/serve-$CODEX_THREAD_ID-2\""
+json.dump([[first], [second]], sys.stdout)
+' >"$tmp/serve.json"
+serve_port=$(start_stub openai "$tmp/serve.json" serve)
+
+python3 -I -c '
+import json, sys
+box, path, out, anthropic, oom, openai, serve = sys.argv[1:]
+instances = {name: json.loads(json.dumps(value)) for name, value in
+             json.load(open(box))["providerInstances"].items()
+             if name in ("claudeAgent", "codex", "claudeNoWorld", "codexNoWorld")}
+instances["claudeOom"] = json.loads(json.dumps(instances["claudeAgent"]))
+instances["codexServe"] = json.loads(json.dumps(instances["codex"]))
+for name, instance in instances.items():
+    in_world = instance["driver"] == "claudeAgent" and not name.endswith("NoWorld")
+    host = "host.docker.internal" if in_world else "127.0.0.1"
+    env = {"TOURIKOS_CHECK_OUT": out, "TOURIKOS_CHECK_LABEL": name}
+    if instance["driver"] == "claudeAgent":
+        stub = oom if name == "claudeOom" else anthropic
+        env.update(ANTHROPIC_BASE_URL=f"http://{host}:{stub}",
+                   ANTHROPIC_API_KEY="tourikos-check", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                   DISABLE_AUTOUPDATER="1")
+    else:
+        port = serve if name == "codexServe" else openai
+        instance.setdefault("config", {})["launchArgs"] = (
+            "-c model_provider=stub -c model_providers.stub.name=stub "
+            f"-c model_providers.stub.base_url=http://{host}:{port}/v1 -c model_providers.stub.wire_api=responses")
+    if name == "claudeOom":
+        env["TOURIKOS_WORLD_MEMORY_MAX"] = "1G"
+    instance["environment"] = instance.get("environment", []) + [
+        {"name": key, "value": value} for key, value in env.items()]
+json.dump({"providerInstances": instances}, open(path, "w"), indent=2)
+' "$TOURIKOS_HOME/.t3/userdata/settings.json" "$t3_home/userdata/settings.json" "$out" \
+  "$anthropic_port" "$oom_port" "$openai_port" "$serve_port"
+chown "$TOURIKOS_USER:" "$t3_home/userdata/settings.json"
+
+t3_unit=tourikos-check-t3-$$.service
+as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+  --working-directory="$t3_repo" --setenv=T3CODE_HOME="$t3_home" \
+  --setenv=PATH="$TOURIKOS_HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "$bin/t3" serve --base-dir "$t3_home" --port "$t3_port" --host 127.0.0.1 --no-browser
+for _ in {1..60}; do
+  if curl -s -o /dev/null "http://127.0.0.1:$t3_port/"; then break; fi
+  sleep 1
+done
+t3() {
+  as_user env T3CODE_HOME="$t3_home" "$bin/t3" "$1" "$2" --base-dir "$t3_home" "${@:3}"
+}
+t3 project add "$t3_repo" >/dev/null
+
+turn() {
+  local status=0 result
+  result=$(t3 thread "$@" 2>/dev/null) || status=$?
+  python3 -I -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[1])
+except ValueError:
+    result = {"status": f"no JSON (exit {sys.argv[2]})", "error": sys.argv[1]}
+print(result.get("threadId", ""), result.get("status"), result.get("reply"), result.get("error") or "", sep="\t")
+' "$result" "$status"
+}
+thread_turns() {
+  local first
+  first=$(turn start --provider "$1" --model "$2" --wait --json "$t3_repo" 'Run the tool call.')
+  printf '%s\n' "$first"
+  if [[ -n ${3:-} ]]; then
+    turn send --wait --json "${first%%$'\t'*}" 'Second turn.'
+  fi
+}
+turns_completed() {
+  local line
+  while IFS= read -r line; do
+    [[ $line == *$'\tcompleted\tStub reply: done.\t' ]] || { echo "a turn: $line"; return 1; }
+  done <<<"$1"
+}
+probe_fact() {
+  sed -n "s/^$2=//p" "$out/$1" 2>/dev/null
+}
+turns_in_world() {
+  local instance=$1 turns=$2 world net cg turn
+  turns_completed "$turns" || return 1
+  [[ $(wc -l <<<"$turns") -eq 2 ]] || { echo "turns: $turns"; return 1; }
+  world=$(probe_fact "$instance-1" world)
+  for turn in 1 2; do
+    net=$(probe_fact "$instance-$turn" net)
+    cg=$(probe_fact "$instance-$turn" cg)
+    [[ $(probe_fact "$instance-$turn" world) == "$world" && $world =~ ^[0-9a-f]{8}$ && $net == net:* &&
+      $net != "$host_net" && $cg =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope$ &&
+      $(probe_fact "$instance-$turn" t3) == 200 ]] ||
+      { echo "turn $turn: $(cat "$out/$instance-$turn" 2>/dev/null)"; echo "turn 1's world: $world"; return 1; }
+  done
+}
+turn_without_world() {
+  local instance=$1 turns=$2
+  turns_completed "$turns" || return 1
+  [[ $(probe_fact "$instance-1" world) == none && $(probe_fact "$instance-1" net) == "$host_net" ]] ||
+    { cat "$out/$instance-1" 2>/dev/null; return 1; }
+}
+
+claude_turns=$(thread_turns claudeAgent claude-haiku-5-5 two)
+codex_turns=$(thread_turns codex tourikos-stub two)
+claude_no_world_turns=$(thread_turns claudeNoWorld claude-haiku-5-5)
+codex_no_world_turns=$(thread_turns codexNoWorld tourikos-stub)
+serve_first=$(turn start --provider codexServe --model tourikos-stub --wait --json "$t3_repo" 'Serve a page.')
+serve_second=$(turn start --provider codexServe --model tourikos-stub --wait --json "$t3_repo" 'Serve a page.')
+serve_turns=$(printf '%s\n%s\n' "$serve_first" "$serve_second"
+  turn send --wait --json "${serve_first%%$'\t'*}" 'Read it again.'
+  turn send --wait --json "${serve_second%%$'\t'*}" 'Read it again.')
+assert "Claude Code runs both turns of a T3 thread in one world in T3's agent slice" \
+  turns_in_world claudeAgent "$claude_turns"
+assert "Codex runs both turns of a T3 thread in one world in T3's agent slice" turns_in_world codex "$codex_turns"
+assert "claudeNoWorld runs Claude Code without a world" turn_without_world claudeNoWorld "$claude_no_world_turns"
+assert "codexNoWorld runs Codex without a world" turn_without_world codexNoWorld "$codex_no_world_turns"
+serve_threads() {
+  local threads thread world worlds=()
+  turns_completed "$serve_turns" || return 1
+  mapfile -t threads < <(ls "$out" | sed -n 's/^serve-\(.*\)-1$/\1/p')
+  [[ ${#threads[@]} -eq 2 ]] || { echo "threads: ${threads[*]}"; echo "$serve_turns"; return 1; }
+  for thread in "${threads[@]}"; do
+    world=$(probe_fact "serve-$thread-1" world)
+    [[ $world =~ ^[0-9a-f]{8}$ && $(probe_fact "serve-$thread-2" world) == "$world" &&
+      $(probe_fact "serve-$thread-1" cg) =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope$ &&
+      $(tail -n 1 "$out/serve-$thread-1") == "$thread" && $(tail -n 1 "$out/serve-$thread-2") == "$thread" ]] ||
+      { echo "thread $thread:"; cat "$out/serve-$thread-1" "$out/serve-$thread-2" 2>&1; return 1; }
+    worlds+=("$world")
+  done
+  [[ ${worlds[0]} != "${worlds[1]}" ]] || { echo "both threads ran in world ${worlds[0]}"; return 1; }
+}
+assert "two Codex threads of one T3 instance run in two worlds, and each serves its own page on 127.0.0.1:3000 in both turns" \
+  serve_threads
+
+pids() {
+  echo "$(user_systemctl show "$t3_unit" -p MainPID --value) $(user_systemctl show t3code.service -p MainPID --value)" \
+    "$(systemctl show "user@$TOURIKOS_UID.service" -p MainPID --value)"
+}
+in_world bash -c "echo \$\$ > $tmp/sleeper.pid; exec sleep 600" >/dev/null 2>&1 &
+wait_for_file "$tmp/sleeper.pid" || true
+sleeper=$(cat "$tmp/sleeper.pid" 2>/dev/null)
+sleepers+=("$sleeper")
+pids_before=$(pids)
+oom_start=$(date +%s)
+oom_turns=$(thread_turns claudeOom claude-haiku-5-5)
+sleep 1
+oom_kills=$(journalctl -k --since "@$oom_start" --no-pager | grep 'oom-kill:' || true)
+oom_stays_in_world() {
+  local world line
+  world=$(probe_fact claudeOom-1 world)
+  turns_completed "$oom_turns" || return 1
+  [[ $(cat "$out/oom" 2>/dev/null) == "$(printf '137\n%.0s' {1..10})" ]] ||
+    { echo "exit codes: $(paste -sd ' ' "$out/oom" 2>/dev/null)"; return 1; }
+  [[ $(grep -c . <<<"$oom_kills") -eq 10 ]] ||
+    { echo "$(grep -c . <<<"$oom_kills") oom-kill lines:"; echo "$oom_kills"; return 1; }
+  while IFS= read -r line; do
+    [[ $line =~ oom_memcg=[^,]*/app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope, ]] ||
+      { echo "a kill outside world $world: $line"; return 1; }
+  done <<<"$oom_kills"
+  [[ -n $sleeper && $(cat "/proc/$sleeper/comm" 2>/dev/null) == sleep && $(pids) == "$pids_before" ]] ||
+    { echo "sleeper $sleeper; PIDs of the throwaway T3, the box's T3, the user manager: $pids_before, now $(pids)"; return 1; }
+}
+assert "10 out-of-memory kills through T3 stay in one world, and the harness and everything else survive" \
+  oom_stays_in_world
+
+mapfile -t t3_slices < <(sed -n 's|^cg=.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "$out"/*-[12] | sort -u)
+mapfile -t seen_worlds < <(sed -n 's/^world=\([0-9a-f]\{8\}\)$/\1/p' "$out"/*-[12] | sort -u)
+user_systemctl stop "$t3_unit" "${t3_slices[@]}" 2>/dev/null || true
+t3_unit=
+t3_slices=()
+for pid in "${sleepers[@]}"; do kill "$pid" 2>/dev/null || true; done
+sleepers=()
+worlds_gone() {
+  local world
+  [[ ${#seen_worlds[@]} -ge 3 ]] || { echo "worlds seen: ${seen_worlds[*]}"; return 1; }
+  for world in "${seen_worlds[@]}"; do
+    world_gone "$world" || return 1
+  done
+}
+assert "no world the check saw through T3 leaves a unit or a folder" worlds_gone
+
+finish

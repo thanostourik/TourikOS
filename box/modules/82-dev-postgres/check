@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+DP=/usr/local/lib/tourikos/dev-postgres
+LISTENER='for _ in $(seq 50); do ss -Hltn "sport = :5432" | grep -q . && break; sleep 0.1; done; '
+ROWS='psql -XAtc "select string_agg(v, '"'"','"'"' order by v) from t"'
+dir=$(user_tmpdir)
+
+declare -A worlds=()
+cleanup() {
+  local name state
+  for name in "${!worlds[@]}"; do rm -f "$dir/$name-flag"; done
+  for name in "${!worlds[@]}"; do wait "${worlds[$name]}" 2>/dev/null || true; done
+  while IFS= read -r -d '' state; do
+    rm -rf "/run/user/$TOURIKOS_UID/tourikos/postgres/$(printf %s "$state" | sha256sum | cut -c1-16)"
+  done < <(find "$dir" -type d -path '*/tourikos/postgres' -print0 -prune)
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+state_of() {
+  echo "$(as_user git -C "$1" rev-parse --absolute-git-dir)/tourikos/postgres"
+}
+
+start_world() {
+  local name=$1 folder=$2 command=$3 after=${4:-}
+  as_user touch "$dir/$name-flag"
+  in_world -C "$folder" bash -c "$LISTENER $command && touch $dir/$name-ready
+    while [[ -e $dir/$name-flag ]]; do sleep 0.1; done; $after" >"$dir/$name.out" 2>&1 &
+  worlds[$name]=$!
+  for _ in {1..100}; do
+    if [[ -e $dir/$name-ready ]]; then return 0; fi
+    sleep 0.1
+  done
+  cat "$dir/$name.out"
+  return 1
+}
+
+end_world() {
+  rm -f "$dir/$1-flag"
+  wait "${worlds[$1]}" || true
+  unset "worlds[$1]"
+}
+
+server_gone() {
+  for _ in {1..50}; do
+    if ! pgrep -u "$TOURIKOS_USER" -f -- "-D $1/data\$" >/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  echo "a server still runs on $1/data"
+  return 1
+}
+
+seconds_in_log() {
+  grep -oP "^tourikos: $2 in \K[0-9.]+(?= s)" "$1/log" | paste -sd ' ' | sed 's/ /, /g'
+}
+
+exits_with() {
+  local wanted=$1 output status=0
+  shift
+  output=$("$@" 2>&1) || status=$?
+  printf '%s\n' "$output"
+  [[ $status -eq $wanted ]] || { echo "exit $status, wanted $wanted"; return 1; }
+}
+
+ends_with() {
+  [[ $(tail -n 1 "$1") =~ $2 ]] || { echo "last line of $1: $(tail -n 1 "$1")"; return 1; }
+}
+
+assert_match "postgresql-18 is installed, and Ubuntu made no cluster" '^installed$' \
+  bash -c 'dpkg-query -W -f "\${db:Status-Status}" postgresql-18 && echo && pg_lsclusters -h'
+assert "no process runs as the postgres user" bash -c '! pgrep -u postgres'
+assert_match "agent sessions get PGHOST, PGUSER, and PGGSSENCMODE" '^127\.0\.0\.1 postgres disable$' \
+  run_as_agent notty 'echo "$PGHOST $PGUSER $PGGSSENCMODE"'
+
+if [[ ! -x /usr/local/bin/tourikos-world ]]; then
+  skip "Postgres in worlds" "needs 80-worlds"
+  finish
+  exit
+fi
+
+assert_match "a client outside a git worktree is refused with the reason" 'not in a git worktree, so it has no dev Postgres.*exit 2' \
+  in_world -C "$dir" bash -c "$LISTENER psql -XAtc 'select 1'; echo \"exit \$?\""
+
+long=$dir/$(printf 'd%.0s' {1..100})
+app=$long/app
+as_user mkdir -p "$app"
+as_user git -C "$app" init -q
+as_user git -C "$app" -c user.name=tourikos-check -c user.email=check@tourikos.invalid commit -q --allow-empty -m init
+main=$(state_of "$app")
+output=$(in_world -C "$app" bash -c "$LISTENER ss -Hltn 'sport = :5432' | grep -q . && echo listening
+  test ! -e $main/data && echo no-cluster; psql -XAtc 'select 1'; test -d $main/data && echo cluster" 2>&1)
+assert_match "the first connection in a world makes the cluster with initdb in $(seconds_in_log "$main" "made the cluster with initdb") s and starts the server in $(seconds_in_log "$main" "started the server") s (state folder ${#main} bytes)" \
+  $'^listening\nno-cluster\n1\ncluster$' bash -c 'printf "%s\n" "$1"; grep -q "made the cluster with initdb" "$2/log"' _ "$output" "$main"
+assert "the server ends with the world that started it" server_gone "$main"
+assert "the main worktree's table is created" \
+  in_world -C "$app" bash -c "$LISTENER psql -Xq -c \"create table t (v text); insert into t values ('main')\""
+
+start_world m "$app" 'psql -XAtc "select 1"'
+as_user git -C "$app" worktree add -q ../wt1 2>/dev/null
+wt1=$(state_of "$long/wt1")
+output=$(in_world -C "$long/wt1" bash -c "$LISTENER $ROWS" 2>&1) || true
+assert_match "a new worktree gets the main worktree's rows while the main server runs (pg_basebackup in $(seconds_in_log "$wt1" "cloned the main worktree's cluster with pg_basebackup") s)" \
+  '^main$' bash -c 'printf "%s\n" "$1"; grep -q "with pg_basebackup" "$2/log"' _ "$output" "$wt1"
+
+end_world m
+server_gone "$main" >/dev/null
+as_user git -C "$app" worktree add -q ../wt2 2>/dev/null
+wt2=$(state_of "$long/wt2")
+output=$(in_world -C "$long/wt2" bash -c "$LISTENER $ROWS" 2>&1) || true
+assert_match "a new worktree gets the main worktree's rows while the main server is stopped (copy in $(seconds_in_log "$wt2" "copied the main worktree's stopped cluster") s)" \
+  '^main$' bash -c 'printf "%s\n" "$1"; grep -q "copied the main worktree'"'"'s stopped cluster" "$2/log"' _ "$output" "$wt2"
+
+two_worlds() {
+  local output
+  start_world b "$long/wt1" "psql -Xqc \"insert into t values ('wt1')\"" "$ROWS" || return 1
+  output=$(in_world -C "$long/wt2" bash -c "$LISTENER psql -Xqc \"insert into t values ('wt2')\" && $ROWS" 2>&1)
+  end_world b
+  echo "wt2: $output"
+  echo "wt1: $(tail -n 1 "$dir/b.out")"
+}
+assert_match "two worlds of two worktrees use port 5432 at once, each with its own data" \
+  $'^wt2: main,wt2\nwt1: main,wt1$' two_worlds
+assert_match "a world started outside a worktree serves each client its own worktree's database" \
+  $'^main,wt1\nmain,wt2$' in_world -C "$dir" bash -c "$LISTENER cd $long/wt1 && $ROWS && cd $long/wt2 && $ROWS"
+
+if [[ $(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null) == 0 ]]; then
+  assert_match "the listener answers on [::1] too" '^1$' \
+    in_world -C "$long/wt1" bash -c "$LISTENER psql -h ::1 -XAtc 'select 1'"
+else
+  skip "the listener answers on [::1] too" "IPv6 is off on the box's loopback"
+fi
+
+shared_server() {
+  start_world d "$long/wt1" 'psql -XAtc "select 1"' || return 1
+  in_world -C "$long/wt1" bash -c "$LISTENER psql -Xqc \"insert into t values ('shared')\"; rm -f $dir/d-flag
+    for _ in \$(seq 50); do pgrep -f -- '-D $wt1/data\$' >/dev/null || break; sleep 0.1; done
+    psql -XAtc \"select v from t where v = 'shared'\""
+  end_world d
+}
+assert_match "two worlds in one worktree share its server, and the second starts it again after the first ends" \
+  '(^|'$'\n'')shared$' shared_server
+
+as_user tee "$dir/round-trip" >/dev/null <<EOF
+$LISTENER
+rows() { psql -XAtc "select string_agg(v, ',' order by v) from r"; }
+psql -Xqc "create table r (v text)"
+psql -Xqc "insert into r values ('a')"; $DP restore-point 20261102T000001Z-0001
+psql -Xqc "insert into r values ('b')"; $DP restore-point 20261102T000002Z-0002
+psql -Xqc "insert into r values ('c')"
+$DP restore 20261102T000002Z-0002; rows
+psql -Xqc "insert into r values ('d')"; $DP restore-point 20261102T000003Z-0003
+psql -Xqc "insert into r values ('e')"
+$DP restore 20261102T000001Z-0001; rows
+psql -Xqc "insert into r values ('f')"; $DP restore-point 20261102T000004Z-0004
+psql -Xqc "insert into r values ('g')"
+$DP restore 20261102T000004Z-0004; rows
+$DP restore 20261102T000003Z-0003; echo "exit \$?"
+EOF
+round_trip() {
+  start_world r "$long/wt1" 'psql -XAtc "select 1"' || return 1
+  in_world -C "$long/wt1" bash "$dir/round-trip"
+  end_world r
+}
+output=$(round_trip 2>&1) || true
+disk=$(cd "$wt1" && du -sm data base wal | awk '{ printf "%s%s %s MB", (NR > 1 ? ", " : ""), $2, $1 }')
+assert_match "restore points and restores round-trip rows across timelines, with the server in another world (restores in $(seconds_in_log "$wt1" "restored to [^ ]+") s; $disk)" \
+  $'^a,b\na\na,f\n.*unknown checkpoint 20261102T000003Z-0003.*\nexit 1$' printf '%s' "$output"
+
+queued_point() {
+  as_user env -C "$long/wt2" "$DP" restore-point 20261102T000005Z-0005 &&
+    ends_with "$wt2/points" '^20261102T000005Z-0005 queued$'
+}
+assert "a restore point taken while the server is stopped is queued" queued_point
+
+queued_round_trip() {
+  in_world -C "$long/wt2" bash -c "$LISTENER psql -Xqc \"insert into t values ('after')\"" &&
+    ends_with "$wt2/points" '^20261102T000005Z-0005 [0-9]+$' &&
+    in_world -C "$long/wt2" bash -c "$DP restore 20261102T000005Z-0005 && $LISTENER $ROWS"
+}
+assert_match "the next start creates the queued point, and restoring to it removes later rows" \
+  '^main,wt2$' queued_round_trip
+
+plain=$dir/plain
+as_user mkdir "$plain"
+as_user git -C "$plain" init -q
+as_user git -C "$plain" -c user.name=tourikos-check -c user.email=check@tourikos.invalid commit -q --allow-empty -m init
+assert_match "restore refuses an unknown id" 'unknown checkpoint' \
+  exits_with 1 as_user env -C "$long/wt1" "$DP" restore 20991231T000000Z-ffff
+assert "restore in a worktree with no cluster exits 0 and prints nothing" \
+  prints_nothing as_user env -C "$plain" "$DP" restore 20261102T000006Z-0006
+queued_restore() {
+  as_user env -C "$plain" "$DP" restore-point 20261102T000007Z-0007 &&
+    as_user env -C "$plain" "$DP" restore 20261102T000007Z-0007
+}
+assert "a restore to a point still queued exits 0" queued_restore
+
+if [[ ! -d /srv/mirrors/spring-api.git ]]; then
+  skip "spring-api's dump and worktree" "needs the rig mirror"
+  finish
+  exit
+fi
+
+spring=$dir/spring-api
+as_user git clone -q /srv/mirrors/spring-api.git "$spring"
+assert_match "spring-api's dump loads into PostgreSQL 18" '(^|'$'\n'')104$' \
+  in_world -C "$spring" bash -c "$LISTENER createdb spring && psql -Xq -v ON_ERROR_STOP=1 -d spring \
+    -f dev_setup/postgresql/spring.sql >/dev/null && psql -XAt -d spring -c 'select count(*) from app_table'"
+
+start_world s "$spring" 'psql -XAtc "select 1"'
+started=$(_now)
+as_user git -C "$spring" worktree add -q ../spring-wt 2>/dev/null
+output=$(in_world -C "$dir/spring-wt" bash -c "$LISTENER psql -XAt -d spring -c 'select count(*) from app_table'" 2>&1) || true
+seconds=$(_seconds_since "$started")
+end_world s
+wt_state=$(state_of "$dir/spring-wt")
+assert_match "a new spring-api worktree answers its first query with the main worktree's rows in $seconds s (limit 5 s; pg_basebackup $(seconds_in_log "$wt_state" "cloned the main worktree's cluster with pg_basebackup") s, start $(seconds_in_log "$wt_state" "started the server") s)" \
+  '^104 yes$' bash -c 'echo "$1 $(awk -v s="$2" "BEGIN { print s <= 5.0 ? \"yes\" : \"no\" }")"' _ "$output" "$seconds"
+
+finish

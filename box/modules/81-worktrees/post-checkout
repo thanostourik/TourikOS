@@ -1,0 +1,4 @@
+#!/bin/sh
+case $1 in *[!0]*) exit 0 ;; esac
+test -x /usr/local/lib/tourikos/worktree-ready || exit 0
+exec /usr/local/lib/tourikos/worktree-ready "$@"
