@@ -656,10 +656,7 @@ as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3
   --working-directory="$t3_repo" --setenv=T3CODE_HOME="$t3_home" \
   --setenv=PATH="$TOURIKOS_HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   "$bin/t3" serve --base-dir "$t3_home" --port "$t3_port" --host 127.0.0.1 --no-browser
-for _ in {1..60}; do
-  if curl -s -o /dev/null "http://127.0.0.1:$t3_port/"; then break; fi
-  sleep 1
-done
+wait_for_file "$t3_home/userdata/server-runtime.json" || die "T3 didn't write its server-runtime.json"
 t3() {
   as_user env T3CODE_HOME="$t3_home" "$bin/t3" "$1" "$2" --base-dir "$t3_home" "${@:3}"
 }

@@ -615,9 +615,9 @@ print(json.dumps({"providerInstances": instances}, indent=2))
     --working-directory="$repo" --setenv=T3CODE_HOME="$t3_home" \
     --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     "$bin/t3" serve --base-dir "$t3_home" --port "$port" --host 127.0.0.1 --no-browser
-  for _ in {1..60}; do
-    if curl -s -o /dev/null "http://127.0.0.1:$port/"; then break; fi
-    sleep 1
+  for _ in {1..300}; do
+    if [[ -s $t3_home/userdata/server-runtime.json ]]; then break; fi
+    sleep 0.1
   done
   as_user env T3CODE_HOME="$t3_home" "$bin/t3" project add --base-dir "$t3_home" "$repo" >/dev/null
   for provider in claudeAgent:claude-haiku-5-5 codex:tourikos-stub; do
