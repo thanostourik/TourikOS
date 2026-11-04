@@ -62,14 +62,24 @@ dump() {
   done
   return 1
 }
+tap() { adb shell input tap $(python3 -I "$dir/ui.py" center "$2" "$1"); }
 dump_until() {
   for _ in $(seq 15); do
-    dump "$1" && python3 -I "$dir/ui.py" "$2" "$3" "$1" && return 0
+    if dump "$1"; then
+      python3 -I "$dir/ui.py" "$2" "$3" "$1" && return 0
+      if python3 -I "$dir/ui.py" has "Settings isn't responding" "$1"; then tap "$1" Wait; fi
+    fi
     sleep 2
   done
   return 1
 }
-tap() { adb shell input tap $(python3 -I "$dir/ui.py" center "$2" "$1"); }
+tap_until() {
+  tap "$1" "$2"
+  dump_until "$3" "$4" "$5" && return 0
+  python3 -I "$dir/ui.py" has "$2" "$3" || return 1
+  tap "$3" "$2"
+  dump_until "$3" "$4" "$5"
+}
 
 if [ "$mode" = adb ]; then
   adb start-server
@@ -97,10 +107,10 @@ dump_until "$evidence/ui-home.xml" has "Network & internet" || { step "no Networ
 adb exec-out screencap -p >"$evidence/before.png"
 setsid -f adb shell screenrecord --time-limit 180 /sdcard/flow.mp4 </dev/null >/dev/null 2>&1
 sleep 1
-tap "$evidence/ui-home.xml" "Network & internet"
-dump_until "$evidence/ui-network.xml" has "Airplane mode" || { step "no Airplane mode"; exit 1; }
-tap "$evidence/ui-network.xml" "Airplane mode"
-dump_until "$evidence/ui-after.xml" checked "Airplane mode" || { step "Airplane mode didn't turn on"; exit 1; }
+tap_until "$evidence/ui-home.xml" "Network & internet" "$evidence/ui-network.xml" has "Airplane mode" ||
+  { step "no Airplane mode"; exit 1; }
+tap_until "$evidence/ui-network.xml" "Airplane mode" "$evidence/ui-after.xml" checked "Airplane mode" ||
+  { step "Airplane mode didn't turn on"; exit 1; }
 adb exec-out screencap -p >"$evidence/after.png"
 adb shell settings get global airplane_mode_on | tr -d '\r' >"$dir/a-airplane"
 adb shell pkill -INT screenrecord
