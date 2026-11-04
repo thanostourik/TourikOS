@@ -88,6 +88,7 @@ def members(cgroup: Path):
     pids = read(cgroup / "cgroup.procs")
     if values is None or pids is None:
         return None
+    pids += "".join(read(child) or "" for child in cgroup.glob("*/cgroup.procs"))
     return values, [p for p in map(process, map(int, pids.split())) if p]
 
 

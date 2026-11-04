@@ -9,7 +9,7 @@ alive() {
   read -r id _ 2> /dev/null < "$state" &&
     read -r holder 2> /dev/null < "$worlds/$id/pid" &&
     read -r cgroup 2> /dev/null < "/proc/$holder/cgroup" &&
-    [[ $cgroup == */tourikos-world-$id.scope ]]
+    [[ $cgroup == */tourikos-world-$id.scope/main ]]
 }
 
 names_this_world() {

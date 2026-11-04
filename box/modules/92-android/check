@@ -47,6 +47,7 @@ dir=$1 mode=$2
 step() { echo "$1" >>"$dir/a-steps"; }
 finish() {
   cp "$TOURIKOS_WORLD_DIR/log/emulator" "$dir/a-emulator.log" 2>/dev/null
+  ls "$TOURIKOS_WORLD_DIR/avd/running" >"$dir/a-discovery" 2>/dev/null
   cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
   echo $(($(cat "$cg/memory.peak") >> 20)) >"$dir/a-peak"
   for pid in $(cat "$cg/cgroup.procs"); do
@@ -229,7 +230,10 @@ worlds_left_nothing() {
   if [[ -d /tmp/android-$TOURIKOS_USER ]]; then
     prints_nothing find "/tmp/android-$TOURIKOS_USER" -newer "$marker" || return 1
   fi
+  prints_nothing find "/run/user/$TOURIKOS_UID/avd" -mindepth 1 -newer "$marker" || return 1
   [[ -z $blocked ]] || return 0
+  grep -q '^pid_[0-9]*\.ini$' "$dir/a-discovery" ||
+    { echo "world a's avd/running: $(contents "$dir/a-discovery" | paste -sd ' ')"; return 1; }
   for file in before.png after.png flow.mp4 ui-home.xml ui-network.xml ui-after.xml; do
     [[ -s $evidence/$file ]] || { echo "the evidence folder $evidence has no $file"; return 1; }
   done
@@ -323,7 +327,7 @@ else
   skip "screenrecord records the flow" "needs 90-desktop"
 fi
 peak=$(contents "$dir/a-peak")
-assert "the worlds' ends leave no emulator, no adb, and no emulator temp file, and the evidence stays (6 files; world a peaked at ${peak:-?} MB of 5,120)" \
+assert "the worlds' ends leave no emulator, no adb, no emulator temp file, and no discovery file, and the evidence stays (6 files; world a peaked at ${peak:-?} MB of 5,120)" \
   worlds_left_nothing
 rm -rf "$evidence"
 evidence=

@@ -151,7 +151,9 @@ echo "tmp=$TMPDIR $TMP $TEMP $CLAUDE_CODE_TMPDIR"
 echo "cgroup=$cgroup"
 echo "net=$(readlink /proc/self/ns/net)"
 echo "uid=$(id -u) cap=$(awk "/^CapEff/ { print \$2 }" /proc/self/status)"
-echo "memory=$(cat /sys/fs/cgroup$cgroup/memory.max) $(cat /sys/fs/cgroup$cgroup/memory.swap.max)"
+scope=/sys/fs/cgroup${cgroup%/main}
+echo "memory=$(cat $scope/memory.max) $(cat $scope/memory.swap.max)"
+echo "split=$(cat $scope/cgroup.subtree_control) $(cat $scope/cgroup.procs | wc -l) ${CLAUDE_CODE_TOOL_MEMORY_LIMIT:-unset}"
 echo "oom=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p OOMPolicy --value)"
 echo "binds=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p BindsTo --value)"
 echo "display=$DISPLAY x11=$(ls -A /tmp/.X11-unix)"
@@ -161,8 +163,10 @@ echo "busid=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.
 if [ -d "$TOURIKOS_EVIDENCE_DIR" ]; then exists=exists; else exists=missing; fi
 echo "evidence=$TOURIKOS_EVIDENCE_DIR $PLAYWRIGHT_MCP_OUTPUT_DIR $exists"
 mark=m-$TOURIKOS_WORLD_ID
-touch "/run/user/$(id -u)/at-spi/$mark" "$HOME/.cache/ms-playwright/daemon/$mark" "$HOME/.cache/ms-playwright/b/$mark"
-echo "marks=$(ls "$TOURIKOS_WORLD_DIR/at-spi" "$TOURIKOS_WORLD_DIR/playwright" "$TOURIKOS_WORLD_DIR/playwright-b" | grep -cx "$mark")"
+touch "/run/user/$(id -u)/at-spi/$mark" "/run/user/$(id -u)/avd/$mark" "$HOME/.cache/ms-playwright/daemon/$mark" \
+  "$HOME/.cache/ms-playwright/b/$mark"
+echo "marks=$(ls "$TOURIKOS_WORLD_DIR/at-spi" "$TOURIKOS_WORLD_DIR/avd" "$TOURIKOS_WORLD_DIR/playwright" \
+  "$TOURIKOS_WORLD_DIR/playwright-b" | grep -cx "$mark")"
 echo "android=$ANDROID_TMP tmp=$TMPDIR"
 ' 2>&1)
 fact() {
@@ -173,10 +177,13 @@ id=$(fact id | sed 's/ .*//')
 assert_match "a world has an id of 8 hex digits and its folder" '^[0-9a-f]{8} dir=/tmp/tourikos-worlds/[0-9a-f]{8}$' fact id
 assert_match "its four temp variables name the world's tmp" \
   "^(/tmp/tourikos-worlds/$id/tmp ){3}/tmp/tourikos-worlds/$id/tmp\$" fact tmp
-assert_match "it runs in its own scope in the caller's slice" "/app\\.slice/tourikos-world-$id\\.scope\$" fact cgroup
+assert_match "it runs in its own scope in the caller's slice, in the scope's main group" \
+  "/app\\.slice/tourikos-world-$id\\.scope/main\$" fact cgroup
 assert "it has its own network namespace" bash -c "[[ \$1 == net:* && \$1 != \"\$2\" ]]" _ "$(fact net)" "$host_net"
 assert_match "it runs as the box user with no capabilities" "^$TOURIKOS_UID cap=0000000000000000\$" fact uid
 assert_match "its memory limit is TOURIKOS_WORLD_MEMORY_MAX, without swap" "^$((memory_gib << 30)) 0\$" fact memory
+assert_match "its scope has the memory controller for its groups and no process of its own, and Claude Code's commands get the limit minus 512 MiB" \
+  "^memory 0 $(((memory_gib << 30) - (512 << 20)))\$" fact split
 assert_match "its scope has OOMPolicy=continue" '^continue$' fact oom
 assert_match "its scope is bound to the caller's unit" '^run-.*\.service$' fact binds
 assert_match "a world has display :0, and its /tmp/.X11-unix holds only X0" '^:0 x11=X0$' fact display
@@ -197,13 +204,16 @@ evidence_world() {
 }
 assert "a world has its evidence folder, PLAYWRIGHT_MCP_OUTPUT_DIR names it, and an empty one goes with the world" evidence_world
 private_folders() {
-  [[ $(fact marks) == 3 && ! -e /run/user/$TOURIKOS_UID/at-spi/m-$id && ! -e $PLAYWRIGHT_CACHE/daemon/m-$id &&
-    ! -e $PLAYWRIGHT_CACHE/b/m-$id && $(fact android) == "/tmp/tourikos-worlds/$id/tmp tmp=/tmp/tourikos-worlds/$id/tmp" ]] ||
-    { echo "marks=$(fact marks) android=$(fact android)"; ls -A "/run/user/$TOURIKOS_UID/at-spi" "$PLAYWRIGHT_CACHE/daemon" "$PLAYWRIGHT_CACHE/b"; return 1; }
+  [[ $(fact marks) == 4 && ! -e /run/user/$TOURIKOS_UID/at-spi/m-$id && ! -e /run/user/$TOURIKOS_UID/avd/m-$id &&
+    ! -e $PLAYWRIGHT_CACHE/daemon/m-$id && ! -e $PLAYWRIGHT_CACHE/b/m-$id &&
+    $(fact android) == "/tmp/tourikos-worlds/$id/tmp tmp=/tmp/tourikos-worlds/$id/tmp" ]] ||
+    { echo "marks=$(fact marks) android=$(fact android)"
+      ls -A "/run/user/$TOURIKOS_UID/at-spi" "/run/user/$TOURIKOS_UID/avd" "$PLAYWRIGHT_CACHE/daemon" "$PLAYWRIGHT_CACHE/b"
+      return 1; }
 }
-assert "a world's at-spi and two Playwright folders are its own, and ANDROID_TMP is its temp folder" private_folders
-assert_match "the three mount targets exist on the host and belong to the box user" "^($TOURIKOS_USER"$'\n'"){2}$TOURIKOS_USER\$" \
-  stat -c %U "/run/user/$TOURIKOS_UID/at-spi" "$PLAYWRIGHT_CACHE/daemon" "$PLAYWRIGHT_CACHE/b"
+assert "a world's at-spi, avd, and two Playwright folders are its own, and ANDROID_TMP is its temp folder" private_folders
+assert_match "the four mount targets exist on the host and belong to the box user" "^($TOURIKOS_USER"$'\n'"){3}$TOURIKOS_USER\$" \
+  stat -c %U "/run/user/$TOURIKOS_UID/at-spi" "/run/user/$TOURIKOS_UID/avd" "$PLAYWRIGHT_CACHE/daemon" "$PLAYWRIGHT_CACHE/b"
 kept_folder=$(in_world sh -c 'echo kept > "$TOURIKOS_EVIDENCE_DIR/kept.txt"; echo "$TOURIKOS_EVIDENCE_DIR"')
 evidence_worlds+=("${kept_folder##*-}")
 evidence_kept() {
@@ -497,7 +507,7 @@ thread_world_facts() {
   [[ $(thread_fact a-facts uid) == "$TOURIKOS_UID cap=0000000000000000" &&
     $(thread_fact a-facts pwd) == "$(thread_fact harness pwd)" &&
     $(thread_fact a-facts tmp) == "/tmp/tourikos-worlds/$world_a/tmp /tmp/tourikos-worlds/$world_a" &&
-    $(thread_fact a-facts cgroup) == */tourikos-world-$world_a.scope && $(thread_fact a-facts net) == net:* &&
+    $(thread_fact a-facts cgroup) == */tourikos-world-$world_a.scope/main && $(thread_fact a-facts net) == net:* &&
     $(thread_fact a-facts net) != "$(thread_fact harness net)" &&
     $(thread_fact a-facts desk) =~ ^:0\ unix:path=/tmp/tourikos-worlds/$world_a/bus\ ([^ ]+-$world_a)\ ([^ ]+)$ &&
     ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] &&
@@ -692,7 +702,7 @@ probe_fact() {
   sed -n "s/^$2=//p" "$out/$1" 2>/dev/null
 }
 turns_in_world() {
-  local instance=$1 turns=$2 world net cg turn
+  local instance=$1 turns=$2 group=$3 world net cg turn
   turns_completed "$turns" || return 1
   [[ $(wc -l <<<"$turns") -eq 2 ]] || { echo "turns: $turns"; return 1; }
   world=$(probe_fact "$instance-1" world)
@@ -700,7 +710,7 @@ turns_in_world() {
     net=$(probe_fact "$instance-$turn" net)
     cg=$(probe_fact "$instance-$turn" cg)
     [[ $(probe_fact "$instance-$turn" world) == "$world" && $world =~ ^[0-9a-f]{8}$ && $net == net:* &&
-      $net != "$host_net" && $cg =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope$ &&
+      $net != "$host_net" && $cg =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope/$group$ &&
       $(probe_fact "$instance-$turn" t3) == 200 && $(probe_fact "$instance-$turn" display) == :0 &&
       $(probe_fact "$instance-$turn" bus) == "unix:path=/tmp/tourikos-worlds/$world/bus" ]] ||
       { echo "turn $turn: $(cat "$out/$instance-$turn" 2>/dev/null)"; echo "turn 1's world: $world"; return 1; }
@@ -722,10 +732,10 @@ serve_second=$(turn start --provider codexServe --model tourikos-stub --wait --j
 serve_turns=$(printf '%s\n%s\n' "$serve_first" "$serve_second"
   turn send --wait --json "${serve_first%%$'\t'*}" 'Read it again.'
   turn send --wait --json "${serve_second%%$'\t'*}" 'Read it again.')
-assert "Claude Code runs both turns of a T3 thread in one world in T3's agent slice, with its display and bus" \
-  turns_in_world claudeAgent "$claude_turns"
+assert "Claude Code runs both turns of a T3 thread in one world in T3's agent slice, its commands in claude-code-bash, with its display and bus" \
+  turns_in_world claudeAgent "$claude_turns" claude-code-bash
 assert "Codex runs both turns of a T3 thread in one world in T3's agent slice, with its display and bus" \
-  turns_in_world codex "$codex_turns"
+  turns_in_world codex "$codex_turns" main
 assert "claudeNoWorld runs Claude Code without a world" turn_without_world claudeNoWorld "$claude_no_world_turns"
 assert "codexNoWorld runs Codex without a world" turn_without_world codexNoWorld "$codex_no_world_turns"
 serve_threads() {
@@ -736,7 +746,7 @@ serve_threads() {
   for thread in "${threads[@]}"; do
     world=$(probe_fact "serve-$thread-1" world)
     [[ $world =~ ^[0-9a-f]{8}$ && $(probe_fact "serve-$thread-2" world) == "$world" &&
-      $(probe_fact "serve-$thread-1" cg) =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope$ &&
+      $(probe_fact "serve-$thread-1" cg) =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope/main$ &&
       $(tail -n 1 "$out/serve-$thread-1") == "$thread" && $(tail -n 1 "$out/serve-$thread-2") == "$thread" ]] ||
       { echo "thread $thread:"; cat "$out/serve-$thread-1" "$out/serve-$thread-2" 2>&1; return 1; }
     worlds+=("$world")
@@ -768,13 +778,13 @@ oom_stays_in_world() {
   [[ $(grep -c . <<<"$oom_kills") -eq 10 ]] ||
     { echo "$(grep -c . <<<"$oom_kills") oom-kill lines:"; echo "$oom_kills"; return 1; }
   while IFS= read -r line; do
-    [[ $line =~ oom_memcg=[^,]*/app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope, ]] ||
+    [[ $line =~ oom_memcg=[^,]*/app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope/claude-code-bash, ]] ||
       { echo "a kill outside world $world: $line"; return 1; }
   done <<<"$oom_kills"
   [[ -n $sleeper && $(cat "/proc/$sleeper/comm" 2>/dev/null) == sleep && $(pids) == "$pids_before" ]] ||
     { echo "sleeper $sleeper; PIDs of the throwaway T3, the box's T3, the user manager: $pids_before, now $(pids)"; return 1; }
 }
-assert "10 out-of-memory kills through T3 stay in one world, and the harness and everything else survive" \
+assert "10 out-of-memory kills through T3 stay in the world's claude-code-bash group, and the harness and everything else survive" \
   oom_stays_in_world
 
 mapfile -t t3_slices < <(sed -n 's|^cg=.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "$out"/*-[12] | sort -u)

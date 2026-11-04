@@ -2,6 +2,7 @@
 set -eu
 
 drop=(setpriv --inh-caps=-all --ambient-caps=-all --)
+harness_share=$((512 << 20))
 
 wait_for() {
   until [[ -e $1 ]]; do
@@ -13,6 +14,15 @@ wait_for() {
 if [[ ${1:-} == --inside ]]; then
   shift
   dir=$TOURIKOS_WORLD_DIR
+  read -r cgroup < /proc/self/cgroup
+  cgroup=/sys/fs/cgroup${cgroup#0::}
+  mkdir "$cgroup/main"
+  echo $$ > "$cgroup/main/cgroup.procs"
+  echo +memory > "$cgroup/cgroup.subtree_control"
+  read -r memory < "$cgroup/memory.max"
+  if [[ -z ${CLAUDE_CODE_TOOL_MEMORY_LIMIT:-} && $memory != max ]] && ((memory >= 2 * harness_share)); then
+    export CLAUDE_CODE_TOOL_MEMORY_LIMIT=$((memory - harness_share))
+  fi
   ip link set lo up
   mount --bind "$dir/resolv.conf" /etc/resolv.conf
   mount --bind "$dir/hosts" /etc/hosts
@@ -20,6 +30,7 @@ if [[ ${1:-} == --inside ]]; then
   # Xvfb compiles its keymap to server-<display>.xkm here, or else in the shared /tmp, and every world is :0
   mount -t tmpfs -o mode=1777 tmpfs /var/lib/xkb
   mount --bind "$dir/at-spi" "/run/user/$UID/at-spi"
+  mount --bind "$dir/avd" "/run/user/$UID/avd"
   mount --bind "$dir/playwright" "$HOME/.cache/ms-playwright/daemon"
   mount --bind "$dir/playwright-b" "$HOME/.cache/ms-playwright/b"
   : > "$dir/ready"
@@ -76,9 +87,9 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 mkdir -p -m 700 /tmp/tourikos-worlds
-mkdir "$dir" "$dir/tmp" "$dir/log" "$dir/at-spi" "$dir/playwright" "$dir/playwright-b"
-mkdir -p -m 700 "/run/user/$UID/at-spi" "$HOME/.cache/ms-playwright/daemon" "$HOME/.cache/ms-playwright/b" \
-  "$TOURIKOS_EVIDENCE_DIR"
+mkdir "$dir" "$dir/tmp" "$dir/log" "$dir/at-spi" "$dir/avd" "$dir/playwright" "$dir/playwright-b"
+mkdir -p -m 700 "/run/user/$UID/at-spi" "/run/user/$UID/avd" "$HOME/.cache/ms-playwright/daemon" \
+  "$HOME/.cache/ms-playwright/b" "$TOURIKOS_EVIDENCE_DIR"
 export TMPDIR=$dir/tmp TMP=$dir/tmp TEMP=$dir/tmp CLAUDE_CODE_TMPDIR=$dir/tmp ANDROID_TMP=$dir/tmp
 
 dns=169.254.1.1
@@ -93,7 +104,7 @@ if [[ $runtime =~ \"port\":[[:space:]]*([0-9]+) ]]; then
 fi
 
 scope=(--unit="tourikos-world-$id" -p OOMPolicy=continue -p "MemoryMax=$TOURIKOS_WORLD_MEMORY_MAX"
-  -p MemorySwapMax=0 -p TimeoutStopSec=10s)
+  -p MemorySwapMax=0 -p TimeoutStopSec=10s -p Delegate=yes)
 read -r cgroup < /proc/self/cgroup
 cgroup=${cgroup#0::}
 if [[ $cgroup == */user@"$UID".service/* ]]; then
@@ -117,6 +128,7 @@ if ! wait_for "$dir/ready" "$child" ||
   exit 1
 fi
 world_cgroup=${child_cgroup#0::}
+world_cgroup=${world_cgroup%/main}
 : > "$dir/go"
 
 trap 'kill -TERM "$child" 2> /dev/null || true' TERM

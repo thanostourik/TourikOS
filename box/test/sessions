@@ -67,6 +67,9 @@ def own_cgroup():
 
 
 def world_cgroup(cgroup):
+    world = re.match(r".*/tourikos-world-[0-9a-f]+\.scope(?=/|$)", cgroup)
+    if world:
+        return world.group(0)
     path = cgroup
     while path not in ("", "/"):
         if read(f"/sys/fs/cgroup{path}/memory.max") not in (None, "max"):
@@ -554,7 +557,7 @@ class Exit:
         record = records[0] if records else {}
         world = record.get("world_cgroup") or ""
         kills = kernel_lines(start, end)
-        problems, unnamed = judge_kill(kills, journal_lines(start, end), world, None)
+        problems, unnamed = judge_kill(kills, journal_lines(start, end), world and f"{world}/claude-code-bash", None)
         if not world:
             problems.append("no oom.jsonl record for this run")
         problems += self.survivors(anchors, world_kills, pids)
