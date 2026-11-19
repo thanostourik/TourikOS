@@ -24,7 +24,7 @@ cgroup=$(cut -d: -f3 /proc/self/cgroup)
   cat "/sys/fs/cgroup$cgroup/memory.swap.max" 2>/dev/null || echo none
 } >.postinstall
 SCRIPT
-  printf '%s\n' node_modules/ .env.local secret.txt data/ vendor/ .postinstall .yarn/ '.pnp.*' >.gitignore
+  printf '%s\n' node_modules/ .env.local secret.txt data/ vendor/ .postinstall .profile .yarn/ '.pnp.*' >.gitignore
   printf '{"name": "%s", "version": "1.0.0", "private": true, %s%s"dependencies": {"dep": "%s"}, "scripts": {"postinstall": "sh postinstall.sh"}}\n' \
     "$name" "${manager:+\"packageManager\": \"$manager\", }" "$extra" "$dep" >package.json
 }
@@ -226,6 +226,72 @@ fi
 
 assert "each worktree's log names the install, the Node and its source, and the scope" \
   log_names_install pnpm-wt yarn-wt npm-wt npm-world npm-unset
+
+assert_match "worktree-ready --node prints the bin folder of the Node a folder pins, or nothing" \
+  $'^/opt/node-22/bin\n/opt/node-20/bin\nnone$' bash -c '
+    for repo in pnpm npm yarn; do
+      node=$(runuser -u "$1" -- env -C "$2/$repo" "$3" --node) && echo "${node:-none}"
+    done' _ "$TOURIKOS_USER" "$dir" "$READY"
+
+write_profile() {
+  as_user mkdir -p "$dir/npm/.git/tourikos"
+  as_user tee "$dir/npm/.git/tourikos/profile.toml" >/dev/null
+}
+
+profile_install_ran() {
+  local wt=$1
+  [[ $(sed -n 1p "$dir/$wt/.profile") == "$(/opt/node-20/bin/node -v)" ]] &&
+    [[ $(sed -n 2p "$dir/$wt/.profile") =~ /app\.slice/tourikos-worktree-ready-[0-9]+-2\.scope$ ]] ||
+    { cat "$dir/$wt/.profile"; cat "$(log_of "$wt")"; return 1; }
+}
+
+baseline_taken() {
+  local state
+  state=$(as_user git -C "$dir/$1" rev-parse --absolute-git-dir)/tourikos/check
+  for _ in {1..300}; do
+    if [[ -s $state/baseline.json && -s $state/cgroup ]]; then break; fi
+    sleep 0.1
+  done
+  grep -q '"marker"' "$state/baseline.json" && [[ $(sed -n 2p "$state/cgroup") == 1073741824 ]] &&
+    [[ $(sed -n 1p "$state/cgroup") =~ /app\.slice/tourikos-worktree-ready-[0-9]+-3\.scope$ ]] &&
+    grep -q '^baseline: tourikos-check --baseline, scope MemoryMax=1G$' "$(log_of "$1")" ||
+    { cat "$state/baseline.json" "$state/cgroup" "$(log_of "$1")"; return 1; }
+}
+
+write_profile <<'PROFILE'
+[install]
+commands = ["node -v > .profile && test -e node_modules/dep && cut -d: -f3 /proc/self/cgroup >> .profile"]
+
+[checks.marker]
+command = "cut -d: -f3 /proc/self/cgroup > {state}/cgroup && cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max >> {state}/cgroup"
+PROFILE
+new_worktree npm npm-profile || true
+assert "a worktree runs the profile's install commands after the lockfile install" summary_matches npm-profile \
+  '^tourikos: npm ci in [0-9]+\.[0-9] s; profile install: 1 command in [0-9]+\.[0-9] s$'
+assert "they ran in the worktree, after npm ci, with the pinned Node 20, in a scope of their own" profile_install_ran npm-profile
+if [[ -x /usr/local/bin/tourikos-check ]]; then
+  assert "the worktree's baseline is taken in the background, in a scope with MemoryMax=1G" baseline_taken npm-profile
+else
+  skip "the worktree's baseline is taken in the background" "needs 86-checks"
+fi
+
+write_profile <<'PROFILE'
+[install]
+commands = ["exit 3", "touch .profile"]
+PROFILE
+new_worktree npm npm-profile-fails || true
+assert "a failed install command stops the rest, leaves exit 0, and names the command and the log" summary_matches \
+  npm-profile-fails '^tourikos: npm ci in [0-9]+\.[0-9] s; profile install failed \(exit 3\): exit 3; see .*/tourikos/worktree-ready\.log$'
+assert "the command after it didn't run" test ! -e "$dir/npm-profile-fails/.profile"
+write_profile <<'PROFILE'
+[install]
+commands = "touch .profile"
+PROFILE
+new_worktree npm npm-profile-broken || true
+assert "a profile whose install commands aren't a list of strings runs none and is named in the summary" summary_matches \
+  npm-profile-broken '^tourikos: npm ci in [0-9]+\.[0-9] s; profile install failed: .*/tourikos/profile\.toml is not a profile; see .*/tourikos/worktree-ready\.log$'
+assert "none of its characters ran as a command" test ! -e "$dir/npm-profile-broken/.profile"
+as_user rm "$dir/npm/.git/tourikos/profile.toml"
 
 assert "a plain checkout in a worktree prints nothing and writes nothing to its log" plain_checkout_is_quiet
 assert "a clone gets the hook but installs nothing and has no state folder" clone_installs_nothing

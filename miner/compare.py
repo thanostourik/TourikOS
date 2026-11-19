@@ -15,6 +15,7 @@ ENOUGH_PREDICTED = 3
 FLAG_FAILED = 3
 FLAG_RATIO = 2
 POLLING_FAMILIES = {"wait loop", "sleep"}
+CONDITION_WAIT_FAMILIES = {"tourikos-wait", "tourikos-job start"}
 TIME_SINK_LIMIT = 20
 SAMPLE_ERROR = 300
 
@@ -232,6 +233,12 @@ def time_sink_table(before_calls, after_calls):
         f"{100 * polling_after / after_total if after_total else 0:.1f}%. "
         f"Tool time: before {minutes(before_total)} min, after {minutes(after_total)} min."
     )
+    waits = [name for name in sorted(CONDITION_WAIT_FAMILIES) if name in after]
+    if waits and after_total:
+        polling += (
+            f" Waits on a condition ({', '.join(f'`{name}`' for name in waits)}), which are not polling: after "
+            f"{100 * sum(sum(after[name]) for name in waits) / after_total:.1f}%."
+        )
     headers = [
         "Family",
         "After: calls",

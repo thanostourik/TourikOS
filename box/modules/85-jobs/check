@@ -1,0 +1,858 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+SKILL_FOLDERS=(/etc/claude-code/.claude/skills/run-and-verify /etc/codex/skills/run-and-verify)
+JOBS=$TOURIKOS_HOME/.local/state/tourikos/jobs
+CONDITIONS=(port url file text exit job command job_died)
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+out=$tmp/out
+meet=$tmp/meet
+cd "$tmp"
+
+stubs=()
+worlds=()
+t3_unit=
+t3_slices=()
+default_wait=
+host_job=
+cleanup() {
+  local pid
+  for pid in "${stubs[@]}" "${worlds[@]}" $default_wait; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  if [[ -n $host_job ]]; then
+    as_user /usr/local/bin/tourikos-job stop "$host_job" >/dev/null 2>&1 || true
+    rm -f "$JOBS/host/$host_job.log" "$JOBS/host/$host_job.json"
+    if [[ $(ls -A "$JOBS/host" 2>/dev/null) == lock ]]; then rm -f "$JOBS/host/lock"; fi
+    rmdir "$JOBS/host" 2>/dev/null || true
+  fi
+  as_user /usr/local/bin/tourikos-job list >/dev/null 2>&1 || true
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+{
+  started=$(_now) status=0
+  as_user tourikos-wait file "$tmp/never" >"$tmp/default" 2>&1 || status=$?
+  echo "$status $((($(_now) - started) / 1000))" >"$tmp/default.result"
+} &
+default_wait=$!
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for_file() {
+  for _ in {1..300}; do
+    if [[ -s $1 ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+commands_installed() {
+  local name
+  [[ $(stat -c '%a %U' "$LIB/jobs.py") == '644 root' ]] && cmp "$LIB/jobs.py" "$MODULE_DIR/jobs.py" || return 1
+  for name in tourikos-job tourikos-wait; do
+    [[ $(stat -c '%a %U' "/usr/local/bin/$name") == '755 root' ]] && cmp "/usr/local/bin/$name" "$MODULE_DIR/$name" ||
+      { stat -c '%n %a %U' "/usr/local/bin/$name"; return 1; }
+  done
+}
+
+skill_installed() {
+  local folder wrong name description
+  for folder in "${SKILL_FOLDERS[@]}"; do
+    prints_nothing diff -r "$MODULE_DIR/run-and-verify" "$folder" || return 1
+    wrong=$(find "$folder" \( -type f ! -perm 644 \) -o \( -type d ! -perm 755 \) -o ! -user root -o ! -group root)
+    [[ -z $wrong ]] || { echo "not root-owned with mode 644 or 755: $wrong"; return 1; }
+  done
+  name=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" name)
+  description=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" description)
+  [[ $name == run-and-verify && -n $description && $(printf %s "$description" | wc -c) -le 300 ]] ||
+    { echo "name: $name, description: $description"; return 1; }
+}
+
+exits_with() {
+  local wanted=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [[ $status -eq $wanted ]] || { echo "exit $status, wanted $wanted"; return 1; }
+}
+
+usage_errors_exit_2() {
+  exits_with 2 as_user tourikos-wait && exits_with 2 as_user tourikos-wait port && exits_with 2 as_user tourikos-wait port web &&
+    exits_with 2 as_user tourikos-wait url "http://[::1" && exits_with 2 as_user tourikos-wait -- no-such-command &&
+    exits_with 2 as_user tourikos-wait --timeout soon file / && exits_with 2 as_user tourikos-job &&
+    exits_with 2 as_user tourikos-job start --name 123 -- true && exits_with 2 as_user tourikos-job start pnpm dev &&
+    exits_with 1 as_user tourikos-wait --job 999999 file / && exits_with 1 as_user tourikos-job stop 999999
+}
+
+default_timeout_is_60() {
+  local status ms
+  read -r status ms <"$tmp/default.result"
+  [[ $status == 1 && $ms -ge 60000 && $ms -lt 61000 && $(cat "$tmp/default") == "$tmp/never didn't appear within 60 s" ]] ||
+    { echo "exit $status after $ms ms: $(cat "$tmp/default")"; return 1; }
+}
+
+finish_after_default_wait() {
+  wait "$default_wait" || true
+  default_wait=
+  assert "a wait without --timeout gives up after 60 s with exit 1 ($(cut -d' ' -f2 "$tmp/default.result") ms)" default_timeout_is_60
+  finish
+}
+
+host_job_kept() {
+  local pid
+  [[ $host_start =~ ^job\ $host_job:\ pid\ ([0-9]+),\ log\ $JOBS/host/$host_job\.log$ ]] || { echo "$host_start"; return 1; }
+  pid=${BASH_REMATCH[1]}
+  as_user tourikos-job list | grep -qE "^$host_job +- +running +- +$JOBS/host/$host_job\\.log\$" ||
+    { as_user tourikos-job list; return 1; }
+  [[ $(as_user tourikos-job stop "$host_job") == "job $host_job stopped, exit code 143" ]] && process_gone "$pid"
+}
+
+fact() {
+  sed -n "s/^$1=//p" "$out/facts"
+}
+
+exit_of() {
+  cat "$out/$1.exit" 2>/dev/null
+}
+
+ms_of() {
+  cat "$out/$1.ms" 2>/dev/null
+}
+
+holds() {
+  local name=$1 text
+  shift
+  for text in "$@"; do
+    grep -qF -- "$text" "$out/$name" || { echo "$name lacks: $text"; cat "$out/$name"; return 1; }
+  done
+}
+
+job_pid() {
+  sed -n 's/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p' "$out/$1" | tail -n 1
+}
+
+process_gone() {
+  local pid
+  for pid in "$@"; do
+    [[ $pid =~ ^[0-9]+$ ]] || { echo "no pid: $pid"; return 1; }
+    if kill -0 "$pid" 2>/dev/null; then echo "process $pid is alive: $(ps -o args= -p "$pid")"; return 1; fi
+  done
+}
+
+world_gone() {
+  local id=$1 left
+  shift
+  for _ in {1..50}; do
+    left=$(process_gone "$@" || true)
+    if [[ -e /tmp/tourikos-worlds/$id ]]; then left+=" folder /tmp/tourikos-worlds/$id"; fi
+    if [[ -z $left ]]; then return 0; fi
+    sleep 0.1
+  done
+  echo "left after 5 s: $left"
+  return 1
+}
+
+returns_at_once() {
+  [[ $(exit_of sleeper) == 0 && $(ms_of sleeper) -lt 500 && $(fact sleeper-state) == 'session leader, /dev/null, its log' &&
+    $(fact sleeper-cgroup) == */tourikos-world-$(fact world).scope/main ]] &&
+    holds sleeper "job 1 (sleeper): pid " ", log $JOBS/$(fact world)/1.log" ||
+    { echo "exit $(exit_of sleeper) after $(ms_of sleeper) ms: $(cat "$out/sleeper")"; grep '^sleeper-' "$out/facts"; return 1; }
+}
+
+job_file_ok() {
+  python3 -I -c '
+import json, sys
+job, ended = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+wanted = {"id": 1, "name": "sleeper", "command": "sleep 600", "cwd": sys.argv[3]}
+have = {key: job.get(key) for key in wanted}
+if have != wanted or not isinstance(job.get("pid"), int) or not job.get("started") or "exit_code" in job:
+    sys.exit(f"the running job: {job}")
+if ended.get("exit_code") != 7 or not ended.get("ended"):
+    sys.exit(f"the ended job: {ended}")
+' "$out/sleeper.json" "$out/full.json" "$(readlink -f "$tmp/repo")" &&
+    [[ $(fact sleeper-running) == "$(job_pid sleeper).running" && $(fact full-running) == "$(job_pid sleeper).running" ]] ||
+    { grep -- '-running=' "$out/facts"; return 1; }
+}
+
+full_output() {
+  [[ $(exit_of full) == 0 && $(exit_of full-wait) == 0 && $(fact full-cmp) == 0 && $(wc -l <"$out/full-wait") == 1 ]] &&
+    holds full-wait "(full) ended with exit code 7 after " ||
+    { echo "cmp: $(fact full-cmp), lines: $(fact full-lines)"; cat "$out/full" "$out/full-wait"; return 1; }
+}
+
+restart_stops_first() {
+  [[ $(exit_of web-1) == 0 && $(exit_of web-2) == 0 && $(cat "$out/web-1-page") == first && $(cat "$out/web-2-page") == second ]] &&
+    holds web-2 "(web) stopped, exit code 143" && process_gone "$(job_pid web-1)" &&
+    grep -qE '^[0-9]+ +web +ended +143 ' "$out/list" && [[ $(grep -cE '^[0-9]+ +web +running +- ' "$out/list") == 1 ]] ||
+    { cat "$out/web-1" "$out/web-2" "$out/list"; echo "pages: $(cat "$out/web-1-page" "$out/web-2-page")"; return 1; }
+}
+
+new_log_per_start() {
+  [[ $(fact web-logs) == "serving-first serving-second" ]] || { echo "the two logs hold: $(fact web-logs)"; return 1; }
+}
+
+listed() {
+  grep -qE "^1 +sleeper +running +- +$JOBS/$(fact world)/1\\.log\$" "$out/list" &&
+    grep -qE "^2 +full +ended +7 +$JOBS/$(fact world)/2\\.log\$" "$out/list" || { cat "$out/list"; return 1; }
+}
+
+stopped() {
+  [[ $(exit_of stop) == 0 && $(exit_of stop-again) == 0 && $(exit_of stop-unknown) == 1 ]] &&
+    holds stop "(web) stopped, exit code 143" && holds stop-again "(web) had ended already, exit code 143" &&
+    [[ $(fact web-group) == 0 ]] || { cat "$out/stop" "$out/stop-again" "$out/stop-unknown"; echo "left: $(fact web-group)"; return 1; }
+}
+
+stop_kills_after_5_s() {
+  [[ $(exit_of stubborn-armed) == 0 && $(exit_of stubborn-stop) == 0 && $(ms_of stubborn-stop) -ge 5000 &&
+    $(ms_of stubborn-stop) -lt 7000 && $(exit_of stubborn-gone) == 0 ]] && holds stubborn-stop "(stubborn) stopped, exit code 137" ||
+    { echo "exit $(exit_of stubborn-stop) after $(ms_of stubborn-stop) ms"; cat "$out/stubborn-stop" "$out/stubborn-gone"; return 1; }
+}
+
+dead_job_fails_wait() {
+  local number
+  [[ $(exit_of dies-wait) == 1 && $(ms_of dies-wait) -lt 2000 ]] && holds dies-wait "port 3999 didn't open: job " \
+    "(dies) ended with exit code 3 after " "last lines of $JOBS/$(fact world)/" || { echo "exit $(exit_of dies-wait)"; return 1; }
+  for number in {11..30}; do
+    grep -qx "line $number" "$out/dies-wait" || { echo "no line $number"; cat "$out/dies-wait"; return 1; }
+  done
+  [[ $(grep -c '^line ' "$out/dies-wait") == 20 ]] || { cat "$out/dies-wait"; return 1; }
+}
+
+timeout_exits_1() {
+  [[ $(exit_of timeout) == 1 && $(ms_of timeout) -ge 500 && $(ms_of timeout) -lt 1500 &&
+    $(cat "$out/timeout") == "port 3998 didn't open within 0.5 s" ]] ||
+    { echo "exit $(exit_of timeout) after $(ms_of timeout) ms"; cat "$out/timeout"; return 1; }
+}
+
+url_needs_status_under_400() {
+  [[ $(exit_of url-found) == 0 && $(exit_of url-missing) == 1 ]] && holds url-found "http://127.0.0.1:3000/marker answered 200 after " &&
+    holds url-missing "http://127.0.0.1:3000/missing didn't answer with a status under 400 within 0.3 s" ||
+    { echo "exits $(exit_of url-found) and $(exit_of url-missing)"; cat "$out/url-found" "$out/url-missing"; return 1; }
+}
+
+reused_pid_left_alone() {
+  [[ $(exit_of reused-stop) == 0 ]] && holds reused-stop "job 99 (reused) had ended already, exit code unknown" &&
+    grep -qE '^1 +sleeper +running ' "$out/list" || { cat "$out/reused-stop" "$out/list"; return 1; }
+}
+
+try_group_killed() {
+  [[ $(exit_of group-wait) == 1 && $(exit_of group-gone) == 0 ]] && holds group-wait "didn't exit 0 within 0.5 s" ||
+    { echo "exits $(exit_of group-wait) and $(exit_of group-gone)"; cat "$out/group-wait" "$out/group-gone"; return 1; }
+}
+
+job_end_stops_try() {
+  [[ $(exit_of short-wait) == 1 && $(ms_of short-wait) -lt 3000 ]] &&
+    holds short-wait "sleep 30 didn't exit 0: job " "(short) ended with exit code 0 after " ||
+    { echo "exit $(exit_of short-wait) after $(ms_of short-wait) ms"; cat "$out/short-wait"; return 1; }
+}
+
+text_waits_for_file() {
+  [[ $(exit_of late-wait) == 0 && $(ms_of late-wait) -ge 250 && $(ms_of late-wait) -lt 2000 ]] &&
+    holds late-wait "/late.txt has the line 'ready now' after " ||
+    { echo "exit $(exit_of late-wait) after $(ms_of late-wait) ms"; cat "$out/late-wait"; return 1; }
+}
+
+profile_starts() {
+  [[ $(exit_of profile) == 0 && $(ms_of profile) -ge 1000 && $(ms_of profile) -lt 5000 && $(cat "$out/profile-page") == worktree ]] &&
+    holds profile "(web): pid " "port 3001 is open after " ||
+    { echo "exit $(exit_of profile) after $(ms_of profile) ms, page: $(cat "$out/profile-page")"; cat "$out/profile"; return 1; }
+}
+
+profile_ready_in_top_folder() {
+  [[ $(exit_of profile-file) == 0 && $(ms_of profile-file) -lt 2000 ]] && holds profile-file "(marked): pid " "ready exists after " ||
+    { echo "exit $(exit_of profile-file) after $(ms_of profile-file) ms"; cat "$out/profile-file"; return 1; }
+}
+
+profile_port_taken() {
+  [[ $(exit_of profile-taken) == 1 ]] && ! grep -q 'pid ' "$out/profile-taken" &&
+    holds profile-taken "port 3001 is open before the start, so it can't show that [run.taken] is up" ||
+    { echo "exit $(exit_of profile-taken)"; cat "$out/profile-taken"; return 1; }
+}
+
+profile_url_answers() {
+  [[ $(exit_of profile-served) == 1 ]] && ! grep -q 'pid ' "$out/profile-served" &&
+    holds profile-served "http://127.0.0.1:3001/marker answers before the start, so it can't show that [run.served] is up" ||
+    { echo "exit $(exit_of profile-served)"; cat "$out/profile-served"; return 1; }
+}
+
+profile_ready_misspelt() {
+  [[ $(exit_of profile-misspelt) == 1 ]] && ! grep -q 'pid ' "$out/profile-misspelt" &&
+    holds profile-misspelt "ready of [run.misspelt] in " "is no tourikos-wait condition: no condition is: porrt 3000" ||
+    { echo "exit $(exit_of profile-misspelt)"; cat "$out/profile-misspelt"; return 1; }
+}
+
+profile_ready_unrunnable() {
+  [[ $(exit_of profile-unrunnable) == 1 ]] && ! grep -q 'pid ' "$out/profile-unrunnable" &&
+    holds profile-unrunnable "ready of [run.unrunnable] in " \
+      "is no tourikos-wait condition: can't run no-such-command --flag: there is no command no-such-command" ||
+    { echo "exit $(exit_of profile-unrunnable)"; cat "$out/profile-unrunnable"; return 1; }
+}
+
+profile_starts_again() {
+  [[ $(exit_of profile-again) == 0 && $(cat "$out/profile-again-page") == worktree ]] &&
+    holds profile-again "(web) stopped, exit code " "(web): pid " "port 3001 is open after " ||
+    { echo "exit $(exit_of profile-again), page: $(cat "$out/profile-again-page")"; cat "$out/profile-again"; return 1; }
+}
+
+profile_ready_names_its_job() {
+  [[ $(exit_of profile-oneoff) == 0 ]] && holds profile-oneoff "(oneoff): pid " "(oneoff) ended with exit code 0 after " ||
+    { echo "exit $(exit_of profile-oneoff)"; cat "$out/profile-oneoff"; return 1; }
+}
+
+profile_ready_names_no_job() {
+  [[ $(exit_of profile-typo) == 1 ]] && holds profile-typo "(typo): pid " "tourikos-job: no job no-such-job" ||
+    { echo "exit $(exit_of profile-typo)"; cat "$out/profile-typo"; return 1; }
+}
+
+one_try_for_dead_job() {
+  [[ $(exit_of one-try) == 1 && $(fact tries) == 1 ]] || { echo "exit $(exit_of one-try), tries: $(fact tries)"; return 1; }
+}
+
+finished_try_counts() {
+  [[ $(fact finished-wait) == 0 ]] && holds finished-wait " exited 0 after " ||
+    { echo "exit $(fact finished-wait)"; cat "$out/finished-wait"; return 1; }
+}
+
+url_try_ends_with_timeout() {
+  [[ $(exit_of url-silent) == 1 && $(ms_of url-silent) -lt 1500 ]] &&
+    holds url-silent "http://127.0.0.1:3003/ didn't answer with a status under 400 within 0.5 s" ||
+    { echo "exit $(exit_of url-silent) after $(ms_of url-silent) ms"; cat "$out/url-silent"; return 1; }
+}
+
+url_try_ends_with_wait() {
+  [[ $(fact url-try-of-killed) == 1 && $(fact url-orphans) == 0 ]] ||
+    { echo "tries of the wait before the kill: $(fact url-try-of-killed); left after it: $(fact url-orphans)"; return 1; }
+}
+
+command_try_dies_of_sigpipe() {
+  [[ $(exit_of pipe) == 1 ]] || { echo "exit $(exit_of pipe)"; cat "$out/pipe"; return 1; }
+}
+
+url_try_given_up() {
+  [[ $(exit_of url-given-up) == 1 && $(fact url-closed-early) -ge 500 && $(exit_of silent-closed) == 0 &&
+    $(fact url-tries-left) == 0 ]] &&
+    holds url-given-up "http://127.0.0.1:3003/ didn't answer with a status under 400: job " "(brief) ended with exit code 0 after " ||
+    { echo "exit $(exit_of url-given-up); closed $(fact url-closed-early) ms before the end; tries left: $(fact url-tries-left)"
+      cat "$out/url-given-up" "$out/silent-closed"; return 1; }
+}
+
+profile_fails_fast() {
+  [[ $(exit_of profile-broken) == 1 && $(ms_of profile-broken) -lt 2000 && $(exit_of profile-missing) == 1 ]] &&
+    holds profile-broken "port 3002 didn't open: job " "(broken) ended with exit code 4" boom &&
+    holds profile-missing "has no [run.nope]; it has: web, broken, marked, taken, served, misspelt, unrunnable, oneoff, typo" ||
+    { echo "exit $(exit_of profile-broken) after $(ms_of profile-broken) ms"; cat "$out/profile-broken" "$out/profile-missing"; return 1; }
+}
+
+reaction() {
+  awk -v name="$1" '$1 == name { print $2 }' "$out/reactions"
+}
+
+reactions_within() {
+  local limit=$1 name value
+  shift
+  [[ $(exit_of reactions) == 0 ]] || { cat "$out/reactions"; return 1; }
+  for name in "$@"; do
+    value=$(reaction "$name")
+    [[ -n $value ]] && awk -v value="$value" -v limit="$limit" 'BEGIN { exit !(value < limit) }' ||
+      { echo "$name: ${value:-no value} ms"; cat "$out/reactions"; return 1; }
+  done
+}
+
+jobs_folder_removed() {
+  [[ -d $JOBS/$world ]] || { echo "$JOBS/$world was gone before any tourikos-job ran"; return 1; }
+  as_user /usr/local/bin/tourikos-job list >/dev/null
+  [[ ! -e $JOBS/$world ]] || { echo "$JOBS/$world is still there"; return 1; }
+}
+
+MAIN='
+out=$1 module=$2 worktree=$3
+jobs=$HOME/.local/state/tourikos/jobs/$TOURIKOS_WORLD_ID
+run() {
+  local name=$1 start=$EPOCHREALTIME
+  shift
+  "$@" > "$out/$name" 2>&1
+  echo $? > "$out/$name.exit"
+  echo $(( (${EPOCHREALTIME/[.,]/} - ${start/[.,]/}) / 1000 )) > "$out/$name.ms"
+}
+pid_of() { sed -n "s/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p" "$out/$1" | tail -n 1; }
+log_of() { sed -n "s/^job [0-9]* .*, log //p" "$out/$1" | tail -n 1; }
+echo "world=$TOURIKOS_WORLD_ID" > "$out/facts"
+
+run sleeper tourikos-job start --name sleeper -- sleep 600
+sleeper=$(pid_of sleeper)
+cp "$jobs/1.json" "$out/sleeper.json"
+echo "sleeper-running=$(cd "$jobs" && echo *.running)" >> "$out/facts"
+sed "s/\"id\": 1,/\"id\": 99,/; s/\"sleeper\"/\"reused\"/; s/\"pid_start\": [0-9]*/\"pid_start\": 1/" "$jobs/1.json" > "$jobs/99.json"
+run reused-stop tourikos-job stop reused
+rm "$jobs/99.json"
+[ "$(ps -o sid= -p "$sleeper" | tr -d " ")" = "$sleeper" ] && leads="session leader"
+[ /proc/$sleeper/fd/1 -ef "$jobs/1.log" ] && [ /proc/$sleeper/fd/2 -ef "$jobs/1.log" ] && logs="its log"
+echo "sleeper-state=$leads, $(readlink /proc/$sleeper/fd/0), $logs" >> "$out/facts"
+echo "sleeper-cgroup=$(cut -d: -f3 /proc/$sleeper/cgroup)" >> "$out/facts"
+
+run full tourikos-job start --name full -- bash -c "seq 1 200000; echo to-stderr >&2; exit 7"
+run full-wait tourikos-wait job full
+{ seq 1 200000; echo to-stderr; } | cmp - "$(log_of full)" > /dev/null 2>&1
+echo "full-cmp=$?" >> "$out/facts"
+echo "full-lines=$(wc -l < "$(log_of full)")" >> "$out/facts"
+cp "$jobs/2.json" "$out/full.json"
+echo "full-running=$(cd "$jobs" && echo *.running)" >> "$out/facts"
+
+mkdir "$TMPDIR/first" "$TMPDIR/second"
+echo first > "$TMPDIR/first/marker"
+echo second > "$TMPDIR/second/marker"
+cat > "$TMPDIR/serve" <<"SERVE"
+echo "serving-$1"
+exec python3 -m http.server 3000 --bind 127.0.0.1 --directory "$TMPDIR/$1"
+SERVE
+run web-1 tourikos-job start --name web -- bash "$TMPDIR/serve" first
+run web-1-wait tourikos-wait --job web port 3000
+curl -s http://127.0.0.1:3000/marker > "$out/web-1-page"
+run web-2 tourikos-job start --name web -- bash "$TMPDIR/serve" second
+run web-2-wait tourikos-wait --job web port 3000
+curl -s http://127.0.0.1:3000/marker > "$out/web-2-page"
+run url-found tourikos-wait url http://127.0.0.1:3000/marker
+run url-missing tourikos-wait --timeout 0.3 url http://127.0.0.1:3000/missing
+echo "web-logs=$(grep -ho "serving-[a-z]*" "$(log_of web-1)" "$(log_of web-2)" | paste -sd " ")" >> "$out/facts"
+run list tourikos-job list
+run stop tourikos-job stop web
+echo "web-group=$(pgrep -g "$(pid_of web-2)" | wc -l)" >> "$out/facts"
+run stop-again tourikos-job stop web
+run stop-unknown tourikos-job stop nope
+run stubborn tourikos-job start --name stubborn -- bash -c "trap \"\" TERM; echo armed; while :; do sleep 1; done"
+run stubborn-armed tourikos-wait --job stubborn text armed "$(log_of stubborn)"
+run stubborn-stop tourikos-job stop stubborn
+run stubborn-gone tourikos-wait --timeout 2 -- bash -c "! pgrep -g $(pid_of stubborn) > /dev/null"
+
+run dies tourikos-job start --name dies -- bash -c "for i in \$(seq 30); do echo \"line \$i\"; done; sleep 0.5; exit 3"
+run dies-wait tourikos-wait --job dies port 3999
+run one-try tourikos-wait --job dies -- sh -c "echo try >> \"$TMPDIR/tries\"; false"
+echo "tries=$(wc -l < "$TMPDIR/tries")" >> "$out/facts"
+run timeout tourikos-wait --timeout 0.5 port 3998
+run silent tourikos-job start --name silent -- python3 -I -c "
+import itertools, socket, threading, time
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind((\"127.0.0.1\", 3003))
+server.listen()
+print(\"listening\", flush=True)
+def drain(connection, number):
+    while connection.recv(1024):
+        pass
+    print(f\"closed {number} {time.time()}\", flush=True)
+for number in itertools.count(1):
+    connection, _ = server.accept()
+    threading.Thread(target=drain, args=(connection, number)).start()"
+run silent-up tourikos-wait --job silent text "^listening" "$(log_of silent)"
+run url-silent tourikos-wait --timeout 0.5 url http://127.0.0.1:3003/
+run brief tourikos-job start --name brief -- sleep 0.3
+run url-given-up tourikos-wait --job brief url http://127.0.0.1:3003/
+ended=$EPOCHREALTIME
+run silent-closed tourikos-wait --job silent --timeout 2 text "^closed 3 " "$(log_of silent)"
+echo "url-closed-early=$(awk -v ended="$ended" "/^closed 2 / { printf \"%d\", (ended - \$3) * 1000 }" "$(log_of silent)")" >> "$out/facts"
+echo "url-tries-left=$(pgrep -f "jobs[.]py wait .*:3003/" | wc -l)" >> "$out/facts"
+tourikos-wait --timeout 30 url http://127.0.0.1:3003/ > /dev/null 2>&1 &
+waiter=$!
+for _ in $(seq 30); do
+  if pgrep -P $waiter > /dev/null; then break; fi
+  sleep 0.1
+done
+echo "url-try-of-killed=$(pgrep -P $waiter | wc -l)" >> "$out/facts"
+kill -9 $waiter
+for _ in $(seq 30); do
+  if ! pgrep -f "jobs[.]py wait .*:3003/" > /dev/null; then break; fi
+  sleep 0.1
+done
+echo "url-orphans=$(pgrep -f "jobs[.]py wait .*:3003/" | wc -l)" >> "$out/facts"
+run pipe tourikos-wait --timeout 0.3 -- sh -c "kill -PIPE \$\$; exit 0"
+tourikos-job stop silent > /dev/null 2>&1
+run late tourikos-job start --name late -- bash -c "sleep 0.3; echo \"ready now\" > \"$TMPDIR/late.txt\"; sleep 600"
+run late-wait tourikos-wait --job late text "^ready" "$TMPDIR/late.txt"
+run short tourikos-job start --name short -- sleep 0.3
+run short-wait tourikos-wait --job short --timeout 20 -- sleep 30
+touch "$TMPDIR/finished"
+run both tourikos-job start --name both -- sleep 600
+tourikos-wait --job both -- sh -c "sleep 1; test -e \"$TMPDIR/finished\"" > "$out/finished-wait" 2>&1 &
+waiter=$!
+sleep 0.5
+kill -STOP "$waiter"
+sleep 1.2
+rm "$TMPDIR/finished"
+tourikos-job stop both > /dev/null 2>&1
+kill -CONT "$waiter"
+finished=0
+wait "$waiter" || finished=$?
+echo "finished-wait=$finished" >> "$out/facts"
+run group-wait tourikos-wait --timeout 0.5 -- bash -c "sleep 600 & echo \$! > \"$TMPDIR/try.pid\"; wait"
+run group-gone tourikos-wait --timeout 2 exit "$(cat "$TMPDIR/try.pid")"
+for _ in 1 2 3 4; do tourikos-job start --name twin -- sleep 600 > /dev/null 2>&1 & done
+wait
+echo "twins=$(tourikos-job list | grep -c "^[0-9]* *twin *running ")" >> "$out/facts"
+tourikos-job stop twin > /dev/null 2>&1
+
+cd "$worktree/sub"
+run profile tourikos-job start web
+curl -s http://127.0.0.1:3001/marker > "$out/profile-page"
+run profile-again tourikos-job start web
+curl -s http://127.0.0.1:3001/marker > "$out/profile-again-page"
+run profile-file tourikos-job start marked
+run profile-taken tourikos-job start taken
+run profile-served tourikos-job start served
+run profile-misspelt tourikos-job start misspelt
+run profile-unrunnable tourikos-job start unrunnable
+run profile-oneoff tourikos-job start oneoff
+run profile-typo tourikos-job start typo
+run profile-broken tourikos-job start broken
+run profile-missing tourikos-job start nope
+
+run reactions python3 -I "$module/check-reactions.py" 5
+echo "left=$sleeper $(pid_of late) $(pid_of profile-again) $(pid_of profile-file)" >> "$out/facts"
+'
+
+SIDE='
+meet=$1 side=$2 other=$3
+mkdir "$TMPDIR/www"
+echo "page-$side" > "$TMPDIR/www/marker"
+echo "world=$TOURIKOS_WORLD_ID"
+tourikos-job start --name web -- python3 -m http.server 3000 --bind 127.0.0.1 --directory "$TMPDIR/www"
+tourikos-wait --job web port 3000
+: > "$meet/up-$side"
+tourikos-wait --timeout 30 file "$meet/up-$other"
+echo "read=$(curl -s http://127.0.0.1:3000/marker)"
+echo "jobs=$(tourikos-job list | grep -c "^1 *web *running *- *$HOME/.local/state/tourikos/jobs/$TOURIKOS_WORLD_ID/1\.log\$") of $(tourikos-job list | tail -n +2 | wc -l)"
+: > "$meet/listed-$side"
+tourikos-wait --timeout 30 file "$meet/host-done"
+'
+
+side_fact() {
+  sed -n "s/^$2=//p" "$meet/out-$1"
+}
+
+two_worlds() {
+  local launchers=() a b folders pids
+  as_user mkdir -p "$meet"
+  in_world bash -c "$SIDE" side "$meet" a b >"$meet/out-a" 2>&1 &
+  launchers+=($!)
+  in_world bash -c "$SIDE" side "$meet" b a >"$meet/out-b" 2>&1 &
+  launchers+=($!)
+  worlds+=("${launchers[@]}")
+  for _ in {1..300}; do
+    if [[ -e $meet/listed-a && -e $meet/listed-b ]]; then break; fi
+    sleep 0.1
+  done
+  as_user /usr/local/bin/tourikos-job list >/dev/null
+  folders=$(ls "$JOBS" | paste -sd ' ')
+  pids="$(sed -n 's/^job 1 (web): pid \([0-9]*\),.*/\1/p' "$meet/out-a" "$meet/out-b" | paste -sd ' ')"
+  as_user touch "$meet/host-done"
+  wait "${launchers[@]}" || true
+  a=$(side_fact a world)
+  b=$(side_fact b world)
+  [[ $a =~ ^[0-9a-f]{8}$ && $b =~ ^[0-9a-f]{8}$ && $a != "$b" && " $folders " == *" $a "* && " $folders " == *" $b "* &&
+    $(side_fact a read) == page-a && $(side_fact b read) == page-b &&
+    $(side_fact a jobs) == '1 of 1' && $(side_fact b jobs) == '1 of 1' ]] ||
+    { echo "a: $(cat "$meet/out-a")"; echo "b: $(cat "$meet/out-b")"; echo "folders while both ran: $folders"; return 1; }
+  world_gone "$a" $pids && world_gone "$b" || return 1
+  as_user /usr/local/bin/tourikos-job list >/dev/null
+  [[ ! -e $JOBS/$a && ! -e $JOBS/$b ]] || { echo "left in $JOBS: $(ls "$JOBS" | paste -sd ' ')"; return 1; }
+}
+
+assert "jobs.py, tourikos-job, and tourikos-wait are the module's, root-owned, modes 644, 755, and 755" commands_installed
+assert_in_shells "notty pty" "tourikos-job and tourikos-wait are on PATH" \
+  $'^/usr/local/bin/tourikos-job\n/usr/local/bin/tourikos-wait$' 'command -v tourikos-job tourikos-wait'
+assert "both skill folders equal the module's run-and-verify, and its description is at most 300 bytes" skill_installed
+assert "a usage error of either command exits 2, and a job that doesn't exist exits 1" usage_errors_exit_2
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the run-and-verify skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts run-and-verify
+else
+  skip "the run-and-verify skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+
+if [[ ! -x /usr/local/bin/tourikos-world ]]; then
+  skip "jobs and waits in a world" 'needs 80-worlds'
+  finish_after_default_wait
+  exit
+fi
+
+as_user mkdir -p "$out"
+as_user git init -q "$tmp/repo"
+as_user git -C "$tmp/repo" -c user.name=check -c user.email=check@tourikos commit -q --allow-empty -m init
+as_user git -C "$tmp/repo" worktree add -q "$tmp/worktree" >/dev/null 2>&1
+as_user mkdir "$tmp/worktree/sub" "$tmp/repo/.git/tourikos"
+echo main | as_user tee "$tmp/repo/marker" >/dev/null
+echo worktree | as_user tee "$tmp/worktree/marker" >/dev/null
+as_user tee "$tmp/repo/.git/tourikos/profile.toml" >/dev/null <<'TOML'
+[run.web]
+command = "sleep 1; exec python3 -m http.server 3001 --bind 127.0.0.1"
+ready = "port 3001"
+
+[run.broken]
+command = "echo boom; exit 4"
+ready = "port 3002"
+
+[run.marked]
+command = "touch ready; exec sleep 600"
+ready = "file ready"
+
+[run.taken]
+command = "sleep 600"
+ready = "port 3001"
+
+[run.served]
+command = "sleep 600"
+ready = "url http://127.0.0.1:3001/marker"
+
+[run.misspelt]
+command = "sleep 600"
+ready = "porrt 3000"
+
+[run.unrunnable]
+command = "sleep 600"
+ready = "-- no-such-command --flag"
+
+[run.oneoff]
+command = "sleep 0.3"
+ready = "--job oneoff job oneoff"
+
+[run.typo]
+command = "sleep 600"
+ready = "job no-such-job"
+TOML
+host_start=$(as_user tourikos-job start -- sleep 600 2>&1) || true
+host_job=$(sed -n 's/^job \([0-9]*\): .*/\1/p' <<<"$host_start")
+in_world -C "$tmp/repo" bash -c "$MAIN" main "$out" "$MODULE_DIR" "$tmp/worktree" >"$out/world.log" 2>&1 || true
+world=$(fact world)
+
+assert "tourikos-job start prints the job's id, pid, and log, and returns at once ($(ms_of sleeper) ms); the job leads its own session in the world's cgroup, with stdin from /dev/null and stdout and stderr in its log" \
+  returns_at_once
+assert "a job's file holds id, name, pid, command, cwd, and started, and exit_code and ended once it ended; a file <pid>.running is there only while the job runs" job_file_ok
+assert "a job's log holds its full output, stdout and stderr ($(fact full-lines) lines), and tourikos-wait job prints one line with its exit code" full_output
+assert "tourikos-job list shows each job's id, name, state, exit code, and log" listed
+assert "a second start of the same name stops the first, and the port serves the second" restart_stops_first
+assert "four starts of one name at once leave one running job" test "$(fact twins)" == 1
+assert "a record with no exit code whose pid now belongs to another process is not a running job: stop leaves that process alone" \
+  reused_pid_left_alone
+assert "each start writes a new log that holds only its own run's output" new_log_per_start
+assert "tourikos-job stop ends the job's whole process group; a second stop exits 0, and an unknown job exits 1" stopped
+assert "tourikos-job stop kills a job that ignores SIGTERM, and the child it started, after 5 s ($(ms_of stubborn-stop) ms)" stop_kills_after_5_s
+assert "a wait with --job fails with exit 1 when the job dies ($(ms_of dies-wait) ms for a job that lives 500 ms), and prints the last 20 lines of its log" \
+  dead_job_fails_wait
+assert "a wait with --job on a command stops the running try when the job ends, and gives the last try 1 s ($(ms_of short-wait) ms for a job that lives 300 ms and a try of 30 s)" \
+  job_end_stops_try
+assert "a wait with --job on a job that has ended runs its command once" one_try_for_dead_job
+assert "a try that had finished when the wait noticed the job's end counts: the wait was stopped while its command succeeded and the job ended, and the command would fail in a new try" \
+  finished_try_counts
+assert "a command try that times out is killed with the processes it started: the sleep it left in the background is gone" \
+  try_group_killed
+assert "a wait that times out exits 1 and prints one line (--timeout 0.5 took $(ms_of timeout) ms)" timeout_exits_1
+assert "a url wait holds on status 200 and not on 404" url_needs_status_under_400
+assert "a url wait on a server that accepts the connection and never answers ends at its timeout (--timeout 0.5 took $(ms_of url-silent) ms)" \
+  url_try_ends_with_timeout
+assert "a url try that a wait gives up is killed, so its connection closes: when the --job job ended, the server that never answers saw it close $(fact url-closed-early) ms before the wait's last try ended, and no try is left" \
+  url_try_given_up
+assert "a url try ends with its wait: after kill -9 of a wait on the server that never answers, no try is left" \
+  url_try_ends_with_wait
+assert "a command try that kills itself with SIGPIPE doesn't count as exit 0" command_try_dies_of_sigpipe
+assert "a text wait on a file that doesn't exist yet returns when the file gets the line ($(ms_of late-wait) ms for a line written after 300 ms)" \
+  text_waits_for_file
+assert "tourikos-job start web starts [run.web] of the clone's profile in the worktree's top folder, and returns when its port is open ($(ms_of profile) ms for a server that starts after 1 s)" \
+  profile_starts
+assert "tourikos-job start from a subfolder checks the ready condition in the worktree's top folder too ($(ms_of profile-file) ms for a file the job writes there)" \
+  profile_ready_in_top_folder
+assert "tourikos-job start of a [run] entry whose ready port is open before the start exits 1 and starts nothing" \
+  profile_port_taken
+assert "tourikos-job start of a [run] entry whose ready url answers before the start exits 1 and starts nothing" \
+  profile_url_answers
+assert "tourikos-job start of a [run] entry whose ready is no condition exits 1, names the entry, and starts nothing" \
+  profile_ready_misspelt
+assert "tourikos-job start of a [run] entry whose ready names a command that doesn't exist exits 1 the same way, and starts nothing" \
+  profile_ready_unrunnable
+assert "a [run] entry whose ready names its own job, as the condition and as --job, means the job it just started" \
+  profile_ready_names_its_job
+assert "a [run] entry whose ready names a job that doesn't exist exits 1 with one line, after the start: jobs are looked up when the wait begins" \
+  profile_ready_names_no_job
+assert "a second tourikos-job start web stops the first job and returns when the new one's port is open ($(ms_of profile-again) ms): the stop returned after the old job's port was free" \
+  profile_starts_again
+assert "tourikos-job start of a [run] entry whose job dies exits 1 with the log's tail ($(ms_of profile-broken) ms), and a missing entry exits 1 naming the entries" \
+  profile_fails_fast
+reactions=$(for name in "${CONDITIONS[@]}"; do printf '%s %s, ' "${name//_/ }" "$(reaction "$name")"; done)
+assert "every condition returns within 100 ms of holding, and a wait with --job within 100 ms of the job's death (max of 5 runs in ms: ${reactions%, })" \
+  reactions_within 100 "${CONDITIONS[@]}"
+assert "a job left running ends with its world" world_gone "$world" $(fact left)
+assert "the next tourikos-job removes the jobs folder of the world that ended" jobs_folder_removed
+assert "a job started outside a world is in jobs/host/, runs on through the worlds' cleanups, and stops" host_job_kept
+assert "two worlds at once each list only their own job 1 and read their own page; a tourikos-job outside keeps both folders while the worlds run and removes them after" \
+  two_worlds
+
+KEEP='
+out=$1 thread=$2
+state=/tmp/tourikos-worlds/codex-$thread
+command() { /usr/local/lib/tourikos/world/thread "$thread" bash 3<<< "$1"; }
+make_idle() {
+  read -r id _ < "$state"
+  printf "%s %s\n" "$id" $((EPOCHSECONDS - 1860)) > "$state.new" && mv -f "$state.new" "$state"
+}
+command "echo \"world=\$TOURIKOS_WORLD_ID\"; tourikos-job start --name keeper -- sleep 600" > "$out/keep-start" 2>&1
+world=/tmp/tourikos-worlds/$(sed -n "s/^world=//p" "$out/keep-start")
+make_idle
+for i in $(seq 150); do
+  read -r _ used 2> /dev/null < "$state" && [ "$used" -lt $((EPOCHSECONDS - 60)) ] || break
+  sleep 0.1
+done
+read -r _ used 2> /dev/null < "$state" && [ "$used" -ge $((EPOCHSECONDS - 60)) ] && [ -e "$world" ] && kept=kept || kept=ended
+echo "keep-idle=$kept" >> "$out/facts"
+command "tourikos-job stop keeper" > "$out/keep-stop" 2>&1
+touch "$HOME/.local/state/tourikos/jobs/${world##*/}/$$.running" "$HOME/.local/state/tourikos/jobs/${world##*/}/4194305.running"
+make_idle
+for i in $(seq 200); do
+  [ -e "$world" ] || break
+  sleep 0.1
+done
+if [ -e "$world" ]; then echo "keep-stopped=alive"; else echo "keep-stopped=gone"; fi >> "$out/facts"
+'
+
+thread_fact() {
+  sed -n "s/^$2=//p" "$out/$1" 2>/dev/null
+}
+
+job_keeps_thread_world() {
+  [[ $(thread_fact keep-start world) =~ ^[0-9a-f]{8}$ && $(fact keep-idle) == kept && $(fact keep-stopped) == gone ]] &&
+    holds keep-stop "(keeper) stopped, exit code 143" && process_gone "$(job_pid keep-start)" ||
+    { echo "idle with the job: $(fact keep-idle), after the stop: $(fact keep-stopped)"; cat "$out/keep-start" "$out/keep-stop"; return 1; }
+}
+
+in_user_manager env -C "$tmp" bash -c "$KEEP" keep "$out" "check-$$-keep" >/dev/null 2>&1 || true
+assert "a running job keeps a Codex thread's world past 30 idle minutes, and once the job is stopped, the world ends 30 idle minutes after the last command, also with .running files left that name a process outside the world and no process" \
+  job_keeps_thread_world
+
+if [[ ! -x $bin/claude || ! -x $bin/codex || ! -x $bin/t3 ]]; then
+  skip "a job outlives its tool call in Claude Code and in Codex" "needs 21-harnesses and 22-t3"
+  finish_after_default_wait
+  exit
+fi
+
+t3_home=$tmp/t3
+t3_port=$(free_port)
+as_user mkdir -p "$t3_home/userdata"
+printf 'while :; do echo beat; sleep 0.2; done\n' | as_user tee "$out/beat" >/dev/null
+python3 -I -c '
+import json, sys
+first = ("{ echo \"world=$TOURIKOS_WORLD_ID\"; tourikos-job start --name beat -- bash \"$TOURIKOS_CHECK_OUT/beat\"; } "
+         "> \"$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL-1\" 2>&1")
+second = "{ echo \"world=$TOURIKOS_WORLD_ID\"; tourikos-job list; } > \"$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL-2\" 2>&1"
+json.dump([[first], [second]], sys.stdout)
+' >"$tmp/turns.json"
+
+start_stub() {
+  python3 -I "$BOX_DIR/stub/$1.py" "$tmp/$1.log" "$tmp/turns.json" >"$tmp/$1.port" 2>/dev/null &
+  stubs+=($!)
+  wait_for_file "$tmp/$1.port" || die "the $1 stub didn't start"
+}
+start_stub anthropic
+start_stub openai
+
+# Claude Code runs in a world, so it reaches its stub through host.docker.internal; Codex's
+# app-server runs outside one, so it uses 127.0.0.1.
+python3 -I -c '
+import json, sys
+box, path, out, anthropic, openai = sys.argv[1:]
+instances = {name: value for name, value in json.load(open(box))["providerInstances"].items()
+             if name in ("claudeAgent", "codex")}
+for name, instance in instances.items():
+    env = {"TOURIKOS_CHECK_OUT": out, "TOURIKOS_CHECK_LABEL": name}
+    if name == "claudeAgent":
+        env.update(ANTHROPIC_BASE_URL=f"http://host.docker.internal:{anthropic}", ANTHROPIC_API_KEY="tourikos-check",
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+    else:
+        instance.setdefault("config", {})["launchArgs"] = (
+            "-c model_provider=stub -c model_providers.stub.name=stub "
+            f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")
+    instance["environment"] = instance.get("environment", []) + [
+        {"name": key, "value": value} for key, value in env.items()]
+json.dump({"providerInstances": instances}, open(path, "w"), indent=2)
+' "$TOURIKOS_HOME/.t3/userdata/settings.json" "$t3_home/userdata/settings.json" "$out" "$(head -n 1 "$tmp/anthropic.port")" "$(head -n 1 "$tmp/openai.port")"
+chown "$TOURIKOS_USER:" "$t3_home/userdata/settings.json"
+
+t3_unit=tourikos-check-$MODULE-t3-$$.service
+as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+  --working-directory="$tmp/repo" --setenv=T3CODE_HOME="$t3_home" \
+  --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "$bin/t3" serve --base-dir "$t3_home" --port "$t3_port" --host 127.0.0.1 --no-browser
+wait_for_file "$t3_home/userdata/server-runtime.json" || die "T3 didn't write its server-runtime.json"
+t3() {
+  as_user env T3CODE_HOME="$t3_home" "$bin/t3" "$1" "$2" --base-dir "$t3_home" "${@:3}"
+}
+t3 project add "$tmp/repo" >/dev/null
+
+turn() {
+  local status=0 result
+  result=$(t3 thread "$@" 2>/dev/null) || status=$?
+  python3 -I -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[1])
+except ValueError:
+    result = {"status": f"no JSON (exit {sys.argv[2]})", "error": sys.argv[1]}
+print(result.get("threadId", ""), result.get("status"), result.get("reply"), result.get("error") or "", sep="\t")
+' "$result" "$status"
+}
+
+thread_turns() {
+  local first started
+  started=$(_now)
+  first=$(turn start --provider "$1" --model "$2" --wait --json "$tmp/repo" 'Run the tool call.')
+  printf '%s\n' "$first"
+  turn send --wait --json "${first%%$'\t'*}" 'Second turn.'
+  echo $((($(_now) - started) / 1000)) >"$out/$1.ms"
+}
+
+job_outlives_call() {
+  local harness=$1 turns=$2 group=$3 line world pid cgroup lines
+  while IFS= read -r line; do
+    [[ $line == *$'\tcompleted\tStub reply: done.\t' ]] || { echo "a turn: $line"; return 1; }
+  done <<<"$turns"
+  [[ $(ms_of "$harness") -lt 20000 ]] || { echo "the two turns took $(ms_of "$harness") ms"; return 1; }
+  world=$(thread_fact "$harness-1" world)
+  pid=$(job_pid "$harness-1")
+  [[ $world =~ ^[0-9a-f]{8}$ && $(thread_fact "$harness-2" world) == "$world" && $pid =~ ^[0-9]+$ ]] &&
+    grep -qE "^1 +beat +running +- +$JOBS/$world/1\\.log\$" "$out/$harness-2" ||
+    { echo "turn 1: $(cat "$out/$harness-1" 2>&1)"; echo "turn 2: $(cat "$out/$harness-2" 2>&1)"; return 1; }
+  cgroup=$(cut -d: -f3 "/proc/$pid/cgroup" 2>&1)
+  [[ $cgroup =~ /app-t3code-agents-[^/]+\.slice/tourikos-world-$world\.scope/$group$ ]] || { echo "job $pid: $cgroup"; return 1; }
+  lines=$(wc -l <"$JOBS/$world/1.log")
+  sleep 1
+  [[ $(wc -l <"$JOBS/$world/1.log") -gt $lines ]] || { echo "the log of job $pid stayed at $lines lines"; return 1; }
+}
+
+claude_turns=$(thread_turns claudeAgent claude-haiku-5-5)
+codex_turns=$(thread_turns codex tourikos-stub)
+assert "a job started in a Claude Code tool call under T3 runs on after both turns ($(ms_of claudeAgent) ms for the two), in its world's cgroup, and its log grows" \
+  job_outlives_call claudeAgent "$claude_turns" claude-code-bash
+assert "a job started in a Codex tool call under T3 runs on after both turns ($(ms_of codex) ms for the two), in its thread world's cgroup, and its log grows" \
+  job_outlives_call codex "$codex_turns" main
+
+seen_worlds=("$(thread_fact claudeAgent-1 world)" "$(thread_fact codex-1 world)")
+seen_pids=("$(job_pid claudeAgent-1)" "$(job_pid codex-1)")
+mapfile -t t3_slices < <(for pid in "${seen_pids[@]}"; do
+  sed -n 's|.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "/proc/$pid/cgroup" 2>/dev/null
+done | sort -u)
+user_systemctl stop "$t3_unit" "${t3_slices[@]}" 2>/dev/null || true
+t3_unit=
+t3_slices=()
+harness_jobs_end() {
+  local index
+  for index in 0 1; do
+    world_gone "${seen_worlds[index]}" "${seen_pids[index]}" || return 1
+  done
+  as_user /usr/local/bin/tourikos-job list >/dev/null
+  [[ ! -e $JOBS/${seen_worlds[0]} && ! -e $JOBS/${seen_worlds[1]} ]] || { echo "left in $JOBS: $(ls "$JOBS" | paste -sd ' ')"; return 1; }
+}
+assert "both harnesses' jobs end with their worlds, and the next tourikos-job removes their folders" harness_jobs_end
+
+finish_after_default_wait

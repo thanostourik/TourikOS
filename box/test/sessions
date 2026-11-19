@@ -683,7 +683,12 @@ class Exit:
             left.append(f"active units: {active}")
         left += [f"world folder /tmp/tourikos-worlds/{world}" for world in sorted(world_ids)
                  if Path("/tmp/tourikos-worlds", world).exists()]
-        processes = sh(["pgrep", "-a", "-u", USER, "-f", str(self.dir)]).stdout.strip()
+        # a warm type checker ends within 5 s after its worktree is gone
+        for _ in range(50):
+            processes = sh(["pgrep", "-a", "-u", USER, "-f", str(self.dir)]).stdout.strip()
+            if not processes:
+                break
+            time.sleep(0.1)
         if processes:
             left.append(f"processes: {processes}")
         containers = sh(["docker", "ps", "-a", "--filter", "name=tourikos-exit-", "--format", "{{.Names}}"]).stdout.strip()

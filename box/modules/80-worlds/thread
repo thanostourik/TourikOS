@@ -32,8 +32,20 @@ running_command() {
   return 1
 }
 
+# tourikos-job keeps a file <pid>.running for each job that runs
+running_job() {
+  local marker pid job_cgroup
+  for marker in "$jobs"/*.running; do
+    pid=${marker##*/}
+    read -r job_cgroup 2> /dev/null < "/proc/${pid%.running}/cgroup" || continue
+    if [[ $job_cgroup == */tourikos-world-$TOURIKOS_WORLD_ID.scope/* ]]; then return 0; fi
+  done
+  return 1
+}
+
 if [[ ${1:-} == --hold ]]; then
-  state=$worlds/codex-$2 harness=$3 busy=0
+  state=$worlds/codex-$2 harness=$3
+  jobs=$HOME/.local/state/tourikos/jobs/$TOURIKOS_WORLD_ID
   publish "$TOURIKOS_WORLD_ID"
   read -r cgroup < /proc/self/cgroup
   procs=/sys/fs/cgroup${cgroup#0::}/cgroup.procs
@@ -41,8 +53,11 @@ if [[ ${1:-} == --hold ]]; then
     sleep 10
     read -r id used 2> /dev/null < "$state" || break
     [[ $id == "$TOURIKOS_WORLD_ID" ]] || break
-    if running_command; then busy=$EPOCHSECONDS; fi
-    if ((EPOCHSECONDS - (used > busy ? used : busy) >= idle_seconds)); then break; fi
+    if running_command || running_job; then
+      publish "$TOURIKOS_WORLD_ID"
+    elif ((EPOCHSECONDS - used >= idle_seconds)); then
+      break
+    fi
   done
   if names_this_world; then rm -f "$state"; fi
   exit 0

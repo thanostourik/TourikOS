@@ -30,6 +30,9 @@ CLEAR_GAIN = 0.90
 BIG_LOSS = 1.25
 STAND_IN_WEIGHT = 5
 HOOK_TARGET = 5.0
+EDIT_TARGET = 2.0
+EDIT_TIMES = (("edit_named_seconds", "Error named s"), ("edit_hook_seconds", "Hook s"),
+              ("edit_pass_seconds", "Checks' pass s"), ("edit_syntax_seconds", "Syntax error named s"))
 TASK_ORDER = (*BASELINE_TASKS, "worktree")
 
 
@@ -188,7 +191,7 @@ def resources(rows):
             peak = max(row["memory_peak"] for row in found)
             largest = max(row["largest_process"] for row in found)
             cpu = statistics.median(row["cpu_seconds"] for row in found)
-            cores = max(row["cpu_seconds"] / row["seconds"] for row in found if row["seconds"] > 0)
+            cores = max(row["cpu_seconds"] / row.get("rep_seconds", row["seconds"]) for row in found if row["seconds"] > 0)
             lines.append([f"`{repo}`", name, f"{peak / MB:,.0f}", f"{largest / MB:,.0f}", f"{cpu:.1f}", f"{cores:.1f}"])
         if repo in postgres:
             lines.append([f"`{repo}`", "Postgres container", f"{postgres[repo] / MB:,.0f}", "", "", ""])
@@ -217,6 +220,23 @@ def browser_drive(rows):
                                                    [[step, span_text(spread_of(values)), len(values)]
                                                     for step, values in browser_steps(found).items()]))
     return "\n\n".join(tables)
+
+
+def edit_times(rows, field):
+    return spread_of([row[field] for row in rows if row.get("ok") and not row.get("warmup") and row.get(field) is not None])
+
+
+def named_in(rows):
+    places = [row["edit_named_in"] for row in rows if row.get("ok") and not row.get("warmup")]
+    return ", ".join(f"{place} {places.count(place)}" for place in dict.fromkeys(places)) or "no rep passed"
+
+
+def edit_check(rows):
+    found = [row for row in rows if row["task"] == "edit-check"]
+    return table(["Repo", *[title + " (min to max)" for _, title in EDIT_TIMES], "Named in, reps", "Checks"],
+                 [[f"`{repo}`", *[span_text(edit_times(of_repo, field)) for field, _ in EDIT_TIMES], named_in(of_repo),
+                   of_repo[-1].get("edit_pass_checks", "-")]
+                  for repo in REPO_ORDER for of_repo in [[row for row in found if row["repo"] == repo]] if of_repo])
 
 
 def noisy_list(found):
@@ -272,6 +292,10 @@ def report(rows, env):
         resources(rows),
         *(["## 6. Browser drive", "The drive and each of its steps, over the timed reps that passed.", browser_drive(rows)]
           if any(row["task"] == "browser" for row in rows) else []),
+        *(["## 7. Edit check",
+           "A new worktree, then one fixed edit that adds a type error: the time from the edit hook's start to the output "
+           "that names the error, which is the hook's own output or a note. Then a syntax error, and the hook's time.",
+           edit_check(rows)] if any(row["task"] == "edit-check" for row in rows) else []),
     ]) + "\n"
 
 
@@ -735,7 +759,8 @@ def verdict_box(stock_runs, box_runs, fs):
             if name in modules and claim["fs"] in (None, fs) and claim["strategy"] in (None, "plain"):
                 tuned[(claim["repo"], claim["task"], claim["strategy"], claim["measure"])].append(name)
     keys = sorted({(key[0], key[2], key[3]) for run in stock_runs + box_runs for key in run["cells"]
-                   if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain")} | {key[:3] for key in tuned},
+                   if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain") and key[2] != "edit-check"}
+                  | {key[:3] for key in tuned},
                   key=lambda key: (TASK_ORDER.index(key[1]), REPO_ORDER.index(key[0])))
     rows, problems = [], []
     for repo, task, strategy in keys:
@@ -819,6 +844,51 @@ def verdict_browser(runs, fs):
         f"- {target}."]) + "\n"
 
 
+def verdict_edit_check(runs, fs):
+    fs = only_filesystem(runs, fs)
+    n = range(1, len(runs) + 1)
+    rows, verdicts, syntax = [], {}, []
+    for repo in REPO_ORDER:
+        cells = [run["cells"].get((repo, fs, "edit-check", None, "stock")) for run in runs]
+        if not any(cells):
+            continue
+        found = [cell["rows"] if passed(cell) else [] for cell in cells]
+        named = [edit_times(each, "edit_named_seconds") for each in found]
+        places = {row["edit_named_in"] for each in found for row in each if row.get("ok") and not row.get("warmup")}
+        syntax += [(times["median"], repo) for times in (edit_times(each, "edit_syntax_seconds") for each in found) if times]
+        if not all(found):
+            verdict = "incomplete: a cell is missing or a rep failed"
+        elif places == {"nothing"}:
+            verdict = "nothing names it: no check of the profile runs after this edit"
+        else:
+            largest = max(times["median"] for times in named)
+            passes = max(times["median"] for times in (edit_times(each, "edit_pass_seconds") for each in found))
+            if places == {"hook"} and largest < EDIT_TARGET:
+                verdict = f"holds: {seconds(largest)} s in the larger run"
+            elif places == {"hook"}:
+                verdict = f"fails: {seconds(largest)} s in the larger run"
+            else:
+                verdict = (f"arrives as a note after {seconds(largest)} s in the larger run: its checks "
+                           f"({found[0][-1]['edit_pass_checks']}) take {seconds(passes)} s")
+        verdicts[repo] = verdict
+        rows.append([f"`{repo}`", *[span_text(times) for times in named], *[named_in(each) for each in found],
+                     *[span_text(edit_times(each, "edit_hook_seconds")) for each in found],
+                     *[span_text(edit_times(each, "edit_syntax_seconds")) for each in found], verdict])
+    groups = {start: [f"`{repo}`" for repo, verdict in verdicts.items() if verdict.startswith(start)]
+              for start in ("holds", "arrives as a note", "nothing names it", "fails", "incomplete")}
+    summary = "; ".join(f"{start} for {', '.join(repos)}" for start, repos in groups.items() if repos)
+    slowest = max(syntax, default=None)
+    syntax_line = (f"syntax errors: the largest median is {seconds(slowest[0])} s (`{slowest[1]}`), "
+                   f"{'under' if slowest[0] < EDIT_TARGET else 'not under'} {EDIT_TARGET:g} s" if slowest
+                   else "syntax errors: no rep passed")
+    return "\n\n".join([
+        f"# Verdict: check results after an edit on {fs}", runs_text(runs),
+        table(["Repo", *[f"Error named s, run {i}" for i in n], *[f"Named in, run {i}" for i in n],
+               *[f"Hook s, run {i}" for i in n], *[f"Syntax error named s, run {i}" for i in n],
+               f"Against {EDIT_TARGET:g} s"], rows),
+        f"- edit-check target < {EDIT_TARGET:g} s: {summary or 'no edit-check cell'}.\n- {syntax_line}."]) + "\n"
+
+
 def verdict_main(argv):
     parser = argparse.ArgumentParser(prog="report.py verdict", description="Apply the speed-tuning plan's rules to two or "
                                      "three runs. A run is a folder, or folders joined by commas: a later folder's cells "
@@ -839,6 +909,9 @@ def verdict_main(argv):
     browser = modes.add_parser("browser", help="Phase 3: the browser drive's median per step, stock and box runs")
     browser.add_argument("runs", nargs="+")
     browser.add_argument("--fs")
+    edit = modes.add_parser("edit-check", help="Phase 4: the time from an edit to the output that names its type error")
+    edit.add_argument("runs", nargs="+")
+    edit.add_argument("--fs")
     args = parser.parse_args(argv)
     if args.mode == "filesystem":
         print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
@@ -848,6 +921,8 @@ def verdict_main(argv):
         print(verdict_hook([load_run(spec) for spec in args.runs], args.fs), end="")
     elif args.mode == "browser":
         print(verdict_browser([load_run(spec) for spec in args.runs], args.fs), end="")
+    elif args.mode == "edit-check":
+        print(verdict_edit_check([load_run(spec) for spec in args.runs], args.fs), end="")
     else:
         print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
 

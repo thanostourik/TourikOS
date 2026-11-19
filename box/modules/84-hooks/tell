@@ -1,0 +1,37 @@
+#!/bin/bash
+LC_ALL=C
+# not $(cat): its fork and exec cost 3 ms. Not $(< /dev/stdin): Claude Code's stdin is a socket, which can't be opened by path.
+read -r -N 16777216 input
+# the session, the event, and the command come before the tool's output, which can be megabytes
+head=${input:0:16384}
+session='"session_id":"([A-Za-z0-9_-]+)"'
+event='"hook_event_name":"(PostToolUse|PostToolUseFailure|Stop)"'
+call='"tool_use_id":"([A-Za-z0-9_-]+)"'
+text='^([^"\\]|\\.)*'
+long_sleep='(^|[^A-Za-z0-9_.-])sleep +(0*([5-9]|[1-9][0-9]+)(\.[0-9]*)?[smhd]?|[0-9]*[1-9][0-9]*(\.[0-9]*)?[mhd])($|[^A-Za-z0-9.])'
+sleep_loop='(^|[^A-Za-z0-9_.-])(while|until|for) .*[^A-Za-z0-9_.-]sleep($|[^A-Za-z0-9_-])'
+[[ $head =~ $session ]] || exit 0
+dir=/run/user/$UID/tourikos/notes/${BASH_REMATCH[1]}
+[[ $head =~ $event ]] || exit 0
+event=${BASH_REMATCH[1]}
+shopt -s nullglob
+
+if [[ $head == *'"tool_name":"Bash"'*'"command":"'*sleep* ]]; then
+  command=${head#*'"command":"'}
+  [[ ${command:0:4096} =~ $text ]]
+  command=${BASH_REMATCH[0]//\\[nt]/ }
+  told=("$dir"/.sleep-*)
+  # one marker per call: Claude Code runs this hook twice for a failed call, once per event
+  if [[ $command =~ $long_sleep || $command =~ $sleep_loop ]] && [[ ${#told[@]} -lt 3 && $input =~ $call ]] &&
+    mkdir -p "$dir" && (set -C && : > "$dir/.sleep-${BASH_REMATCH[1]}") 2> /dev/null; then
+    printf '%s\n' 'This command waited with `sleep`. `tourikos-wait` returns the moment a condition holds:' \
+      '`tourikos-wait port 3000`, `tourikos-wait text '\''Ready'\'' server.log` (the `run-and-verify` skill has the rest).' \
+      > "$dir/.sleep.$$"
+    mv "$dir/.sleep.$$" "$dir/sleep"
+  fi
+fi
+
+waiting=("$dir"/*)
+if [[ $event == Stop ]]; then waiting+=("$dir"/.busy-*); fi
+[[ ${#waiting[@]} -gt 0 ]] || exit 0
+exec /usr/bin/python3 -I /usr/local/lib/tourikos/hooks/tell.py "$event" "$dir"

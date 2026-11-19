@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+
+ensure_dir "$LIB" 755 root
+ensure_dir "$LIB/hooks" 755 root
+ensure_file "$LIB/hooks/tell" 755 root <"$MODULE_DIR/tell"
+ensure_file "$LIB/hooks/tell.py" 644 root <"$MODULE_DIR/tell.py"
+ensure_hooks

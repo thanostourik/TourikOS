@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/node-24/bin/node /usr/local/lib/tourikos/tsc.js "$@"

@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+TELL=$LIB/hooks/tell
+NOTES=/run/user/$TOURIKOS_UID/tourikos/notes
+SLEEP_NOTE=$'This command waited with `sleep`. `tourikos-wait` returns the moment a condition holds:\n`tourikos-wait port 3000`, `tourikos-wait text \'Ready\' server.log` (the `run-and-verify` skill has the rest).'
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+cd "$tmp"
+
+background=()
+t3_unit=
+t3_slices=()
+cleanup() {
+  local pid dir
+  for pid in "${background[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  for dir in "$NOTES/check-$$-"* $(sort -u "$tmp/sessions" 2>/dev/null); do
+    if [[ $dir == "$NOTES"/?* && $dir != *..* ]]; then rm -rf "$dir"; fi
+  done
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+hook_shell() {
+  if [[ $1 == codex ]]; then echo bash; else echo sh; fi
+}
+
+hook_input() {
+  python3 -I -c '
+import json, sys
+path, session, event, command, call = sys.argv[1:]
+with open(path, encoding="utf-8") as file:
+    data = json.load(file)
+data["session_id"] = session
+if event == "Stop":
+    data = {key: value for key, value in data.items() if not key.startswith("tool_") and key != "duration_ms"}
+    data.update(hook_event_name="Stop", stop_hook_active=False, last_assistant_message="Stub reply: done.")
+else:
+    data["hook_event_name"] = event
+    data["tool_input"]["command"] = data["tool_input"]["command"].replace("echo plain", command)
+    data["tool_use_id"] = call
+print(json.dumps(data, separators=(",", ":")))
+' "$MODULE_DIR/input-$1.json" "$2" "${3:-PostToolUse}" "${4:-echo plain}" "${5:-call_1}"
+}
+
+tell() {
+  hook_input "$@" | as_user "$(hook_shell "$1")" -c "$TELL $1"
+}
+
+write_note() {
+  as_user bash -c 'mkdir -p "$1" && printf "%s\n" "$3" > "$1/.$2" && mv "$1/.$2" "$1/$2"' _ "$NOTES/$1" "$2" "$3"
+}
+
+context() {
+  python3 -I -c '
+import json, sys
+print(json.dumps({"hookSpecificOutput": {"hookEventName": sys.argv[1], "additionalContext": sys.argv[2]}}))' "$1" "$2"
+}
+
+block() {
+  python3 -I -c 'import json, sys; print(json.dumps({"decision": "block", "reason": sys.argv[1]}))' "$1"
+}
+
+prints() {
+  local wanted=$1 output status=0
+  shift
+  output=$("$@" 2>&1) || status=$?
+  [[ $status -eq 0 && $output == "$wanted" ]] ||
+    { printf 'exit %s, printed:\n%s\nwanted:\n%s\n' "$status" "${output:0:600}" "${wanted:0:600}"; return 1; }
+}
+
+built_from_fragments() {
+  python3 -I -c '
+import glob, json, sys, tomllib
+wanted = {"claude": {}, "codex": {}}
+for path in sorted(glob.glob("/etc/tourikos/hooks.d/*.json")):
+    with open(path, encoding="utf-8") as file:
+        for harness, events in json.load(file).items():
+            for event, groups in events.items():
+                wanted[harness].setdefault(event, []).extend(groups)
+with open("/etc/claude-code/managed-settings.json", encoding="utf-8") as file:
+    built = {"claude": json.load(file)}
+with open("/etc/codex/config.toml", "rb") as file:
+    built["codex"] = tomllib.load(file)
+failed = False
+for harness, path in (("claude", "managed-settings.json"), ("codex", "config.toml")):
+    if built[harness] != {"hooks": wanted[harness]}:
+        failed = True
+        print(f"{path} holds:\n{json.dumps(built[harness])}\nthe fragments give:\n{json.dumps(wanted[harness])}")
+sys.exit(failed)
+'
+}
+
+quiet() {
+  local session=check-$$-quiet-$1
+  prints '' tell "$1" "$session" && prints '' tell "$1" "$session" Stop &&
+    [[ ! -e $NOTES/$session ]] || { ls -A "$NOTES/$session"; return 1; }
+}
+
+quiet_on() {
+  prints '' as_user sh -c "$TELL claude"
+}
+
+in_name_order_once() {
+  local session=check-$$-order-$1
+  write_note "$session" b second && write_note "$session" a first && as_user touch "$NOTES/$session/.hidden" || return 1
+  prints "$(context PostToolUse $'first\n\nsecond')" tell "$1" "$session" && prints '' tell "$1" "$session" &&
+    [[ $(ls -A "$NOTES/$session") == .hidden ]] || { ls -A "$NOTES/$session"; return 1; }
+}
+
+with_a_failed_call() {
+  local session=check-$$-failed
+  write_note "$session" a told || return 1
+  prints "$(context PostToolUseFailure told)" tell claude "$session" PostToolUseFailure &&
+    prints '' tell claude "$session"
+}
+
+at_most_8000_bytes() {
+  local session=check-$$-budget ones twos
+  ones=$(printf '1%.0s' {1..5000})
+  twos=$(printf '2%.0s' {1..5000})
+  write_note "$session" a "$ones" && write_note "$session" b "$twos" || return 1
+  prints "$(context PostToolUse "$ones")" tell claude "$session" &&
+    prints "$(context PostToolUse "$twos")" tell claude "$session" && prints '' tell claude "$session"
+}
+
+stop_blocks_once() {
+  local session=check-$$-stop-$1
+  write_note "$session" a told || return 1
+  prints "$(block told)" tell "$1" "$session" Stop && prints '' tell "$1" "$session" Stop
+}
+
+stop_waits() {
+  local session=check-$$-busy-$1 dir
+  dir=$NOTES/$session
+  as_user bash -c 'mkdir -p "$1" && echo 999999999 > "$1/.busy-dead" &&
+    { setsid bash -c "sleep 2; echo late > \"\$1/.late\"; mv \"\$1/.late\" \"\$1/late\"" _ "$1" > /dev/null 2>&1 < /dev/null &
+      echo $! > "$1/.busy-live"; }' _ "$dir" || return 1
+  prints "$(block late)" tell "$1" "$session" Stop && prints_nothing ls -A "$dir"
+}
+
+stop_finds_no_folder() {
+  local session=check-$$-gone dir
+  dir=$NOTES/$session
+  as_user bash -c 'mkdir -p "$1" && { setsid bash -c "sleep 1; rm -r \"\$1\"" _ "$1" > /dev/null 2>&1 < /dev/null &
+      echo $! > "$1/.busy-live"; }' _ "$dir" || return 1
+  prints '' tell claude "$session" Stop && [[ ! -e $dir ]] || { ls -A "$dir"; return 1; }
+}
+
+result_doesnt_wait() {
+  local start=$SECONDS
+  prints '' tell claude "$hold" && [[ $((SECONDS - start)) -lt 5 ]] || { echo "after $((SECONDS - start)) s"; return 1; }
+}
+
+stop_gave_up() {
+  local seconds output
+  read -r seconds output <"$tmp/hold"
+  [[ $seconds -ge 30 && $seconds -le 40 && $output == nothing && -e $NOTES/$hold/.busy-hold ]] ||
+    { cat "$tmp/hold"; ls -A "$NOTES/$hold"; return 1; }
+}
+
+sleep_5_not_1() {
+  local session=check-$$-sleep-$1
+  prints '' tell "$1" "$session" PostToolUse 'sleep 1' call_1 &&
+    prints "$(context PostToolUse "$SLEEP_NOTE")" tell "$1" "$session" PostToolUse 'sleep 5' call_2
+}
+
+sleep_in_a_loop() {
+  prints "$(context PostToolUse "$SLEEP_NOTE")" tell "$1" "check-$$-sleep-$1" PostToolUse \
+    'until curl -s 127.0.0.1:3000; do sleep 0.5; done' call_3
+}
+
+sleep_3_per_session() {
+  local session=check-$$-sleep-$1
+  prints "$(context PostToolUse "$SLEEP_NOTE")" tell "$1" "$session" PostToolUse 'pnpm dev & sleep 30 && curl 127.0.0.1:3000' call_4 &&
+    prints '' tell "$1" "$session" PostToolUse 'sleep 60' call_5
+}
+
+sleep_once_per_call() {
+  local session=check-$$-sleep-failed
+  prints "$(context PostToolUseFailure "$SLEEP_NOTE")" tell claude "$session" PostToolUseFailure 'sleep 6; exit 2' call_1 &&
+    prints '' tell claude "$session" PostToolUse 'sleep 6; exit 2' call_1
+}
+
+COST_DRIVER='
+import os, socket, statistics, subprocess, sys, time
+shell, command, stdin, path = sys.argv[1:5]
+env = dict(os.environ, **dict(pair.split("=", 1) for pair in sys.argv[5:]))
+with open(path, "rb") as file:
+    payload = file.read()
+times, exits, outputs = [], set(), 0
+for run in range(101):
+    start = time.perf_counter()
+    if stdin == "socket":
+        ours, theirs = socket.socketpair()
+        process = subprocess.Popen([shell, "-c", command], stdin=theirs, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, env=env)
+        theirs.close()
+        ours.sendall(payload)
+        ours.shutdown(socket.SHUT_WR)
+        output = process.stdout.read()
+        status = process.wait()
+        ours.close()
+    else:
+        result = subprocess.run([shell, "-c", command], input=payload, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=env)
+        status, output = result.returncode, result.stdout
+    if run:
+        times.append(time.perf_counter() - start)
+    exits.add(status)
+    outputs += bool(output)
+print(round(statistics.median(times) * 1e6), round(max(times) * 1e6), ",".join(map(str, sorted(exits))), outputs)
+'
+
+cost() {
+  as_user python3 -I -c "$COST_DRIVER" "$@"
+}
+
+ms() {
+  awk -v us="$1" 'BEGIN { printf "%.1f", us / 1000 }'
+}
+
+under_20_ms() {
+  [[ $2 == "$3" && $1 -lt 20000 ]] || { echo "exit codes and runs with output: $2, wanted: $3"; return 1; }
+}
+
+in_user_manager true
+
+assert_match "tell and tell.py are installed" $'^755 0:0\n644 0:0$' stat -c '%a %u:%g' "$TELL" "$TELL.py"
+assert "the hook fragment is installed" cmp "$MODULE_DIR/hooks.json" "/etc/tourikos/hooks.d/$MODULE.json"
+assert "both box-wide hook files are what the fragments give, joined in file-name order" built_from_fragments
+
+hold=check-$$-hold
+as_user bash -c 'mkdir -p "$1" && { setsid sleep 45 > /dev/null 2>&1 < /dev/null & echo $! > "$1/.busy-hold"; }' \
+  _ "$NOTES/$hold"
+background+=("$(cat "$NOTES/$hold/.busy-hold")")
+{
+  start=$SECONDS
+  output=$(tell claude "$hold" Stop 2>&1) || true
+  echo "$((SECONDS - start)) ${output:-nothing}"
+} >"$tmp/hold" &
+hold_job=$!
+
+for harness in claude codex; do
+  assert "with nothing to tell, tell prints nothing, exits 0, and makes no folder [$harness]" quiet "$harness"
+done
+assert "tell prints nothing and exits 0 [not JSON]" quiet_on <<<'not JSON'
+assert "tell prints nothing and exits 0 [no input]" quiet_on </dev/null
+for harness in claude codex; do
+  assert "a tool result carries the notes in name order, joined by a blank line, and only once [$harness]" \
+    in_name_order_once "$harness"
+done
+assert "a failed call's result carries the notes too [claude]" with_a_failed_call
+assert "one delivery holds at most 8,000 bytes of notes, and the next one the rest" at_most_8000_bytes
+for harness in claude codex; do
+  assert "at Stop, the notes come back as the reason of a block, and only once [$harness]" stop_blocks_once "$harness"
+  assert "at Stop, tell waits for a busy marker's process, sends the note it wrote, and deletes dead markers [$harness]" \
+    stop_waits "$harness"
+done
+assert "at Stop, tell prints nothing and exits 0 when the busy marker's process removes the marker and the folder" \
+  stop_finds_no_folder
+assert "a tool result doesn't wait for a busy marker" result_doesnt_wait
+for harness in claude codex; do
+  assert "a command with sleep 5 gets the sleep note, and one with sleep 1 doesn't [$harness]" sleep_5_not_1 "$harness"
+  assert "a loop with sleep gets the sleep note [$harness]" sleep_in_a_loop "$harness"
+  assert "a session gets the sleep note at most 3 times [$harness]" sleep_3_per_session "$harness"
+done
+assert "a failed call's two events give one sleep note [claude]" sleep_once_per_call
+
+read -r claude_tell claude_max claude_exits claude_outputs < <(cost sh "$TELL claude" socket "$MODULE_DIR/input-claude.json")
+read -r codex_tell codex_max codex_exits codex_outputs < <(cost bash "$TELL codex" pipe "$MODULE_DIR/input-codex.json")
+assert "the hook on a shell call with nothing to tell costs under 20 ms [claude] (tell $(ms "$claude_tell") ms, median of 100 runs on recorded input; max $(ms "$claude_max") ms)" \
+  under_20_ms "$claude_tell" "$claude_exits $claude_outputs" '0 0'
+if [[ -x $LIB/world/codex-hook ]]; then
+  read -r codex_hook hook_max hook_exits hook_outputs < <(cost bash "$LIB/world/codex-hook" pipe \
+    "$BOX_DIR/modules/80-worlds/input-codex.json" TOURIKOS_WORLD_PER_THREAD=1)
+else
+  note "80-worlds is not installed, so Codex runs no codex-hook"
+  codex_hook=0 hook_max=0 hook_exits=0 hook_outputs=101
+fi
+assert "the hooks on a shell call with nothing to tell cost under 20 ms [codex] (codex-hook $(ms "$codex_hook") ms + tell $(ms "$codex_tell") ms = $(ms $((codex_hook + codex_tell))) ms, medians of 100 runs on recorded input; max $(ms "$hook_max") and $(ms "$codex_max") ms)" \
+  under_20_ms $((codex_hook + codex_tell)) "$codex_exits $codex_outputs $hook_exits $hook_outputs" '0 0 0 101'
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for_file() {
+  for _ in {1..300}; do
+    if [[ -s $1 ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+start_stub() {
+  python3 -I "$BOX_DIR/stub/$1.py" "$tmp/stub-$1.log" "$tmp/turns.json" >"$tmp/stub-$1.port" 2>/dev/null &
+  background+=($!)
+  wait_for_file "$tmp/stub-$1.port" || die "the $1 stub didn't start"
+}
+
+t3() {
+  as_user env T3CODE_HOME="$tmp/t3" timeout 180 "$bin/t3" "$1" "$2" --base-dir "$tmp/t3" "${@:3}"
+}
+
+agent_slices() {
+  user_systemctl list-units --plain --no-legend 'app-t3code-agents-*.slice' | awk '{ print $1 }' | sort
+}
+
+declare -A thread
+run_thread() {
+  local harness=$1 provider=$2 model=$3 repo=$tmp/$1-repo
+  as_user bash -c 'mkdir "$1" && cd "$1" && git init -q -b main && git config user.name check &&
+    git config user.email check@tourikos && git commit -q --allow-empty -m base' _ "$repo"
+  t3 project add "$repo" >/dev/null
+  thread[$harness]=$(t3 thread start --provider "$provider" --model "$model" --wait --json "$repo" go 2>&1) || true
+}
+
+completed() {
+  [[ ${thread[$1]} == *'"status":"completed"'* ]] || { echo "${thread[$1]}"; return 1; }
+}
+
+told() {
+  local kind=anthropic call=toolu_stub_
+  if [[ $1 == codex ]]; then kind=openai call=call_; fi
+  python3 -I -c '
+import json, re, sys
+log, call, text, after, before, times = sys.argv[1:]
+conversations = [""]
+try:
+    with open(log, encoding="utf-8") as file:
+        for line in file:
+            body = json.loads(line).get("body") or {}
+            conversations.append(json.dumps(body.get("messages") or body.get("input") or [], ensure_ascii=False))
+except FileNotFoundError:
+    pass
+conversation = max(conversations, key=len)
+start, end = conversation.find(f"\"{call}{after}\""), conversation.find(f"\"{call}{before}\"")
+places = [match.start() for match in re.finditer(re.escape(text), conversation)]
+if start < 0 or end < 0:
+    sys.exit(f"the last request holds no call {after} or no call {before}; it ends with:\n{conversation[-1500:]}")
+if not places or any(place < start or place > end for place in places) or times not in ("any", str(len(places))):
+    sys.exit(f"{text!r} is in the last request {len(places)} times, {sum(start < place < end for place in places)} "
+             f"of them between calls {after} and {before}, which hold:\n{conversation[start:end][:1500]}")
+' "$tmp/stub-$kind.log" "$call" "${@:2}"
+}
+
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  worlds=no
+  if [[ -x $LIB/world/enter ]]; then worlds=yes; fi
+  as_user tee "$tmp/note" >/dev/null <<'SH'
+#!/bin/bash
+dir=/run/user/$UID/tourikos/notes/${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:?no session id in the environment}}
+mkdir -p "$dir"
+echo "$dir" >> "${0%/*}/sessions"
+write='sleep "$3"; echo "TOLD-$2" > "$1/.$2"; mv "$1/.$2" "$1/$2"'
+if [[ -z ${2:-} ]]; then
+  bash -c "$write" _ "$dir" "$1" 0
+else
+  setsid bash -c "$write" _ "$dir" "$1" "$2" > /dev/null 2>&1 < /dev/null &
+  echo $! > "$dir/.busy-late"
+fi
+SH
+  chmod 755 "$tmp/note"
+  python3 -I -c '
+import json, sys
+note = sys.argv[1]
+json.dump([[f"{note} alpha", "echo plain", f"{note} beta; exit 3", "sleep 1", "sleep 5", f"{note} gamma 2"],
+           ["echo after-stop"]], sys.stdout)
+' "$tmp/note" >"$tmp/turns.json"
+  as_user mkdir "$tmp/t3" "$tmp/t3/userdata"
+  start_stub anthropic
+  start_stub openai
+  python3 -I -c '
+import json, sys
+path, worlds, anthropic, openai = sys.argv[1:]
+host = "host.docker.internal" if worlds == "yes" else "127.0.0.1"
+claude = {"driver": "claudeAgent", "environment": [
+    {"name": "ANTHROPIC_BASE_URL", "value": f"http://{host}:{anthropic}"},
+    {"name": "ANTHROPIC_API_KEY", "value": "tourikos-check"},
+    {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
+    {"name": "DISABLE_AUTOUPDATER", "value": "1"}]}
+codex = {"driver": "codex", "config": {"launchArgs": (
+    "-c model_provider=stub -c model_providers.stub.name=stub "
+    f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")}}
+if worlds == "yes":
+    claude["config"] = {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}
+    codex["environment"] = [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}]
+json.dump({"providerInstances": {"claudeAgent": claude, "codex": codex}}, open(path, "w"), indent=2)
+' "$tmp/t3/userdata/settings.json" "$worlds" "$(head -n 1 "$tmp/stub-anthropic.port")" "$(head -n 1 "$tmp/stub-openai.port")"
+  chown "$TOURIKOS_USER:" "$tmp/t3/userdata/settings.json"
+  t3_unit=tourikos-check-$MODULE-t3-$$.service
+  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+    --working-directory="$tmp" --setenv=T3CODE_HOME="$tmp/t3" \
+    --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    "$bin/t3" serve --base-dir "$tmp/t3" --port "$(free_port)" --host 127.0.0.1 --no-browser
+  wait_for_file "$tmp/t3/userdata/server-runtime.json" || die "T3 didn't write its server-runtime.json"
+  slices_before=$(agent_slices)
+  run_thread claude claudeAgent claude-haiku-5-5
+  run_thread codex codex tourikos-stub
+  mapfile -t t3_slices < <(comm -13 <(echo "$slices_before") <(agent_slices))
+
+  for harness in claude codex; do
+    assert "a turn through T3 whose commands write notes completes [$harness]" completed "$harness"
+    assert "a note reaches the model with the result of the call that wrote it, and only once [$harness]" \
+      told "$harness" TOLD-alpha 1_1 1_2 1
+    assert "a note written by a call that failed reaches the model with its result, and only once [$harness]" \
+      told "$harness" TOLD-beta 1_3 1_4 1
+    assert "sleep 5 gets the sleep note in its result, and sleep 1 gets none [$harness]" \
+      told "$harness" "${SLEEP_NOTE%%.*}" 1_5 1_6 1
+    assert "a note written 2 s after the last call comes back through Stop, and the turn goes on [$harness]" \
+      told "$harness" TOLD-gamma 1_6 2_1 any
+  done
+else
+  skip "notes and the sleep note in turns through T3" "needs 21-harnesses and 22-t3"
+fi
+
+wait "$hold_job" || true
+assert "at Stop, tell stops waiting for a live busy marker after 30 s, sends nothing, and keeps the marker" stop_gave_up
+
+finish

@@ -1,0 +1,125 @@
+#!/bin/bash
+# not $(cat): its fork costs milliseconds. Not $(< /dev/stdin): Claude Code's stdin is a socket.
+read -r -N 16777216 input
+harness=$1
+event='"hook_event_name":"(PreToolUse|PostToolUse)"'
+session='"session_id":"([A-Za-z0-9_-]+)"'
+[[ $input =~ $event ]] || exit 0
+event=${BASH_REMATCH[1]}
+[[ $input =~ $session ]] || exit 0
+session=${BASH_REMATCH[1]}
+
+paths=()
+covered=
+if [[ $harness == codex ]]; then
+  header='\*\*\* (Add File|Update File|Delete File|Move to): ([^"\\]+)(\\n)?(.*)'
+  rest=$input
+  while [[ $rest =~ $header ]]; do
+    paths+=("${BASH_REMATCH[2]}")
+    rest=${BASH_REMATCH[4]}
+    if [[ -z ${BASH_REMATCH[3]} ]]; then covered=unknown; fi
+  done
+else
+  path='"(file_path|notebook_path)":"(([^"\\]|\\.)*)"'
+  if [[ $input =~ $path ]]; then paths=("${BASH_REMATCH[2]}"); fi
+  if [[ ${paths[0]} == *\\* ]]; then covered=unknown; fi
+fi
+[[ ${#paths[@]} -gt 0 ]] || exit 0
+for index in "${!paths[@]}"; do
+  if [[ ${paths[index]} != /* ]]; then paths[index]=$PWD/${paths[index]}; fi
+  # a path with . or .. steps matches no glob as text: checks.py normalizes it and decides
+  if [[ ${paths[index]} == */../* || ${paths[index]} == */./* ]]; then covered=unknown; fi
+done
+
+top=
+dir=${paths[0]%/*}
+while [[ -n $dir ]]; do
+  if [[ -d $dir/.git ]]; then
+    top=$dir gitdir=$dir/.git common=$dir/.git
+    break
+  fi
+  if [[ -f $dir/.git ]]; then
+    read -r _ gitdir < "$dir/.git"
+    if [[ $gitdir != /* ]]; then gitdir=$dir/$gitdir; fi
+    common=$gitdir
+    if [[ -r $gitdir/commondir ]]; then
+      read -r common < "$gitdir/commondir"
+      if [[ $common != /* ]]; then common=$gitdir/$common; fi
+    fi
+    top=$dir
+    break
+  fi
+  dir=${dir%/*}
+done
+
+if [[ -n $top ]]; then
+  state=$gitdir/tourikos/check
+  profile=$common/tourikos/profile.toml
+  if [[ ! -e $profile || ! -e $state/globs || $profile -nt $state/globs ]]; then
+    covered=unknown
+  elif [[ -z $covered ]]; then
+    mapfile -t globs < "$state/globs"
+    for path in "${paths[@]}"; do
+      [[ $path == "$top"/* ]] || continue
+      for glob in "${globs[@]}"; do
+        # unquoted: the glob is a pattern, and its * crosses folders, as in the profile
+        if [[ ${path#"$top"/} == $glob ]]; then
+          covered=yes
+          break 2
+        fi
+      done
+    done
+  fi
+fi
+
+if [[ $event == PreToolUse ]]; then
+  [[ -n $top && -n $covered && -r $state/id ]] || exit 0
+  read -r id < "$state/id"
+  exec 9>> "$state/lock"
+  flock 9
+  epoch=0 flying= recipient=
+  if [[ -r $state/edit ]]; then read -r epoch flying recipient < "$state/edit"; fi
+  [[ $epoch =~ ^[0-9]+$ ]] || epoch=0
+  # the next result still goes to the session of the last edit that changed something
+  [[ $recipient =~ ^[A-Za-z0-9_-]+$ ]] || recipient=$session
+  # a session has one edit in flight at most: an edit of it that got no PostToolUse is over
+  others=
+  if [[ $flying =~ ^[A-Za-z0-9_,.@-]+$ ]]; then
+    IFS=, read -ra entries <<< "$flying"
+    for entry in "${entries[@]}"; do
+      if [[ $entry == *@* && $entry != "$session"@* ]]; then others+=$entry,; fi
+    done
+  fi
+  printf '%s %s %s\n' "$((epoch + 1))" "$others$session@${EPOCHREALTIME/,/.}" "$recipient" > "$state/edit"
+  held=
+  for note in "/run/user/$UID/tourikos/notes"/*/"check-$id"; do
+    [[ -e $note ]] || continue
+    mv -f "$note" "${note%/*}/.held-check-$id"
+    held=yes
+  done
+  exec 9>&-
+  if [[ -n $held ]]; then
+    setsid -f /usr/bin/python3 -I /usr/local/lib/tourikos/checks.py run "$top" < /dev/null > /dev/null 2>&1
+  fi
+  exit 0
+fi
+
+if [[ -z $covered ]]; then
+  for path in "${paths[@]}"; do
+    name=${path##*/}
+    case ${name,,} in
+      *.json | *.yaml | *.yml | *.toml | *.xml | *.svg | *.xsd | *.xsl | *.py | *.sh | *.bash | *.js | *.jsx | *.mjs | \
+        *.cjs | *.ts | *.tsx | *.mts | *.cts)
+        covered=syntax
+        ;;
+      *.*) ;;
+      *)
+        first=
+        if [[ -f $path ]]; then read -r -n 2 first < "$path"; fi
+        if [[ $first == '#!' ]]; then covered=syntax; fi
+        ;;
+    esac
+  done
+  [[ -n $covered ]] || exit 0
+fi
+exec /usr/bin/python3 -I /usr/local/lib/tourikos/checks.py edit "$harness" <<< "$input"

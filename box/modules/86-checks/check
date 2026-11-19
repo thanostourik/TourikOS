@@ -1,0 +1,1430 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+HOOK=$LIB/hooks/check-edit
+TELL=$LIB/hooks/tell
+NOTES=/run/user/$TOURIKOS_UID/tourikos/notes
+RIG_REPOS=(site desktop-app next-web spring-api monorepo)
+SYNTAX_TYPES=(json yaml toml xml py sh js ts tsx)
+TYPE_ERROR="TS2322: Type 'string' is not assignable to type 'number'."
+STRING_ERROR="TS2322: Type 'number' is not assignable to type 'string'."
+LATE="first ran after your edits, so it can't tell what they broke in other files. It found"
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+cd "$tmp"
+
+background=()
+t3_unit=
+t3_slices=()
+cleanup() {
+  local pid dir
+  for pid in "${background[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  pkill -u "$TOURIKOS_USER" -f "checks.py run $tmp/" 2>/dev/null || true
+  for pid in $(servers "$tmp" | cut -d' ' -f1); do
+    kill "$pid" 2>/dev/null || true
+  done
+  for dir in "$NOTES/check-$$-"*; do
+    if [[ -d $dir ]]; then rm -rf "$dir"; fi
+  done
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+as_user tee "$tmp/hook.py" >/dev/null <<'PY'
+import json
+import statistics
+import subprocess
+import sys
+import time
+
+HOOK = "/usr/local/lib/tourikos/hooks/check-edit"
+
+
+def payload(harness, event, session, path, failed=""):
+    data = {"session_id": session, "cwd": "/", "hook_event_name": event, "tool_use_id": "call_1"}
+    if harness == "claude":
+        data.update(tool_name="Edit", tool_input={"file_path": path, "old_string": "a", "new_string": "b"})
+        if event == "PostToolUse":
+            data["tool_response"] = "Error: String to replace not found in file." if failed else {"filePath": path}
+    else:
+        patch = f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch\n"
+        data.update(tool_name="apply_patch", tool_input={"command": patch})
+        if event == "PostToolUse":
+            data["tool_response"] = "Exit code: 0\nOutput:\nSuccess. Updated the following files:\nM x\n"
+    return json.dumps(data, separators=(",", ":")).encode()
+
+
+def run(harness, event, session, path, failed=""):
+    shell = "bash" if harness == "codex" else "sh"
+    return subprocess.run([shell, "-c", f"{HOOK} {harness}"], input=payload(harness, event, session, path, failed),
+                          capture_output=True)
+
+
+if sys.argv[1] == "run":
+    started = time.perf_counter()
+    done = run(*sys.argv[2:])
+    seconds = time.perf_counter() - started
+    text = json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout.strip() else ""
+    print(f"exit {done.returncode} in {seconds:.2f} s")
+    print(text + done.stderr.decode())
+else:
+    harness, event, runs = sys.argv[2:5]
+    for path in sys.argv[5:]:
+        times, outputs = [], 0
+        for _ in range(int(runs) + 1):
+            started = time.perf_counter()
+            done = run(harness, event, "check-timing", path)
+            times.append(time.perf_counter() - started)
+            outputs += bool(done.stdout.strip() or done.returncode)
+        print(f"{statistics.median(times[1:]) * 1000:.1f} {max(times[1:]) * 1000:.1f} {outputs}")
+PY
+
+# as the box user with the user manager's PATH, and not inside a unit: the runner outlives the hook
+user_path=$(in_user_manager printenv PATH)
+box() {
+  as_user env PATH="$user_path" "$@"
+}
+
+hook() {
+  box python3 -I "$tmp/hook.py" run "$@"
+}
+
+ugit() {
+  as_user git -C "$@"
+}
+
+state_of() {
+  echo "$(ugit "$1" rev-parse --absolute-git-dir)/tourikos/check"
+}
+
+runner_idle() {
+  as_user flock -n "$(state_of "$1")/runner.lock" true
+}
+
+wait_for_runner() {
+  local repo=$1 seconds=${2:-60}
+  for ((i = 0; i < seconds * 10; i++)); do
+    if [[ -e $(state_of "$repo")/runner.lock ]] && runner_idle "$repo"; then return 0; fi
+    sleep 0.1
+  done
+  echo "the runner of $repo still runs after $seconds s"
+  return 1
+}
+
+wait_for_note() {
+  local session=$1
+  for _ in {1..80}; do
+    if compgen -G "$NOTES/$session/check-*" >/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  echo "no note for $session within 8 s:"
+  ls -A "$NOTES/$session" 2>&1
+  return 1
+}
+
+no_note() {
+  ! compgen -G "$NOTES/$1/check-*" >/dev/null || { cat "$NOTES/$1"/check-*; return 1; }
+}
+
+tell() {
+  python3 -I -c '
+import json, sys
+print(json.dumps({"session_id": sys.argv[1], "cwd": "/", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                  "tool_input": {"command": "echo plain"}, "tool_response": "plain\n", "tool_use_id": "call_2"},
+                 separators=(",", ":")))
+' "$1" | as_user sh -c "$TELL claude" | python3 -I -c '
+import json, sys
+text = sys.stdin.read()
+print(json.loads(text)["hookSpecificOutput"]["additionalContext"] if text.strip() else "")
+'
+}
+
+# check <folder> <exit code> <output> [name...]: tourikos-check there exits and prints exactly that
+check() {
+  local output status=0
+  output=$(box env -C "$1" tourikos-check "${@:4}" 2>&1) || status=$?
+  [[ $status == "$2" && $output == "$3" ]] ||
+    { printf 'exit %s, printed:\n%s\nwanted exit %s:\n%s\n' "$status" "$output" "$2" "$3"; return 1; }
+}
+
+exits() {
+  local wanted=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [[ $status == "$wanted" ]] || { echo "exit $status, wanted $wanted"; return 1; }
+}
+
+# servers <folder>: the pid and folder of each tourikos-tsc server that runs in the folder or below it
+servers() {
+  local pid folder
+  for pid in $(pgrep -u "$TOURIKOS_USER" -f 'tourikos/tsc\.js --serve' || true); do
+    folder=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+    folder=${folder% (deleted)}
+    if [[ $folder == "$1" || $folder == "$1/"* ]]; then echo "$pid $folder"; fi
+  done
+}
+
+server_log() {
+  echo "$(tr '\0' '\n' <"/proc/$1/cmdline" | sed -n '/^--serve$/{n;p;}').log"
+}
+
+rss_mb() {
+  local pid
+  for pid in "$@"; do
+    grep '^VmRSS:' "/proc/$pid/status"
+  done | awk '{ sum += $2 } END { printf "%d", sum / 1024 }'
+}
+
+seconds() {
+  local start=$EPOCHREALTIME
+  "$@" >/dev/null 2>&1 || true
+  awk -v start="$start" -v end="$EPOCHREALTIME" 'BEGIN { printf "%.2f", end - start }'
+}
+
+assert_match "the hook, the helpers, and the three commands are installed" \
+  $'^755 0:0\n644 0:0\n644 0:0\n644 0:0\n755 0:0\n755 0:0\n755 0:0$' stat -c '%a %u:%g' "$HOOK" "$LIB/checks.py" \
+  "$LIB/syntax.js" "$LIB/tsc.js" /usr/local/bin/tourikos-check /usr/local/bin/tourikos-profile /usr/local/bin/tourikos-tsc
+assert "the hook fragment is installed" cmp "$MODULE_DIR/hooks.json" "/etc/tourikos/hooks.d/$MODULE.json"
+assert "both box-wide hook files hold the fragment's hooks" python3 -I -c '
+import json, sys, tomllib
+built = {"claude": json.load(open("/etc/claude-code/managed-settings.json"))["hooks"],
+         "codex": tomllib.load(open("/etc/codex/config.toml", "rb"))["hooks"]}
+missing = [f"{harness} {event}" for harness, events in json.load(open(sys.argv[1])).items()
+           for event, groups in events.items() for group in groups if group not in built[harness].get(event, [])]
+sys.exit(", ".join(missing) or 0)
+' "$MODULE_DIR/hooks.json"
+
+outside=$tmp/outside
+as_user mkdir "$outside"
+assert "tourikos-check outside a git worktree exits 2" exits 2 box env -C "$outside" tourikos-check
+as_user bash -c 'mkdir "$1" && cd "$1" && git init -q -b main && git config user.name check &&
+  git config user.email check@tourikos && echo text > README.md && git add -A && git commit -qm base' _ "$tmp/empty"
+assert "tourikos-check in a repo where detection finds no check exits 2" exits 2 box env -C "$tmp/empty" tourikos-check
+assert_match "tourikos-profile prints the profile's path and content" \
+  "^$tmp/empty/\\.git/tourikos/profile\\.toml"$'\n\n# The TourikOS profile.*\\[install\\]\ncommands = \\[\\]$' \
+  box env -C "$tmp/empty" tourikos-profile
+as_user bash -c 'cd "$1" && mkdir -p packages/app/test/fixture &&
+  echo "{\"workspaces\": [\"packages/*\"], \"scripts\": {\"dev\": \"vite --host --port=4100\"}}" > package.json &&
+  echo "{\"scripts\": {\"test\": \"node test.js\"}}" | tee packages/app/package.json > packages/app/test/fixture/package.json &&
+  git add -A' _ "$tmp/empty"
+assert_match "detection takes vite with an option as a dev server, and reads its port from --port=" \
+  $'\\[run\\.web\\]\ncommand = "npm run dev"\nready = "port 4100"$' box env -C "$tmp/empty" tourikos-profile init --force
+detected_checks() {
+  box env -C "$tmp/empty" tourikos-profile | grep -o '^\[checks\.[^]]*\]' | paste -sd ' '
+}
+assert_match "a workspace pattern's * stays inside one folder name: packages/* takes packages/app, and not a package.json deeper in it" \
+  '^\[checks\.test-app\]$' detected_checks
+as_user bash -c 'mkdir "$1" && cd "$1" && git init -q -b main && echo "{\"scripts\": {\"typecheck\": \"tsc -b\"}}" > package.json &&
+  git add -A' _ "$tmp/build"
+assert_match "detection keeps plain tsc for a script that builds project references, tsc -b" \
+  $'\\[checks\\.typecheck\\]\ncommand = "tsc -b --pretty false"\n' box env -C "$tmp/build" tourikos-profile init
+printf '\n[checks.%s]\ncommand = "%s"\n' missing no-such-tool killed "sh -c 'kill -9 \$\$'; exit \$?" |
+  as_user tee -a "$tmp/empty/.git/tourikos/profile.toml" >/dev/null
+never_old() {
+  local output status
+  for _ in 1 2; do
+    status=0
+    output=$(box env -C "$tmp/empty" tourikos-check "$1" 2>&1) || status=$?
+    [[ $status == 1 && $output == "1 new error in $1:"$'\n'"  exit $2, and no error line was recognized"$'\n'* ]] ||
+      { echo "exit $status, printed: $output"; return 1; }
+  done
+}
+assert "a check that can't start gets no baseline: every run reports it as new, and exits 1" never_old missing 127
+assert "a check that a signal killed gets no baseline either" never_old killed 137
+printf '\n[checks.lint]\ncommand = "true"\nfiles = "*.ts"\n' | as_user tee -a "$tmp/empty/.git/tourikos/profile.toml" >/dev/null
+assert "a check whose files is no list of strings is a profile error that names the check" check "$tmp/empty" 2 \
+  "tourikos-check: $tmp/empty/.git/tourikos/profile.toml is not a profile: TypeError('checks.lint: command, dir, and kind are strings, files is a list of strings, and after_edit is true or false')"
+as_user bash -c 'mkdir "$1" && cd "$1" && git init -q -b main && git config user.name check &&
+  git config user.email check@tourikos && printf "packages:\n  - apps/*\n" > pnpm-workspace.yaml && git add -A &&
+  git commit -qm base && printf "packages:\n  - apps/*\n bad: x\n" > pnpm-workspace.yaml' _ "$tmp/pnpm"
+assert_match "the edit that breaks pnpm-workspace.yaml in a repo without a profile gets its syntax error, and is told that detection waits" \
+  $'^exit 0 in [0-9.]+ s\ntourikos-check: detection wrote no profile yet, because it can\'t read pnpm-workspace\\.yaml: .*\nSyntax error in '"$tmp/pnpm/pnpm-workspace.yaml: " \
+  hook claude PostToolUse "check-$$-pnpm" "$tmp/pnpm/pnpm-workspace.yaml"
+profile_after_repair() {
+  [[ ! -e $tmp/pnpm/.git/tourikos/profile.toml ]] || { echo "a profile was written from the broken file"; return 1; }
+  printf 'packages:\n  - apps/*\n' | as_user tee "$tmp/pnpm/pnpm-workspace.yaml" >/dev/null
+  hook claude PostToolUse "check-$$-pnpm" "$tmp/pnpm/pnpm-workspace.yaml" >/dev/null
+  [[ -e $tmp/pnpm/.git/tourikos/profile.toml ]]
+}
+assert "no profile is written from the broken file, and the edit that repairs it gets detection again" profile_after_repair
+
+# the fixture's tsc is the box's: linked into node_modules, which .worktreeinclude copies into worktrees
+ts=$tmp/ts
+as_user bash -c '
+set -e
+mkdir -p "$1/src" "$1/node_modules/.bin" && cd "$1"
+git init -q -b main && git config user.name check && git config user.email check@tourikos
+ln -s /opt/node-packages/node_modules/typescript node_modules/typescript
+ln -s ../typescript/bin/tsc node_modules/.bin/tsc
+echo node_modules/ > .gitignore
+echo node_modules/ > .worktreeinclude
+echo "{\"name\": \"fixture\", \"private\": true, \"scripts\": {\"typecheck\": \"tsc --noEmit\", \"dev\": \"next dev -p 4000\"}, \"devDependencies\": {\"typescript\": \"6.0.3\"}}" > package.json
+echo "{\"compilerOptions\": {\"strict\": true, \"target\": \"es2022\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": []}, \"include\": [\"src\"]}" > tsconfig.json
+echo "export const one: number = 1;" > src/a.ts
+printf "%s\n" "import { one } from \"./a\";" "export const two: number = one;" > src/b.ts
+printf "%s\n" "export const seeded: number = \"seeded\";" "export const again: string = 2;" > src/old.ts
+git add -A && git commit -qm fixture' _ "$ts"
+
+new_worktree() {
+  in_user_manager env -C "$ts" git worktree add -q "$1" -b "$2" 2>&1
+}
+
+baseline_holds() {
+  python3 -I -c '
+import json, sys
+found = json.load(open(sys.argv[1]))
+wanted = dict(pair.split("=") for pair in sys.argv[2:])
+got = {name: str(sum(entry["findings"].values())) for name, entry in found.items()}
+sys.exit(0 if got == wanted else f"the baseline holds {got}, wanted {wanted}")
+' "$(state_of "$1")/baseline.json" "${@:2}"
+}
+
+wt=$tmp/ts-wt
+new_worktree "$wt" first >/dev/null || true
+assert "a new worktree's baseline is taken without anyone asking" wait_for_runner "$wt"
+assert "it holds the two errors seeded before the worktree was made, from a profile that detection wrote" \
+  baseline_holds "$wt" typecheck=2
+baseline_server=$(servers "$wt" | cut -d' ' -f1)
+one_server() {
+  [[ $(servers "$1" | wc -l) == 1 ]] || { echo "servers in $1:"; servers "$1"; return 1; }
+}
+assert "the baseline left one warm tourikos-tsc server in the new worktree" one_server "$wt"
+assert_match "detection wrote the typecheck as tourikos-tsc with the state folder's build info, and the dev server's port" \
+  $'\\[checks\\.typecheck\\]\ncommand = "tourikos-tsc --noEmit --incremental --tsBuildInfoFile \\{state\\}/typecheck\\.tsbuildinfo --pretty false"\nfiles = \\["\\*\\.ts", "\\*\\.tsx"\\]\n\n\\[run\\.web\\]\ncommand = "npm run dev"\nready = "port 4000"$' \
+  box env -C "$ts" tourikos-profile
+init_again() {
+  exits 1 box env -C "$ts" tourikos-profile init && box env -C "$ts" tourikos-profile init --force >/dev/null
+}
+assert "tourikos-profile init refuses to overwrite a profile, and --force writes it again" init_again
+assert "tourikos-check in the new worktree: no new errors, 2 old ones, exit 0" check "$wt" 0 \
+  $'typecheck: no new errors\n2 errors were there before you started.'
+assert "the checks leave git status clean" prints_nothing ugit "$wt" status --porcelain
+
+session=check-$$-ts
+echo 'export const one: number = "one";' | as_user tee "$wt/src/a.ts" >/dev/null
+hook claude PreToolUse "$session" "$wt/src/a.ts" >/dev/null
+checks_before=$(grep -c ' exit [0-9]* in ' "$(server_log "$baseline_server")" || true)
+assert_match "an edit that adds a type error gets exactly that error, as new, in the hook's answer" \
+  $'^exit 0 in [01]\\.[0-9]+ s\nChecks after your last edit \\(tourikos-check\\):\n1 new error in typecheck:\n  src/a\\.ts:1:14: TS2322: Type \'string\' is not assignable to type \'number\'\\.$' \
+  hook claude PostToolUse "$session" "$wt/src/a.ts"
+answered_by_baseline_server() {
+  local checks
+  checks=$(grep -c ' exit [0-9]* in ' "$(server_log "$baseline_server")")
+  [[ $(servers "$wt" | cut -d' ' -f1) == "$baseline_server" && $checks == $((checks_before + 1)) ]] ||
+    { echo "baseline server $baseline_server, now: $(servers "$wt"); checks $checks_before, then $checks"; return 1; }
+}
+assert "the baseline's server answered that edit's check: $(tail -n 1 "$(server_log "$baseline_server")" | cut -d' ' -f2-)" \
+  answered_by_baseline_server
+assert "tourikos-check names the new error and counts the seeded ones as old, exit 1" check "$wt" 1 \
+  $'1 new error in typecheck:\n  src/a.ts:1:14: '"$TYPE_ERROR"$'\n2 errors were there before you started.' typecheck
+echo 'export const one: number = 1;' | as_user tee "$wt/src/a.ts" >/dev/null
+assert_match "fixing it gives clean again" \
+  $'^exit 0 in [01]\\.[0-9]+ s\nChecks after your last edit \\(tourikos-check\\):\ntypecheck: clean again$' \
+  hook codex PostToolUse "$session" "$wt/src/a.ts"
+assert_match "an edit that changes nothing in the findings gets no answer" '^exit 0 in [01]\.[0-9]+ s$' \
+  hook claude PostToolUse "$session" "$wt/src/a.ts"
+echo 'export const more: number = "more";' | as_user tee -a "$wt/src/old.ts" >/dev/null
+assert_match "a second error with an old error's text in the same file is new, shown with both lines" \
+  $'\n1 new error in typecheck:\n  src/old\\.ts:1:14,3:14: TS2322: .* \\(2 now, 1 before you started\\)$' \
+  hook claude PostToolUse "$session" "$wt/src/old.ts"
+ugit "$wt" checkout -q -- src/old.ts
+
+echo 'export const one: string = 1;' | as_user tee "$ts/src/a.ts" >/dev/null
+assert "a first check after an edit names the error that the edit caused in an unchanged file: it lists that error and the seeded ones once, apart from the new error, as counted from now on as there before" \
+  check "$ts" 1 "typecheck $LATE 3 errors there, now counted as there before you started:"$'\n  src/b.ts:2:14: '"$TYPE_ERROR"$'\n  src/old.ts:1:14: '"$TYPE_ERROR"$'\n  src/old.ts:2:14: '"$STRING_ERROR"$'\n1 new error in typecheck:\n  src/a.ts:1:14: '"$STRING_ERROR"$'\n3 errors were there before you started.'
+assert "that list is saved in the worktree's state folder" \
+  test "$(grep -c '^  src/' "$(state_of "$ts")/typecheck.late")" = 3
+assert "the main worktree takes its baseline at the first check, without the findings of files that differ from HEAD" \
+  check "$ts" 1 $'1 new error in typecheck:\n  src/a.ts:1:14: '"$STRING_ERROR"$'\n3 errors were there before you started.'
+ugit "$ts" checkout -q -- src/a.ts
+new_command() {
+  sed -i 's/--pretty false/--pretty false --noErrorTruncation/' "$ts/.git/tourikos/profile.toml" &&
+    check "$ts" 0 $'typecheck: no new errors\n2 errors were there before you started.' &&
+    grep -q noErrorTruncation "$ts/.git/tourikos/check/baseline.json"
+}
+assert "a check whose command changed in the profile takes a new baseline" new_command
+
+warm=$tmp/warm
+as_user bash -c '
+set -e
+mkdir -p "$1/src" "$1/shared" "$1/linked/x" "$1/linked/y" "$1/node_modules/.bin" && cd "$1"
+ln -s /opt/node-packages/node_modules/typescript node_modules/typescript
+ln -s ../typescript/bin/tsc node_modules/.bin/tsc
+echo "{\"compilerOptions\": {\"strict\": true, \"target\": \"es2022\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": []}, \"include\": [\"src\"]}" > tsconfig.json
+echo "export const one: number = 1;" > src/a.ts
+printf "%s\n" "import { one } from \"./a\";" "import { shared } from \"../shared/c\";" "export const two: number = one + shared;" > src/b.ts
+echo "export const shared: number = 3;" > shared/c.ts' _ "$warm"
+WARM_ARGS=(--noEmit --incremental --pretty false --tsBuildInfoFile)
+
+in_warm() {
+  as_user env -C "$warm" PATH="$warm/node_modules/.bin:$user_path" "$@"
+}
+
+put() {
+  printf '%s\n' "$2" | as_user tee "$warm/$1" >/dev/null
+}
+
+# same_as_tsc <state>: tourikos-tsc prints what plain tsc prints there, and exits with its code, which it prints
+same_as_tsc() {
+  local warm_output plain_output warm_status=0 plain_status=0
+  warm_output=$(in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" 2>&1) || warm_status=$?
+  plain_output=$(in_warm tsc "${WARM_ARGS[@]}" "$warm/plain.tsbuildinfo" 2>&1) || plain_status=$?
+  [[ $warm_output == "$plain_output" && $warm_status == "$plain_status" ]] || {
+    printf '%s: tourikos-tsc exit %s:\n%s\nplain tsc exit %s:\n%s\n' "$1" "$warm_status" "$warm_output" \
+      "$plain_status" "$plain_output"
+    return 1
+  }
+  echo "$1 $warm_status"
+}
+
+warm_states() {
+  same_as_tsc clean &&
+    put src/a.ts 'export const one: number = "one";' && same_as_tsc "a type error" &&
+    put src/a.ts 'export const one: string = "one";' && same_as_tsc "an error in a file that wasn't edited" &&
+    put src/a.ts 'export const one: number = 1;' && put src/new.ts 'export const n: number = "n";' &&
+    same_as_tsc "a new file" &&
+    as_user rm "$warm/src/new.ts" "$warm/shared/c.ts" && same_as_tsc "a deleted file that another imports" &&
+    put shared/c.ts 'export const shared: number = 3;' && same_as_tsc "it restored" &&
+    as_user sed -i 's/"strict": true/"strict": true, "noUnusedLocals": true/' "$warm/tsconfig.json" &&
+    put src/a.ts $'export const one: number = 1;\nconst unused = 1;' && same_as_tsc "a changed tsconfig.json" &&
+    as_user sed -i 's/"strict": true/"strict": true, "moduleDetection": "force"/' "$warm/tsconfig.json" &&
+    put src/s1.ts 'const same = 1;' && put src/s2.ts 'const same = 2;' && same_as_tsc "two scripts read as modules" &&
+    as_user sed -i 's/, "moduleDetection": "force"//' "$warm/tsconfig.json" &&
+    # plain tsc with its build info keeps reading the two files as modules: the comparison is with a first run
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "an option that changes how files are parsed" &&
+    as_user rm "$warm/src/s1.ts" "$warm/src/s2.ts" &&
+    put package.json '{"imports": {"#x": "./src/x1.ts", "#y": "./src/x2.ts"}}' &&
+    put src/x1.ts 'export const value: number = 1;' && put src/x2.ts 'export const value: string = "s";' &&
+    put src/user.ts 'import { value as a } from "#x"; import { value as b } from "#y"; export const n: number = a; export const s: string = b;' &&
+    same_as_tsc "imports through package.json" &&
+    put package.json '{"imports": {"#x": "./src/x2.ts", "#y": "./src/x1.ts"}}' &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "two import targets swapped" &&
+    put src/package.json '{"imports": {"#x": "./x1.ts", "#y": "./x2.ts"}}' &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "a new package.json nearer to the files" &&
+    as_user rm "$warm/package.json" "$warm/src/package.json" "$warm/src/x1.ts" "$warm/src/x2.ts" &&
+    put linked/x/index.ts 'export const value: number = 1;' && put linked/y/index.ts 'export const value: string = "s";' &&
+    as_user ln -s ../linked/x "$warm/node_modules/x" && as_user ln -s ../linked/y "$warm/node_modules/y" &&
+    put src/user.ts 'import { value as a } from "x"; import { value as b } from "y"; export const n: number = a; export const s: string = b;' &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "imports through two linked folders" &&
+    as_user ln -sfn ../linked/y "$warm/node_modules/x" && as_user ln -sfn ../linked/x "$warm/node_modules/y" &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "the two links swapped" &&
+    as_user rm "$warm/node_modules/x" "$warm/node_modules/y" &&
+    as_user sed -i 's/"types": \[\]/"types": [], "resolveJsonModule": true/; s/"include": \["src"\]/"files": ["package.json"], "include": ["src"]/' "$warm/tsconfig.json" &&
+    put package.json '{"imports": {"#x": "./src/x1.ts", "#y": "./src/x2.ts"}}' &&
+    put src/x1.ts 'export const value: number = 1;' && put src/x2.ts 'export const value: string = "s";' &&
+    put src/user.ts 'import { value as a } from "#x"; import { value as b } from "#y"; export const n: number = a; export const s: string = b;' &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "a package.json that is a source file too" &&
+    put package.json '{"imports": {"#x": "./src/x2.ts", "#y": "./src/x1.ts"}}' &&
+    as_user rm "$warm/plain.tsbuildinfo" && same_as_tsc "its two import targets swapped" &&
+    as_user sed -i 's/, "resolveJsonModule": true//; s/"files": \["package.json"\], //' "$warm/tsconfig.json" &&
+    as_user rm "$warm/package.json" "$warm/src/x1.ts" "$warm/src/x2.ts" "$warm/src/user.ts"
+}
+assert_match "tourikos-tsc prints the same lines and exits with the same code as plain tsc, in every state" \
+  $'^clean 0\na type error [12]\nan error in a file that wasn\'t edited [12]\na new file [12]\na deleted file that another imports [12]\nit restored 0\na changed tsconfig\\.json [12]\ntwo scripts read as modules [12]\nan option that changes how files are parsed [12]\nimports through package\\.json [12]\ntwo import targets swapped [12]\na new package\\.json nearer to the files [12]\nimports through two linked folders [12]\nthe two links swapped [12]\na package\\.json that is a source file too [12]\nits two import targets swapped [12]$' \
+  warm_states
+
+warm_server=$(servers "$warm" | cut -d' ' -f1)
+one_server_answered() {
+  local log
+  log=$(server_log "$warm_server")
+  one_server "$warm" && [[ $(grep -c ' listens: ' "$log") == 1 && $(grep -c ' exit [0-9]* in ' "$log") == 16 ]] ||
+    { cat "$log"; return 1; }
+}
+assert "the first request started one server, and it answered all sixteen" one_server_answered
+
+# the states' last step changed tsconfig.json and removed files, so the request after it checks every file again
+in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" >/dev/null 2>&1 || true
+put src/a.ts 'export const one: number = 2;'
+warm_seconds=$(seconds in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo")
+server_ms=$(tail -n 1 "$(server_log "$warm_server")" | grep -o '[0-9]* ms' || true)
+plain_seconds=$(seconds in_warm tsc "${WARM_ARGS[@]}" "$warm/plain.tsbuildinfo")
+assert "a request after an edit takes less than plain tsc: $warm_seconds s, of which the server's check $server_ms; plain tsc $plain_seconds s" \
+  awk -v warm="$warm_seconds" -v plain="$plain_seconds" 'BEGIN { exit !(warm < plain) }'
+
+# checked_anew <edit...>: after the edit, the server's log says that the request checked every file
+checked_anew() {
+  "$@" && { in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" >/dev/null 2>&1 || true; } &&
+    tail -n 1 "$(server_log "$warm_server")" | grep -q ' exit [0-9]* in [0-9]* ms, every file checked, '
+}
+anew_only_after_another_answer() {
+  ! checked_anew put src/a.ts 'export const one: number = 3;' && ! checked_anew put src/more.ts 'export const more = 1;' &&
+    checked_anew as_user rm "$warm/shared/c.ts" && checked_anew put shared/c.ts 'export const shared: number = 3;' &&
+    ! checked_anew put shared/c.ts 'export const shared: number = 4;' || { tail -n 6 "$(server_log "$warm_server")"; return 1; }
+}
+assert "the server checks every file again only when the file system answers TypeScript differently: after a file that an import names is deleted or back, and not after an edit or a new file" \
+  anew_only_after_another_answer
+
+version_from_tsc() {
+  local output
+  put flags.rsp '--noEmit --pretty false'
+  output=$(in_warm tourikos-tsc --version 2>&1) &&
+    [[ $output == Version\ * && $output == "$(in_warm tsc --version)" &&
+      $(in_warm tourikos-tsc @flags.rsp 2>&1) == "$(in_warm tsc @flags.rsp 2>&1)" &&
+      $(servers "$warm") == "$warm_server $warm" ]] ||
+    { echo "printed: $output; servers: $(servers "$warm")"; return 1; }
+}
+assert "arguments that aren't a check without output run plain tsc: --version prints the version, tsc reads a response file, and no server stays" \
+  version_from_tsc
+
+put src/a.ts 'export const one: number = "one";'
+after_kill() {
+  local new
+  kill -9 "$warm_server"
+  same_as_tsc "after the kill" >/dev/null && new=$(servers "$warm" | cut -d' ' -f1) &&
+    [[ -n $new && $new != "$warm_server" ]] || { echo "killed $warm_server, now: $(servers "$warm")"; return 1; }
+}
+assert "a killed server: the next request gets plain tsc's answer, and a new server runs" after_kill
+
+half_an_answer() {
+  local socket
+  socket=$(server_log "$(servers "$warm" | cut -d' ' -f1)")
+  socket=${socket%.log}.sock
+  kill -9 $(servers "$warm" | cut -d' ' -f1)
+  as_user python3 -I -c '
+import os, socket, sys
+os.unlink(sys.argv[1])
+server = socket.socket(socket.AF_UNIX)
+server.bind(sys.argv[1])
+server.listen()
+print("listening", flush=True)
+connection = server.accept()[0]
+connection.sendall(b"checked 0 999\nhalf an answer\n")
+' "$socket" >"$tmp/half-server" &
+  for _ in {1..50}; do
+    if [[ -s $tmp/half-server ]]; then break; fi
+    sleep 0.1
+  done
+  put src/a.ts 'export const one: number = "half";' && same_as_tsc "after half an answer" &&
+    put src/a.ts 'export const one: number = "next";' && same_as_tsc "the request after it" && one_server "$warm"
+}
+assert "an answer that is shorter than it says is not used: the request gets plain tsc's answer, and the next one a new server" \
+  half_an_answer
+
+killed_plain_tsc() {
+  mkdir -p "$tmp/killed-tsc"
+  printf '#!/bin/sh\nkill -KILL $$\n' >"$tmp/killed-tsc/tsc"
+  chmod 755 "$tmp/killed-tsc" "$tmp/killed-tsc/tsc"
+  exits 137 as_user env -C "$warm" PATH="$tmp/killed-tsc:$user_path" tourikos-tsc --noEmit
+}
+assert "plain tsc that a signal killed makes tourikos-tsc exit 128 plus the signal's number" killed_plain_tsc
+
+two_at_once() {
+  local plain_output first second
+  plain_output=$(in_warm tsc "${WARM_ARGS[@]}" "$warm/plain.tsbuildinfo" 2>&1) || true
+  kill $(servers "$warm" | cut -d' ' -f1)
+  for _ in {1..50}; do
+    if [[ -z $(servers "$warm") ]]; then break; fi
+    sleep 0.1
+  done
+  in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" >"$tmp/warm-1" 2>&1 &
+  first=$!
+  in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" >"$tmp/warm-2" 2>&1 &
+  second=$!
+  wait "$first" "$second" || true
+  [[ $(cat "$tmp/warm-1") == "$plain_output" && $(cat "$tmp/warm-2") == "$plain_output" ]] ||
+    { echo "plain tsc: $plain_output"; cat "$tmp/warm-1" "$tmp/warm-2"; return 1; }
+  one_server "$warm" && [[ $(grep -c ' exit [0-9]* in ' "$(server_log "$(servers "$warm" | cut -d' ' -f1)")") == 2 ]]
+}
+assert "two requests at once, with no server running, start one server, and it answers both" two_at_once
+
+# a copy of the script, with a server of its own: the box's other servers stay
+replaced_script() {
+  local copy=$tmp/copy/tourikos/tsc.js wanted old new
+  as_user mkdir -p "${copy%/*}" && as_user cp "$LIB/tsc.js" "$copy" || return 1
+  from_copy() { in_warm /opt/node-24/bin/node "$copy" --noEmit --pretty false 2>&1 || true; }
+  of_copy() { pgrep -u "$TOURIKOS_USER" -f "$copy --serve" || true; }
+  wanted=$(in_warm tsc --noEmit --pretty false 2>&1 || true)
+  [[ -n $wanted && $(from_copy) == "$wanted" ]] && old=$(of_copy) && [[ -n $old ]] || { echo "no server of the copy: $(from_copy)"; return 1; }
+  as_user touch "$copy"
+  [[ $(from_copy) == "$wanted" ]] || { echo "after the script changed: $(from_copy)"; return 1; }
+  for _ in {1..50}; do
+    if ! kill -0 "$old" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  ! kill -0 "$old" 2>/dev/null && [[ $(from_copy) == "$wanted" ]] && new=$(of_copy) && [[ -n $new ]] ||
+    { echo "the server was $old, now: $(of_copy)"; return 1; }
+  kill $new
+  for _ in {1..50}; do
+    if ! kill -0 $new 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+}
+assert "a server whose script was installed anew ends: the request gets plain tsc's answer, and the next one a new server" \
+  replaced_script
+
+twenty_requests() {
+  local index
+  for index in {1..20}; do
+    put src/a.ts "export const one: number = $((index % 2 ? index : -index));"
+    in_warm tourikos-tsc "${WARM_ARGS[@]}" "$warm/warm.tsbuildinfo" >/dev/null 2>&1 || return 1
+  done
+  servers "$warm" | cut -d' ' -f1
+}
+warm_server=$(twenty_requests || true)
+warm_rss=$(rss_mb $warm_server 2>/dev/null || true)
+one_server_under_limit() {
+  [[ $(wc -w <<<"$warm_server") == 1 && ${warm_rss:-0} -gt 0 && $warm_rss -lt 2048 ]] ||
+    { echo "servers after the 20 requests: ${warm_server:-none}"; return 1; }
+}
+assert "after 20 requests the one server holds ${warm_rss:-no} MB, under its 2 GB heap limit" one_server_under_limit
+
+gone=$tmp/ts-gone
+new_worktree "$gone" gone >/dev/null || true
+wait_for_runner "$gone" >/dev/null || true
+gone_server=$(servers "$gone")
+ends_with_worktree() {
+  local start=$EPOCHREALTIME
+  [[ -n $gone_server ]] || { echo "the baseline left no server"; return 1; }
+  ugit "$ts" worktree remove --force "$gone"
+  for _ in {1..100}; do
+    if [[ -z $(servers "$gone") ]]; then
+      awk -v start="$start" -v end="$EPOCHREALTIME" 'BEGIN { printf "in %.1f s\n", end - start }'
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "still running: $(servers "$gone")"
+  return 1
+}
+gone_ended=$(ends_with_worktree 2>&1) || true
+assert_match "a server ends within 10 s after its worktree was removed: $gone_ended" '^in [0-9.]+ s$' echo "$gone_ended"
+
+patterns=$tmp/patterns
+as_user bash -c '
+set -e
+mkdir -p "$1/src" "$1/tests" "$1/samples" && cd "$1"
+git init -q -b main && git config user.name check && git config user.email check@tourikos
+touch src/a.ts src/a.js src/a.py src/a.c src/a.sh src/A.java src/a.test.ts src/b.test.js tests/test_a.py a.test.mjs
+cat > samples/tsc <<SAMPLE
+src/a.ts(3,7): error TS2322: Type '"'"'string'"'"' is not assignable to type '"'"'number'"'"'.
+src/missing.ts(1,1): error TS2304: Cannot find name '"'"'gone'"'"'.
+error TS18003: No inputs were found in config file '"'"'tsconfig.json'"'"'.
+SAMPLE
+cat > samples/maven <<SAMPLE
+[INFO] Compiling 3 source files
+[ERROR] COMPILATION ERROR :
+[ERROR] $1/src/A.java:[12,5] incompatible types: java.lang.String cannot be converted to int
+[ERROR] $1/src/A.java: error reading $1/src/A.java
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.13.0:compile (default-compile) on project x: Compilation failure: Compilation failure:
+[ERROR] $1/src/A.java:[12,5] incompatible types: java.lang.String cannot be converted to int
+[ERROR] $1/src/A.java: error reading $1/src/A.java
+[ERROR] -> [Help 1]
+SAMPLE
+cat > samples/eslint <<SAMPLE
+
+$1/src/a.js
+  1:7  warning  '"'"'unusedThing'"'"' is assigned a value but never used            @typescript-eslint/no-unused-vars
+  2:5  error    '"'"'neverReassigned'"'"' is never reassigned. Use '"'"'const'"'"' instead  prefer-const
+
+✖ 2 problems (1 error, 1 warning)
+  1 error and 0 warnings potentially fixable with the \`--fix\` option.
+SAMPLE
+cat > samples/gnu <<SAMPLE
+12:30:01: started
+src/a.js:1:7: '"'"'unusedThing'"'"' is assigned a value but never used [Warning/no-unused-vars]
+src/a.py:3:8: F401 [*] \`os\` imported but unused
+src/a.py:9: error: Argument 1 to "f" has incompatible type "str"; expected "int"  [arg-type]
+src/a.py:9: note: See the documentation
+src/a.c:4:10: error: expected ; before } token
+src/a.c:4:10: note: to match this {
+src/a.sh:2:6: note: Double quote to prevent globbing and word splitting. [SC2086]
+SAMPLE
+cat > samples/vitest <<SAMPLE
+ ❯ src/a.test.ts (2 tests | 1 failed) 5ms
+   × adds 3ms
+ FAIL  src/a.test.ts > math > adds
+AssertionError: expected 2 to be 3 // Object.is equality
+SAMPLE
+cat > samples/jest <<SAMPLE
+FAIL src/b.test.js
+  math
+    ✕ adds (3 ms)
+
+  ● math › adds
+
+    expect(received).toBe(expected) // Object.is equality
+SAMPLE
+cat > samples/node-spec <<SAMPLE
+✖ adds (0.868202ms)
+▶ suite
+  ✖ inner fails (0.102106ms)
+✖ suite (0.319848ms)
+ℹ fail 3
+
+✖ failing tests:
+
+test at a.test.mjs:3:1
+✖ adds (0.868202ms)
+  AssertionError [ERR_ASSERTION]: 2 == 3
+
+test at a.test.mjs:5:38
+✖ inner fails (0.102106ms)
+  Error: boom
+SAMPLE
+cat > samples/node-tap <<SAMPLE
+TAP version 13
+# Subtest: adds
+not ok 1 - adds
+  ---
+  duration_ms: 0.799164
+  location: '"'"'$1/a.test.mjs:3:1'"'"'
+  ...
+# Subtest: passes
+ok 2 - passes
+# Subtest: adds
+not ok 3 - adds
+  ---
+  duration_ms: 0.82474
+  location: '"'"'$1/src/b.test.js:3:1'"'"'
+  ...
+1..3
+SAMPLE
+cat > samples/pytest <<SAMPLE
+tests/test_a.py:5: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_adds - assert 2 == 3
+ERROR tests/test_a.py::test_setup - RuntimeError: boom
+SAMPLE
+cat > samples/surefire <<SAMPLE
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.05 s <<< FAILURE! -- in com.x.ATest
+[ERROR] com.x.ATest.adds -- Time elapsed: 0.012 s <<< FAILURE!
+[ERROR] adds(com.x.OldTest)  Time elapsed: 0.01 sec  <<< ERROR!
+SAMPLE
+echo "exit 3" > samples/nothing
+mkdir -p .git/tourikos
+for name in tsc maven eslint gnu nothing; do
+  printf "[checks.%s]\ncommand = \"cat samples/%s; exit 1\"\nafter_edit = false\n\n" "$name" "$name"
+done > .git/tourikos/profile.toml
+for name in vitest jest node-spec node-tap pytest surefire; do
+  printf "[checks.%s]\ncommand = \"cat samples/%s; exit 1\"\nkind = \"test\"\n\n" "$name" "$name"
+done >> .git/tourikos/profile.toml
+git add -A && git commit -qm samples' _ "$patterns"
+box env -C "$patterns" tourikos-check >/dev/null 2>&1 || true
+patterns_read() {
+  diff <(python3 -I -c '
+import json, sys
+for name, entry in json.load(open(sys.argv[1])).items():
+    for finding, count in entry["findings"].items():
+        for _ in range(count):
+            print(name, "|".join(finding.split("\t")))
+' "$patterns/.git/tourikos/check/baseline.json") - <<WANTED
+tsc src/a.ts|TS2322|Type 'string' is not assignable to type 'number'.
+tsc |TS18003|No inputs were found in config file 'tsconfig.json'.
+maven src/A.java||incompatible types: java.lang.String cannot be converted to int
+maven src/A.java||error reading $patterns/src/A.java
+eslint src/a.js|@typescript-eslint/no-unused-vars|'unusedThing' is assigned a value but never used
+eslint src/a.js|prefer-const|'neverReassigned' is never reassigned. Use 'const' instead
+gnu src/a.js|no-unused-vars|'unusedThing' is assigned a value but never used
+gnu src/a.py|F401|[*] \`os\` imported but unused
+gnu src/a.py|arg-type|Argument 1 to "f" has incompatible type "str"; expected "int"
+gnu src/a.c||expected ; before } token
+gnu src/a.sh|SC2086|note: Double quote to prevent globbing and word splitting.
+nothing ||exit 1, and no error line was recognized
+vitest src/a.test.ts||math > adds
+jest src/b.test.js||math › adds
+node-spec a.test.mjs||adds
+node-spec a.test.mjs||inner fails
+node-tap a.test.mjs||adds
+node-tap src/b.test.js||adds
+pytest tests/test_a.py||test_adds
+pytest tests/test_a.py||test_setup
+surefire ||com.x.ATest.adds
+surefire ||adds(com.x.OldTest)
+WANTED
+}
+assert "the patterns read tsc, Maven, ESLint, the GNU form, vitest, jest, node's two formats, pytest, and surefire" \
+  patterns_read
+assert "node's TAP format names a failing test's file: one test name that fails in two files is two findings" \
+  check "$patterns" 0 $'node-tap: no new failing tests\n2 failing tests were there before you started.' node-tap
+
+flaky=$tmp/flaky
+as_user bash -c '
+set -e
+mkdir -p "$1" && cd "$1"
+git init -q -b main && git config user.name check && git config user.email check@tourikos
+cat > run-tests.sh <<"SCRIPT"
+echo run >> "$1/runs"
+if [ -e .crash ]; then rm .crash; echo "ImportError while importing tests/test_app.py"; exit 2; fi
+if [ -e .pass ]; then rm .pass; exit 0; fi
+if [ -e .silent ]; then mv .silent .pass; echo "Segmentation fault"; exit 1; fi
+echo "FAILED tests/test_app.py::test_old - assert 1 == 2"
+if [ -e .broken ]; then echo "FAILED tests/test_app.py::test_broken - assert 1 == 2"; fi
+if [ -e .flaky ]; then rm .flaky; echo "FAILED tests/test_app.py::test_flaky - assert 1 == 2"; fi
+if [ -e .once ]; then mv .once .crash; echo "FAILED tests/test_app.py::test_once - assert 1 == 2"; fi
+if [ -e .collect ]; then rm .collect; echo "ERROR tests/test_other.py - ImportError: no module"; fi
+if [ -e .load ]; then rm .load; printf "%s\n" "test at tests/load.test.js:1:1" "✖ tests/load.test.js (30.1ms)"; fi
+exit 1
+SCRIPT
+printf "%s\n" .broken .flaky .once .crash .silent .pass .collect .load > .gitignore
+mkdir -p .git/tourikos
+printf "[checks.test]\ncommand = \"sh run-tests.sh {state}\"\nkind = \"test\"\n" > .git/tourikos/profile.toml
+git add -A && git commit -qm tests' _ "$flaky"
+runs() {
+  wc -l <"$flaky/.git/tourikos/check/runs"
+}
+ran() {
+  local before
+  before=$(runs)
+  check "$flaky" "${@:2}" && [[ $(($(runs) - before)) == "$1" ]] || { echo "runs: $(($(runs) - before)), wanted $1"; return 1; }
+}
+assert "a test that failed before the first check is old" check "$flaky" 0 \
+  $'test: no new failing tests\n1 failing test was there before you started.'
+as_user touch "$flaky/.broken" "$flaky/.flaky"
+assert "a test that fails once and passes in the second run is tagged flaky and not reported as new" ran 2 1 \
+  $'1 new failing test in test:\n  tests/test_app.py: test_broken\n1 failing test was there before you started.\n1 flaky test, not counted as new: tests/test_app.py: test_flaky'
+assert_match "the flaky file names the test" $'^test\ttests/test_app\\.py\t\ttest_flaky$' cat "$flaky/.git/tourikos/flaky"
+as_user rm "$flaky/.broken"
+as_user touch "$flaky/.flaky"
+assert "a known flaky test that fails again is tagged with no second run, and the check exits 0" ran 1 0 \
+  $'test: no new failing tests\n1 failing test was there before you started.\n1 flaky test, not counted as new: tests/test_app.py: test_flaky'
+as_user touch "$flaky/.once"
+assert "a test whose second run crashes before it reaches the tests is new, not flaky" ran 2 1 \
+  $'1 new failing test in test:\n  tests/test_app.py: test_once\n1 failing test was there before you started.'
+as_user touch "$flaky/.silent"
+assert "a test run that fails without a test's name is new and gets no second run: only a named test can be flaky" ran 1 1 \
+  $'1 new failing test in test:\n  exit 1, and no error line was recognized\n    Segmentation fault\n    full output: '"$flaky/.git/tourikos/check/test.out"
+as_user rm -f "$flaky/.pass"
+as_user touch "$flaky/.collect"
+assert "a file that fails once without a test's name is new and gets no second run: it can't be flaky either" ran 1 1 \
+  $'1 new failing test in test:\n  tests/test_other.py: the file failed\n1 failing test was there before you started.'
+as_user touch "$flaky/.load"
+assert "a test file that node couldn't load reads as the file's failure, so it can't be flaky" ran 1 1 \
+  $'1 new failing test in test:\n  tests/load.test.js: the file failed\n1 failing test was there before you started.'
+
+plain=$tmp/syntax
+as_user mkdir "$plain"
+write_sample() {
+  printf '%b' "$2" | as_user tee "$plain/$1" >/dev/null
+}
+write_sample good.json '{"a": [1, 2, 3]}\n'
+write_sample bad.json '{"a": 1,}\n'
+write_sample good.yaml 'a:\n  - b\n  - c: d\n'
+write_sample bad.yaml 'a:\n  - b\n c: d\n'
+write_sample good.toml '[a]\nb = 1\n'
+write_sample bad.toml '[a\nb = 1\n'
+write_sample good.xml '<a><b c="d">e</b></a>\n'
+write_sample bad.xml '<a><b></a>\n'
+as_user cp "$BOX_DIR/stub/anthropic.py" "$plain/good.py"
+write_sample bad.py 'def f(:\n    pass\n'
+as_user cp "$BOX_DIR/lib.sh" "$plain/good.sh"
+write_sample bad.sh 'if true; then\n  echo x\n'
+write_sample good.js 'export function App() {\n  return <div className="a">text</div>;\n}\n'
+write_sample bad.js 'const a = {;\n'
+write_sample good.ts 'export const a: number = 1;\ninterface B { c: string }\n'
+write_sample bad.ts 'const a: number = ;\n'
+write_sample good.tsx 'export const A = () => <div>{1}</div>;\n'
+write_sample bad.tsx 'export const A = () => <div>{</div>;\n'
+write_sample tsconfig.json '{\n  // a comment\n  "compilerOptions": {},\n}\n'
+write_sample tool '#!/usr/bin/env bash\nif true; then\n'
+
+for type in "${SYNTAX_TYPES[@]}"; do
+  assert_match "a syntax error in a .$type file is in the hook's answer" \
+    $'^exit 0 in 0\\.[0-9]+ s\nSyntax error in '"$plain/bad.$type: .*[a-z]" hook claude PostToolUse "check-$$-syntax" "$plain/bad.$type"
+done
+assert_match "a file with no extension is checked by its shebang" "Syntax error in $plain/tool: line 3: syntax error" \
+  hook codex PostToolUse "check-$$-syntax" "$plain/tool"
+assert_match "tsconfig.json may hold comments" '^exit 0 in 0\.[0-9]+ s$' \
+  hook claude PostToolUse "check-$$-syntax" "$plain/tsconfig.json"
+
+mapfile -t timings < <(box python3 -I "$tmp/hook.py" time claude PostToolUse 20 "${SYNTAX_TYPES[@]/#/$plain/good.}")
+numbers=
+slowest=0
+quiet=0
+for index in "${!SYNTAX_TYPES[@]}"; do
+  read -r median maximum outputs <<<"${timings[index]}"
+  numbers+="${SYNTAX_TYPES[index]} $median, "
+  quiet=$((quiet + outputs))
+  if awk -v a="$median" -v b="$slowest" 'BEGIN { exit !(a > b) }'; then slowest=$median; fi
+done
+assert "a syntax check of a good file prints nothing and takes under 500 ms per type, hook start to end, median of 20 runs in ms: ${numbers%, }" \
+  awk -v m="$slowest" -v q="$quiet" 'BEGIN { exit !(m < 500 && q == 0) }'
+
+slow_repo() {
+  as_user bash -c '
+set -e
+mkdir -p "$1/src" && cd "$1"
+git init -q -b main && git config user.name check && git config user.email check@tourikos
+cat > slow.sh <<"SCRIPT"
+sleep "$(cat .seconds)"
+awk "/ONE/ { print FILENAME \":\" FNR \": marker one found\"; bad = 1 }
+     /TWO/ { print FILENAME \":\" FNR \": marker two found\"; bad = 1 }
+     /THREE/ { print FILENAME \":\" FNR \": marker three found\"; bad = 1 }
+     /MANY/ { for (i = 1; i <= 25; i++) print FILENAME \":\" i \": marker many \" i; bad = 1 }
+     END { exit bad }" src/*.txt
+SCRIPT
+echo "$2" > .seconds
+echo fine > src/b.txt
+echo notes > notes.md
+mkdir -p .git/tourikos
+printf "[checks.slow]\ncommand = \"sh slow.sh\"\nfiles = [\"*.txt\"]\n" > .git/tourikos/profile.toml
+git add -A && git commit -qm slow' _ "$1" "$2"
+}
+
+slow=$tmp/slow
+slow_repo "$slow" 0.2
+session=check-$$-slow
+edit() {
+  echo "$2" | as_user tee "$slow/src/a.txt" >/dev/null
+  hook "$1" PostToolUse "$session" "$slow/src/a.txt" "${@:3}"
+}
+pre() {
+  hook "$1" PreToolUse "$session" "$slow/src/a.txt" >/dev/null
+}
+assert_match "the first edit takes the baseline and gets its new finding" \
+  $'^exit 0 in [01]\\.[0-9]+ s\nChecks after your last edit \\(tourikos-check\\):\n1 new error in slow:\n  src/a\\.txt:1: marker one found$' \
+  edit claude ONE
+
+many() {
+  local output
+  output=$(edit claude MANY)
+  [[ $output == *$'\n25 new errors in slow:\n'* && $(grep -c 'marker many' <<<"$output") == 20 &&
+    $output == *$'\n  and 5 more: `tourikos-check slow` lists them' ]] || { echo "$output"; return 1; }
+}
+assert "of 25 new findings the hook sends 20 and the count of the rest" many
+
+read -r md_post md_post_max md_outputs < <(box python3 -I "$tmp/hook.py" time claude PostToolUse 100 "$slow/notes.md")
+read -r md_pre md_pre_max md_pre_outputs < <(box python3 -I "$tmp/hook.py" time claude PreToolUse 100 "$slow/notes.md")
+read -r txt_pre txt_pre_max txt_pre_outputs < <(box python3 -I "$tmp/hook.py" time codex PreToolUse 100 "$slow/src/a.txt")
+assert "on a file with no checker the hook costs under 20 ms and prints nothing, median of 100 runs: PostToolUse $md_post ms (max $md_post_max), PreToolUse $md_pre ms (max $md_pre_max)" \
+  awk -v a="$md_post" -v b="$md_pre" -v o="$((md_outputs + md_pre_outputs))" 'BEGIN { exit !(a < 20 && b < 20 && o == 0) }'
+assert "PreToolUse on a file the checks cover costs under 20 ms, median of 100 runs: $txt_pre ms (max $txt_pre_max)" \
+  awk -v a="$txt_pre" -v o="$txt_pre_outputs" 'BEGIN { exit !(a < 20 && o == 0) }'
+hook claude PostToolUse check-timing "$slow/src/a.txt" failed >/dev/null
+edit claude ONE >/dev/null
+
+stale_in_flight() {
+  local first second
+  echo 1.2 | as_user tee "$slow/.seconds" >/dev/null
+  pre claude
+  edit claude ONE >"$tmp/first.out" &
+  sleep 0.5
+  pre claude
+  second=$(edit claude TWO)
+  wait
+  first=$(tail -n +2 "$tmp/first.out")
+  [[ -z $first && $second == *'marker two found'* && $second != *'marker one found'* ]] && no_note "$session" ||
+    { printf 'the first edit got:\n%s\nthe second:\n%s\n' "$first" "$second"; return 1; }
+}
+assert "an edit during a run ends that run: the older edit gets nothing, the newer one its own result" stale_in_flight
+
+echo 2.2 | as_user tee "$slow/.seconds" >/dev/null
+pre claude
+assert_match "a check slower than the 2 s target holds the edit back for under 2 s" '^exit 0 in 1\.[0-9]+ s$' edit claude ONE
+assert "its result arrives as a note" wait_for_note "$session"
+next_edit() {
+  pre claude
+  edit claude "$1"
+}
+assert_match "after a run that took over 2 s, the hook doesn't wait at all" '^exit 0 in 0\.[0-9]+ s$' next_edit TWO
+first_edit_elsewhere() {
+  in_user_manager env -C "$slow" git worktree add -q "$slow-wt" -b elsewhere >/dev/null 2>&1 || true
+  wait_for_runner "$slow-wt" 20 || return 1
+  echo ONE | as_user tee "$slow-wt/src/a.txt" >/dev/null
+  hook claude PostToolUse "$session-wt" "$slow-wt/src/a.txt"
+}
+assert_match "nor at the first edit in another worktree of that clone: the clone knows how long its check takes" \
+  '^exit 0 in 0\.[0-9]+ s$' first_edit_elsewhere
+wait_for_runner "$slow-wt" 20 >/dev/null || true
+
+if [[ -x $TELL ]]; then
+  told_by_tell() {
+    wait_for_note "$session" >/dev/null || return 1
+    tell "$session"
+  }
+  assert_match "tell delivers that result, of the newest edit only" \
+    $'^Checks after your last edit \\(tourikos-check\\):\n1 new error in slow:\n  src/a\\.txt:1: marker two found$' told_by_tell
+
+  held_back() {
+    edit claude ONE >/dev/null
+    wait_for_note "$session" || return 1
+    pre "$1"
+    [[ -z $(tell "$session") ]] || { echo "tell delivered the older edit's result after PreToolUse"; return 1; }
+  }
+  assert "a result that waits as a note is not delivered once the next edit starts" held_back claude
+  newer_result() {
+    edit claude THREE >/dev/null
+    told_by_tell
+  }
+  assert_match "and it is gone when that edit succeeded: tell delivers the newer result only" \
+    $'^Checks after your last edit \\(tourikos-check\\):\n1 new error in slow:\n  src/a\\.txt:1: marker three found$' newer_result
+
+  failed_edit_claude() {
+    held_back claude || return 1
+    hook claude PostToolUse "$session" "$slow/src/a.txt" failed >/dev/null
+    [[ $(tell "$session") == *'marker one found'* ]]
+  }
+  assert "a held result comes back when the edit failed [claude: PostToolUse with an error]" failed_edit_claude
+  two_in_flight() {
+    held_back claude || return 1
+    hook claude PreToolUse "$session-two" "$slow/src/a.txt" >/dev/null
+    hook claude PostToolUse "$session" "$slow/src/a.txt" failed >/dev/null
+    [[ -z $(tell "$session") ]] || { echo "tell delivered the result while the other edit was in flight"; return 1; }
+    hook claude PostToolUse "$session-two" "$slow/src/a.txt" failed >/dev/null
+    [[ $(tell "$session") == *'marker one found'* ]]
+  }
+  assert "with edits of two sessions in flight, a held result stays back when one of them failed, and comes back when both did" \
+    two_in_flight
+  result_stays_with_editor() {
+    hook claude PreToolUse "$session-two" "$slow/src/a.txt" >/dev/null
+    edit claude TWO >/dev/null
+    hook claude PostToolUse "$session-two" "$slow/src/a.txt" failed >/dev/null
+    wait_for_note "$session" >/dev/null || return 1
+    no_note "$session-two" && [[ $(tell "$session") == *'marker two found'* ]]
+  }
+  assert "an edit's result goes to its session, also when another session's edit failed after it" \
+    result_stays_with_editor
+  failed_edit_codex() {
+    local told=
+    held_back codex || return 1
+    for _ in {1..80}; do
+      told=$(tell "$session")
+      if [[ -n $told ]]; then break; fi
+      sleep 0.1
+    done
+    [[ $told == *'marker one found'* ]] || { echo "tell got: $told"; return 1; }
+  }
+  assert "a held result comes back when the edit failed [codex: no PostToolUse within 5 s]" failed_edit_codex
+else
+  skip "late results through tell, and held results" "needs 84-hooks"
+fi
+wait_for_runner "$slow" 20 >/dev/null || true
+
+at_once() {
+  local started first
+  echo 1 | as_user tee "$slow/.seconds" >/dev/null
+  started=$(_now)
+  box env -C "$slow" tourikos-check slow >/dev/null 2>&1 &
+  first=$!
+  box env -C "$slow" tourikos-check slow >/dev/null 2>&1 || true
+  wait "$first" || true
+  echo $((($(_now) - started) / 1000)) >"$tmp/at-once.ms"
+}
+at_once
+assert "two runs of one check at once run one after the other ($(cat "$tmp/at-once.ms") ms for a check that takes 1 s)" \
+  test "$(cat "$tmp/at-once.ms")" -ge 2000
+
+queued_before_baseline() {
+  local held
+  echo 0.2 | as_user tee "$slow/.seconds" >/dev/null
+  exec {held}>>"$(state_of "$slow")/runner.lock"
+  flock "$held"
+  edit claude TWO >/dev/null
+  exec {held}>&-
+  no_note "$session" && box env -C "$slow" tourikos-check --baseline && cat "$NOTES/$session"/check-*
+}
+assert_match "an edit recorded before a baseline run starts gets its check run from that baseline run" \
+  $'\n1 new error in slow:\n  src/a\\.txt:1: marker two found$' queued_before_baseline
+
+older_hook_takes_nothing() {
+  box python3 -I -B -c '
+import os, sys, time
+sys.path.insert(0, "/usr/local/lib/tourikos")
+import checks
+tree, session = checks.worktree_of(sys.argv[1]), sys.argv[2]
+checks.publish(tree, session, checks.note_name(tree), "the result of the newer edit")
+taken = checks.wait_for_result(tree, session, checks.read_edit(tree).epoch - 1, time.monotonic() + 1)
+left = os.path.exists(os.path.join(checks.note_folder(session), checks.note_name(tree)))
+sys.exit(0 if not taken and left else f"it took: {taken!r}; the note is left: {left}")
+' "$slow" "check-$$-older"
+}
+assert "a hook that waits for its edit's result takes nothing once a newer edit exists, and leaves that edit's note (wait_for_result called on state written by hand)" \
+  older_hook_takes_nothing
+
+left_for_next_runner() {
+  edit claude fine >/dev/null
+  wait_for_runner "$slow" 20 || return 1
+  echo 3 | as_user tee "$slow/.seconds" >/dev/null
+  edit claude ONE >/dev/null
+  pkill -u "$TOURIKOS_USER" -f "checks\\.py run $slow\$" || { echo "no runner to kill"; return 1; }
+  wait_for_runner "$slow" 20 || return 1
+  echo 0.2 | as_user tee "$slow/.seconds" >/dev/null
+  no_note "$session" && box env -C "$slow" tourikos-check --baseline && cat "$NOTES/$session"/check-*
+}
+assert_match "a runner that is killed during its pass leaves the edited paths to the next runner, which checks them" \
+  $'\n1 new error in slow:\n  src/a\\.txt:1: marker one found$' left_for_next_runner
+
+listed=$tmp/listed
+slow_repo "$listed" 0
+as_user mkdir "$listed/src/app" "$listed/src/lib"
+{
+  printf '[checks.%s]\ncommand = "! grep -rHn --include=*.%s ONE {files}"\nfiles = ["%s"]\n\n' \
+    listed txt '*.txt' notes md '*.md' deep cfg 'src/lib/*.cfg'
+  printf '[checks.silent]\ncommand = "! grep -rq --include=*.txt BAD {files}"\nfiles = ["*.txt"]\n'
+} | as_user tee "$listed/.git/tourikos/profile.toml" >/dev/null
+edit_listed() {
+  echo "$2" | as_user tee "$listed/$1" >/dev/null
+  hook claude PostToolUse "check-$$-listed" "$listed/$1"
+}
+other_file_checked_again() {
+  local first other fixed
+  first=$(edit_listed src/a.txt ONE)
+  other=$(edit_listed src/b.txt fine)
+  fixed=$(edit_listed src/a.txt fine)
+  [[ $first == *$'\n1 new error in listed:\n  src/a.txt:1: ONE' && $other == *$'\n1 new error in listed:\n  src/a.txt:1: ONE' &&
+    $fixed == *$'\nlisted: clean again' ]] || { printf '%s\n' "$first" "$other" "$fixed"; return 1; }
+}
+assert "a check that gets {files} checks a file with a new error again at a clean edit of another file: it names the error again, and clean again comes when that file is clean" \
+  other_file_checked_again
+other_check_runs_again() {
+  local other
+  edit_listed src/a.txt ONE >/dev/null
+  other=$(edit_listed notes.md more)
+  edit_listed src/a.txt fine >/dev/null
+  [[ $other == *$'\n1 new error in listed:\n  src/a.txt:1: ONE' ]] || { echo "$other"; return 1; }
+}
+assert "a check with a new error runs again at an edit of another check's file, and that edit's result names the error again" \
+  other_check_runs_again
+full_run_for_no_file() {
+  local first other fixed nameless=$'\n1 new error in silent:\n  exit 1, and no error line was recognized\n'
+  first=$(edit_listed src/a.txt BAD)
+  other=$(edit_listed src/b.txt fine)
+  fixed=$(edit_listed src/a.txt fine)
+  [[ $first == *"$nameless"* && $other == *"$nameless"* && $fixed == *$'\nsilent: clean again' ]] ||
+    { printf '%s\n' "$first" "$other" "$fixed"; return 1; }
+}
+assert "a check that gets {files} runs in full after a new error that names no file: a clean edit of another file names the error again, and clean again comes when it is gone" \
+  full_run_for_no_file
+held_through_dots() {
+  box python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/local/lib/tourikos")
+import checks
+tree = checks.worktree_of(sys.argv[1])
+checks.publish(tree, sys.argv[2], checks.note_name(tree), "a result that waits")
+' "$listed" "check-$$-listed" || return 1
+  hook claude PreToolUse "check-$$-listed" "$listed/src/app/../lib/a.cfg" >/dev/null
+  no_note "check-$$-listed"
+}
+assert "PreToolUse holds a waiting result back for a path with .. in it, which only its normal form shows as covered" \
+  held_through_dots
+wait_for_runner "$listed" 20 >/dev/null || true
+
+late=$tmp/late
+slow_repo "$late" 0.8
+echo FOUR | as_user tee "$late/src/b.txt" >/dev/null
+ugit "$late" commit -qam four
+printf '[checks.fast]\ncommand = "! grep -rHn --include=*.txt FOUR {files}"\nfiles = ["*.txt"]\n\n[checks.slow]\ncommand = "sh slow.sh"\nfiles = ["*.txt"]\n' |
+  as_user tee "$late/.git/tourikos/profile.toml" >/dev/null
+edit_late() {
+  echo "$1" | as_user tee "$late/src/a.txt" >/dev/null
+  hook claude PostToolUse "check-$$-late" "$late/src/a.txt"
+}
+late_note() {
+  cat "$NOTES/check-$$-late"/late-check-*-"$1"
+}
+late_after_cancelled_pass() {
+  local second third
+  edit_late one >/dev/null &
+  sleep 0.3
+  second=$(edit_late two)
+  wait
+  third=$(edit_late three)
+  [[ $second != *$'\n'* && $third != *$'\n'* &&
+    $(late_note fast) == "fast $LATE 1 error there, now counted as there before you started:"$'\n  src/b.txt:1: FOUR' ]] ||
+    { printf '%s\n' "$second" "$third"; late_note fast; return 1; }
+}
+assert "a check that takes its baseline after an edit tells the other file's error once, in a note of its own that a cancelled pass and two later edits leave in place; those edits' results say nothing, also not clean again" \
+  late_after_cancelled_pass
+assert "from then on the error counts as there before" \
+  check "$late" 0 $'fast: no new errors\n1 error was there before you started.\nslow: no new errors'
+if [[ -x $TELL ]]; then
+  assert_match "tell delivers that note" $'^fast first ran after your edits, .*\n  src/b\.txt:1: FOUR$' tell "check-$$-late"
+else
+  skip "tell delivers the note of a late baseline" "needs 84-hooks"
+fi
+many_late() {
+  local note
+  echo MANY | as_user tee "$late/src/b.txt" >/dev/null
+  ugit "$late" commit -qam many
+  echo 0.2 | as_user tee "$late/.seconds" >/dev/null
+  sed -i 's/sh slow.sh/sh slow.sh again/' "$late/.git/tourikos/profile.toml"
+  edit_late four >/dev/null
+  wait_for_runner "$late" 20 || return 1
+  note=$(late_note slow)
+  [[ $note == "slow $LATE 25 errors there, "* && $(grep -c 'marker many' <<<"$note") == 20 &&
+    $note == *$'\n  and 5 more: '"$(state_of "$late")/slow.late lists them all" &&
+    $(grep -c 'marker many' "$(state_of "$late")/slow.late") == 25 ]] || { echo "$note"; return 1; }
+}
+assert "of 25 errors that a late baseline found, the note names 20 and the file that lists all 25" many_late
+long_late() {
+  local note
+  for _ in {1..15}; do printf 'FOUR %0700d\n' 0; done | as_user tee "$late/src/b.txt" >/dev/null
+  ugit "$late" commit -qam long
+  sed -i 's/FOUR {files}/FOUR {files} #again/' "$late/.git/tourikos/profile.toml"
+  edit_late five >/dev/null
+  wait_for_runner "$late" 20 || return 1
+  note=$(late_note fast)
+  [[ $note == "fast $LATE 15 errors there, "* && ${#note} -le 8000 && $(grep -c '  src/b.txt:' <<<"$note") -lt 15 &&
+    $note == *" more: $(state_of "$late")/fast.late lists them all" &&
+    $(grep -c '  src/b.txt:' "$(state_of "$late")/fast.late") == 15 ]] || { echo "${#note} characters"; echo "$note" | cut -c1-200; return 1; }
+}
+assert "a late baseline's note stays under 8,000 characters: of 15 long errors it names those that fit and the file that lists all 15" long_late
+late_without_session() {
+  wait_for_runner "$late" 20 || return 1
+  rm -f "$NOTES/check-$$-late"/late-check-*
+  sed -i 's/#again/#once more/' "$late/.git/tourikos/profile.toml"
+  box env -C "$late" tourikos-check --baseline || return 1
+  ! compgen -G "$NOTES/check-$$-late/late-check-*" >/dev/null || { echo "it was told before a session edited"; return 1; }
+  edit_late six >/dev/null
+  wait_for_runner "$late" 20 || return 1
+  [[ $(late_note fast) == "fast $LATE 15 errors there, "* ]] || { late_note fast | cut -c1-200; return 1; }
+}
+assert "a late baseline that no session asked for is told to the first session that edits" late_without_session
+wait_for_runner "$late" 20 >/dev/null || true
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for_file() {
+  for _ in {1..300}; do
+    if [[ -s $1 ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+t3() {
+  as_user env T3CODE_HOME="$tmp/t3" timeout 240 "$bin/t3" "$1" "$2" --base-dir "$tmp/t3" "${@:3}"
+}
+
+agent_slices() {
+  user_systemctl list-units --plain --no-legend 'app-t3code-agents-*.slice' | awk '{ print $1 }' | sort
+}
+
+work_folder() {
+  local work=$tmp/work-$1
+  as_user bash -c 'mkdir -p "$1/plain" && cd "$1" && git init -q -b main && git config user.name check &&
+    git config user.email check@tourikos && git commit -q --allow-empty -m base' _ "$work"
+  new_worktree "$work/ts" "$1" >/dev/null || true
+  slow_repo "$work/slow" 3
+}
+
+declare -A thread
+completed() {
+  [[ ${thread[$1]} == *'"status":"completed"'* ]] || { echo "${thread[$1]}"; return 1; }
+}
+
+# told <harness> <text> <after call> <before call> <times>: the text is in the last request, only between the two calls
+told() {
+  local kind=anthropic call=toolu_stub_
+  if [[ $1 == codex ]]; then kind=openai call=call_; fi
+  python3 -I -c '
+import json, re, sys
+log, call, text, after, before, times = sys.argv[1:]
+conversations = [""]
+try:
+    with open(log, encoding="utf-8") as file:
+        for line in file:
+            body = json.loads(line).get("body") or {}
+            conversations.append(json.dumps(body.get("messages") or body.get("input") or [], ensure_ascii=False))
+except FileNotFoundError:
+    pass
+conversation = max(conversations, key=len)
+places = [match.start() for match in re.finditer(re.escape(json.dumps(text, ensure_ascii=False)[1:-1]), conversation)]
+if times == "0":
+    sys.exit(f"{text!r} is in the last request {len(places)} times" if places else 0)
+start, end = conversation.find(f"\"{call}{after}\""), conversation.find(f"\"{call}{before}\"")
+if start < 0 or end < 0:
+    sys.exit(f"the last request holds no call {after} or no call {before}; it ends with:\n{conversation[-1500:]}")
+if not places or any(place < start or place > end for place in places) or times not in ("any", str(len(places))):
+    sys.exit(f"{text!r} is in the last request {len(places)} times, {sum(start < place < end for place in places)} "
+             f"of them between calls {after} and {before}, which hold:\n{conversation[start:end][:2500]}")
+' "$tmp/stub-$kind.log" "$call" "${@:2}"
+}
+
+if [[ ! -x $bin/claude || ! -x $bin/codex || ! -x $bin/t3 || ! -x $LIB/world/enter || ! -x $TELL ]]; then
+  skip "edits in turns through T3" "needs 21-harnesses, 22-t3, 80-worlds, and 84-hooks"
+else
+  work_folder claude
+  work_folder codex
+  wait_for_runner "$tmp/work-claude/ts" >/dev/null || true
+  wait_for_runner "$tmp/work-codex/ts" >/dev/null || true
+  python3 -I -c '
+import json, sys
+work, bad = sys.argv[1], dict(pair.split("=", 1) for pair in sys.argv[2:])
+bad = {name: text.encode().decode("unicode_escape") for name, text in bad.items()}
+good, broken = "export const one: number = 1;", "export const one: number = \"one\";"
+
+def claude(folder):
+    write = lambda path, content: {"tool": "Write", "input": {"file_path": f"{folder}/{path}", "content": content}}
+    edit = lambda path, old, new: {"tool": "Edit", "input": {"file_path": f"{folder}/{path}", "old_string": old,
+                                                             "new_string": new}}
+    return [[*(write(f"plain/bad.{name}", text) for name, text in bad.items()),
+             {"tool": "Read", "input": {"file_path": f"{folder}/ts/src/a.ts"}},
+             edit("ts/src/a.ts", good, broken), edit("ts/src/a.ts", broken, good),
+             write("slow/src/a.txt", "ONE\n"), edit("slow/src/a.txt", "ONE", "TWO"), "sleep 4",
+             edit("slow/src/a.txt", "TWO", "THREE")],
+            ["echo after-stop"]]
+
+def codex():
+    patch = lambda body: {"tool": "apply_patch", "input": {"input": f"*** Begin Patch\n{body}*** End Patch\n"}}
+    add = lambda path, content: patch(f"*** Add File: {path}\n" + "".join(f"+{line}\n" for line in content.splitlines()))
+    update = lambda path, old, new: patch(f"*** Update File: {path}\n@@\n-{old}\n+{new}\n")
+    return [[*(add(f"plain/bad.{name}", text) for name, text in bad.items()),
+             update("ts/src/a.ts", good, broken), update("ts/src/a.ts", broken, good),
+             add("slow/src/a.txt", "ONE"), update("slow/src/a.txt", "ONE", "TWO"), "sleep 4",
+             update("slow/src/a.txt", "TWO", "THREE")],
+            ["echo after-stop"]]
+
+json.dump(claude(f"{work}-claude"), open(f"{work}-claude.json", "w"))
+json.dump(codex(), open(f"{work}-codex.json", "w"))
+' "$tmp/work" 'json={"a": 1,}\n' 'yaml=a:\n  - b\n c: d\n' 'toml=[a\nb = 1\n' 'xml=<a><b></a>\n' 'py=def f(:\n    pass\n' \
+    'sh=if true; then\n  echo x\n' 'js=const a = {;\n' 'ts=const a: number = ;\n' 'tsx=export const A = () => <div>{</div>;\n'
+  python3 -I "$BOX_DIR/stub/anthropic.py" "$tmp/stub-anthropic.log" "$tmp/work-claude.json" >"$tmp/stub-anthropic.port" 2>/dev/null &
+  background+=($!)
+  python3 -I "$MODULE_DIR/openai-edits.py" "$BOX_DIR/stub/openai.py" "$tmp/stub-openai.log" "$tmp/work-codex.json" \
+    >"$tmp/stub-openai.port" 2>/dev/null &
+  background+=($!)
+  wait_for_file "$tmp/stub-anthropic.port" || die "the Anthropic stub didn't start"
+  wait_for_file "$tmp/stub-openai.port" || die "the OpenAI stub didn't start"
+  as_user mkdir "$tmp/t3" "$tmp/t3/userdata"
+  python3 -I -c '
+import json, sys
+path, anthropic, openai = sys.argv[1:]
+claude = {"driver": "claudeAgent", "config": {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}, "environment": [
+    {"name": "ANTHROPIC_BASE_URL", "value": f"http://host.docker.internal:{anthropic}"},
+    {"name": "ANTHROPIC_API_KEY", "value": "tourikos-check"},
+    {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
+    {"name": "DISABLE_AUTOUPDATER", "value": "1"}]}
+codex = {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}], "config": {"launchArgs": (
+    "-c model_provider=stub -c model_providers.stub.name=stub "
+    f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")}}
+json.dump({"providerInstances": {"claudeAgent": claude, "codex": codex}}, open(path, "w"), indent=2)
+' "$tmp/t3/userdata/settings.json" "$(head -n 1 "$tmp/stub-anthropic.port")" "$(head -n 1 "$tmp/stub-openai.port")"
+  chown "$TOURIKOS_USER:" "$tmp/t3/userdata/settings.json"
+  # Codex offers apply_patch only to models of its catalog, and not to those that call tools from code
+  codex_model=$(box "$bin/codex" debug models 2>/dev/null | python3 -I -c '
+import json, sys
+print(next(model["slug"] for model in json.load(sys.stdin)["models"]
+           if model.get("apply_patch_tool_type") and not model.get("tool_mode")))')
+  t3_unit=tourikos-check-$MODULE-t3-$$.service
+  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+    --working-directory="$tmp" --setenv=T3CODE_HOME="$tmp/t3" \
+    --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    "$bin/t3" serve --base-dir "$tmp/t3" --port "$(free_port)" --host 127.0.0.1 --no-browser
+  wait_for_file "$tmp/t3/userdata/server-runtime.json" || die "T3 didn't write its server-runtime.json"
+  slices_before=$(agent_slices)
+  for pair in claude:claudeAgent:claude-haiku-5-5 "codex:codex:$codex_model"; do
+    IFS=: read -r harness provider model <<<"$pair"
+    t3 project add "$tmp/work-$harness" >/dev/null
+    thread[$harness]=$(t3 thread start --provider "$provider" --model "$model" --wait --json "$tmp/work-$harness" go 2>&1) || true
+  done
+  mapfile -t t3_slices < <(comm -13 <(echo "$slices_before") <(agent_slices))
+
+  for harness in claude codex; do
+    work=$tmp/work-$harness
+    first=10
+    if [[ $harness == claude ]]; then first=11; fi
+    assert "a turn of edits through T3 completes [$harness]" completed "$harness"
+    for index in "${!SYNTAX_TYPES[@]}"; do
+      assert "a syntax error in a .${SYNTAX_TYPES[index]} file reaches the edit's tool result [$harness]" \
+        told "$harness" "Syntax error in $work/plain/bad.${SYNTAX_TYPES[index]}: " "1_$((index + 1))" "1_$((index + 2))" 1
+    done
+    assert "an edit that adds a type error gets that error as new, in its own tool result [$harness]" \
+      told "$harness" $'1 new error in typecheck:\n  src/a.ts:1:14: '"$TYPE_ERROR" "1_$first" "1_$((first + 1))" 1
+    assert "the errors seeded before the worktree was made reach no request [$harness]" told "$harness" "src/old.ts" 0 0 0
+    assert "the edit that fixes it gets clean again [$harness]" \
+      told "$harness" "typecheck: clean again" "1_$((first + 1))" "1_$((first + 2))" 1
+    assert "a slow check's result arrives as a note, with the next command's result [$harness]" \
+      told "$harness" "src/a.txt:1: marker two found" "1_$((first + 4))" "1_$((first + 5))" 1
+    assert "the result of the edit before it is never delivered [$harness]" told "$harness" "marker one found" 0 0 0
+    assert "a result that isn't there when the turn ends comes back through Stop [$harness]" \
+      told "$harness" "src/a.txt:1: marker three found" "1_$((first + 5))" 2_1 any
+  done
+fi
+
+rig_checks() {
+  python3 -I -c '
+import json, sys, tomllib
+profile, baseline = sys.argv[1:]
+checks = tomllib.load(open(profile, "rb")).get("checks", {})
+found = json.load(open(baseline))
+problems = [f"{name} did not run: it has no baseline" for name in checks if name not in found]
+for name, entry in found.items():
+    code, findings = entry["exit"], entry["findings"]
+    seconds, total = entry["seconds"], sum(findings.values())
+    print(f"{name} exit {code} in {seconds} s, {total} findings", end="; ")
+print()
+sys.exit("; ".join(problems) if problems or not checks else 0)
+' "$1/.git/tourikos/profile.toml" "$(state_of "$2")/baseline.json"
+}
+
+detected() {
+  box env -C "$1" tourikos-profile init >/dev/null &&
+    python3 -I -c 'import sys, tomllib; print(*tomllib.load(open(sys.argv[1], "rb"))["checks"])' "$1/.git/tourikos/profile.toml"
+}
+
+installed_and_ran() {
+  ! grep -q 'failed' "$tmp/rig/$1.out" && rig_checks "$tmp/rig/$1" "$tmp/rig/$1-wt" || { cat "$tmp/rig/$1.out"; return 1; }
+}
+
+declare -A RIG_CHECKS=(
+  [site]="typecheck lint"
+  [desktop-app]="test"
+  [next-web]="typecheck"
+  [spring-api]="compile test"
+  [monorepo]="typecheck-mobile test-mobile typecheck-web lint-web typecheck-convex typecheck-shared test-shared"
+)
+if [[ ! -d /srv/mirrors/site.git ]]; then
+  skip "profiles and baselines of the five rig repos" "needs the rig mirrors in /srv/mirrors"
+else
+  as_user mkdir "$tmp/rig"
+  for repo in "${RIG_REPOS[@]}"; do
+    clone=$tmp/rig/$repo
+    as_user git clone -q "/srv/mirrors/$repo.git" "$clone"
+    assert_match "tourikos-profile init writes $repo's profile: ${RIG_CHECKS[$repo]}" "^${RIG_CHECKS[$repo]}\$" \
+      detected "$clone"
+    # next-web's first yarn install needs more than the 3 GB that a 6 GB box gives a worktree's install
+    in_user_manager env -C "$clone" TOURIKOS_WORLD_MEMORY_MAX=5G git worktree add -q "$clone-wt" -b "check-$$" \
+      >"$tmp/rig/$repo.out" 2>&1 || true
+    wait_for_runner "$clone-wt" 280 >/dev/null || true
+    summary=$(rig_checks "$clone" "$clone-wt" 2>&1 | head -n 1) || true
+    assert "a new worktree of $repo installs, and every check of its profile runs: ${summary%; }" installed_and_ran "$repo"
+    typechecks=0
+    for name in ${RIG_CHECKS[$repo]}; do
+      if [[ $name == typecheck* ]]; then typechecks=$((typechecks + 1)); fi
+    done
+    if [[ $typechecks -gt 0 ]]; then
+      warm_pids=$(servers "$clone-wt" | cut -d' ' -f1)
+      assert "the baseline left one warm server per typecheck of $repo: $(wc -w <<<"$warm_pids"), holding $(rss_mb $warm_pids) MB" \
+        test "$(wc -w <<<"$warm_pids")" = "$typechecks"
+      # the next repo's install needs that memory
+      kill $warm_pids 2>/dev/null || true
+    fi
+  done
+fi
+
+as_user ln -s "$wt" "$tmp/ts-link"
+box env -C "$wt" tourikos-check >/dev/null 2>&1 || true
+echo 'export const one: number = "one";' | as_user tee "$wt/src/a.ts" >/dev/null
+hook claude PreToolUse "check-$$-link" "$tmp/ts-link/src/a.ts" >/dev/null
+assert_match "an edit through a symlink to the worktree gets the checks' result too" \
+  $'\n1 new error in typecheck:\n  src/a\\.ts:1:14: TS2322: ' hook claude PostToolUse "check-$$-link" "$tmp/ts-link/src/a.ts"
+wait_for_runner "$wt" 20 >/dev/null || true
+
+nothing_runs() {
+  ! pgrep -u "$TOURIKOS_USER" -af "checks\\.py (run|check).*$tmp|slow\\.sh|$tmp.*tsc"
+}
+assert "no runner and no check of this check is left running" nothing_runs
+
+servers_end() {
+  local folder
+  for folder in $(servers "$tmp" | cut -d' ' -f2); do
+    rm -rf "$folder"
+  done
+  for _ in {1..100}; do
+    if [[ -z $(servers "$tmp") ]]; then return 0; fi
+    sleep 0.1
+  done
+  servers "$tmp"
+  return 1
+}
+assert "no tourikos-tsc server of this check is left 10 s after its folders are gone" servers_end
+
+finish

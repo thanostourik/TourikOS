@@ -24,6 +24,9 @@ SIMILARITY = 0.6
 ERROR_WORDS = re.compile(r"(?i)error|denied|not found|fatal|fail|cannot|no such|refused|killed")
 SPAWN_FAILURE = re.compile(r"exec_command failed|failed to parse function arguments")
 FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"}
+CUT = re.compile(r"\d+ tokens truncated|\[\d+ characters truncated\]|Warning: truncated output \(")
+OUTPUT_FILTER = re.compile(r"\s*(?:2>&1\s*)?(?:\|\s*(?:tail|head|grep|rg|sed|awk|wc|cut|tee)\b|>\s*[^&\s])")
+RERUN_WINDOW = 4
 EXEC_COMMAND = re.compile(r"""exec_command\(\s*\{\s*["']?cmd["']?\s*:\s*("(?:[^"\\]|\\.)*"|`[^`]*`)""")
 
 
@@ -48,6 +51,7 @@ class Call:
     steps: list[str] = field(default_factory=list)
     subcause: str = ""
     sandbox: str = ""
+    long_output: str = ""
 
 
 def epoch(iso: str):
@@ -73,6 +77,12 @@ def excerpt(text: str):
     middle = text[ERROR_LIMIT // 2 : -ERROR_LIMIT // 2]
     error_lines = [line[:200] for line in middle.splitlines() if ERROR_WORDS.search(line)][:20]
     return "\n[...]\n".join([text[: ERROR_LIMIT // 2], *error_lines, text[-ERROR_LIMIT // 2 :]])
+
+
+def long_output(output: str):
+    if CUT.search(output):
+        return "cut"
+    return "saved to a file" if "<persisted-output>" in output else ""
 
 
 def parse_claude(path: Path, seen: set[str]):
@@ -127,6 +137,7 @@ def claude_call(session, use_record, use, result_record, result):
         exit_code=int(exit_match.group(1)) if exit_match else (0 if tool == "Bash" and not failed else None),
         failed=failed,
         error=excerpt(output) if failed else "",
+        long_output=long_output(output) if tool == "Bash" else "",
     )
 
 
@@ -213,6 +224,7 @@ def codex_calls(path: Path, turns: list[tuple[float, str]]):
         if name == "exec_command":
             call.tool = "shell"
             call.command = json_field(arguments, "cmd")
+            call.long_output = long_output(output)
             running = header_number(r"Process running with session ID (\d+)", output, int)
             if running is not None:
                 open_processes[("session", running)] = call
@@ -240,6 +252,7 @@ def codex_calls(path: Path, turns: list[tuple[float, str]]):
                 continue
             call.tool = "shell"
             call.command = decode_js_string(commands[0]) if commands else ""
+            call.long_output = long_output(output)
             cell = header_number(r"Script running with cell ID (\d+)", output, int)
             if cell is not None:
                 open_processes[("cell", cell)] = call
@@ -277,7 +290,9 @@ def codex_item_call(session, project, payload, item):
         exit_code = int(exit_code) if exit_code is not None else None
         failed = item.get("status") == "failed" or bool(exit_code)
         error = excerpt(item.get("aggregated_output", "")) if failed else ""
-        return Call("codex", session, project, start, "shell", command, duration, exit_code, failed, error)
+        call = Call("codex", session, project, start, "shell", command, duration, exit_code, failed, error)
+        call.long_output = long_output(item.get("aggregated_output", ""))
+        return call
     if item["type"] == "McpToolCall":
         tool = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
         failed = item.get("status") == "failed"
@@ -348,6 +363,7 @@ def continue_process(open_processes, arguments, output, blocked):
     if call is None:
         return
     call.duration = (call.duration or 0.0) + blocked
+    call.long_output = call.long_output or long_output(output)
     if key[0] == "session":
         exit_code = re.search(r'Process exited with code (-?\d+)|"exit_code":\s*(-?\d+)', output)
         if exit_code:
@@ -418,6 +434,7 @@ SUBCOMMAND_TOOLS = {
     "poetry",
     "pytest",
     "vagrant",
+    "tourikos-job",
     "flutter",
     "dart",
     "rails",
@@ -654,8 +671,13 @@ def report(calls: list[Call]):
         f"Share is of the {len(real_failures):,} real failures. Retry turns and time lost come from retry chains.",
         cause_table(failed, len(real_failures)),
         "## Sub-causes",
-        "Each environment cause split by the rules in `causes.py`. Claimed: the Phase 1 module that removes it.",
+        "Each environment cause split by the rules in `causes.py`. Claimed: the module that removes it.",
         subcause_table(failed),
+        "## Reruns after long output",
+        "Shell calls whose output the harness cut or saved to a file. A work command is one that is not a file read. "
+        f"A rerun is one of the next {RERUN_WINDOW} shell calls of the session that runs the same or a similar command "
+        "(the retry rule's similarity), unchanged or with an output filter. So the count is an upper bound.",
+        long_output_table(calls),
         "## Failure kinds",
         kind_table(failed, len(real_failures)),
         "## Unclassified error lines",
@@ -729,6 +751,57 @@ def subcause_table(failed):
             )
         )
     return table(["Cause", "Sub-cause", "Claimed by", "Failed calls", "Sessions", "Retry turns", "Time lost min"], rows)
+
+
+def unfiltered(command):
+    return OUTPUT_FILTER.split(command.strip(), maxsplit=1)[0][:500]
+
+
+def long_output_table(calls):
+    by_session = defaultdict(list)
+    for call in calls:
+        if call.tool in ("Bash", "shell"):
+            by_session[(call.harness, call.session)].append(call)
+    shell = Counter()
+    groups = defaultdict(lambda: {"calls": 0, "work": 0, "reruns": 0, "seconds": 0.0})
+    for (harness, _), session_calls in by_session.items():
+        session_calls.sort(key=lambda call: call.start)
+        shell[harness] += len(session_calls)
+        for index, call in enumerate(session_calls):
+            if not call.long_output:
+                continue
+            group = groups[(harness, call.long_output)]
+            group["calls"] += 1
+            if call.family in QUICK:
+                continue
+            group["work"] += 1
+            command = unfiltered(call.command)
+            rerun = next(
+                (
+                    later
+                    for later in session_calls[index + 1 : index + 1 + RERUN_WINDOW]
+                    if later.family == call.family
+                    and (later.command.strip() == call.command.strip() or OUTPUT_FILTER.search(later.command))
+                    and difflib.SequenceMatcher(None, command, unfiltered(later.command)).ratio() >= SIMILARITY
+                ),
+                None,
+            )
+            if rerun:
+                group["reruns"] += 1
+                group["seconds"] += rerun.duration or 0.0
+    rows = [
+        (
+            harness,
+            f"{shell[harness]:,}",
+            state,
+            f"{group['calls']:,}",
+            f"{group['work']:,}",
+            group["reruns"],
+            minutes(group["seconds"]),
+        )
+        for (harness, state), group in sorted(groups.items())
+    ]
+    return table(["Harness", "Shell calls", "Output", "Calls", "Work commands", "Rerun", "Rerun min"], rows)
 
 
 def kind_table(failed, real_total):

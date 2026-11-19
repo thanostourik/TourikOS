@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+
+[[ -x $LIB/worktree-ready ]] || die "needs worktree-ready from 81-worktrees: apply that module first"
+[[ -f /opt/node-packages/node_modules/typescript/package.json ]] ||
+  die "needs the TypeScript parser from 71-agent-packages: apply that module first"
+
+ensure_packages python3-yaml
+ensure_dir "$LIB" 755 root
+ensure_dir "$LIB/hooks" 755 root
+ensure_file "$LIB/checks.py" 644 root <"$MODULE_DIR/checks.py"
+ensure_file "$LIB/syntax.js" 644 root <"$MODULE_DIR/syntax.js"
+ensure_file "$LIB/tsc.js" 644 root <"$MODULE_DIR/tsc.js"
+ensure_file "$LIB/hooks/check-edit" 755 root <"$MODULE_DIR/check-edit"
+ensure_file /usr/local/bin/tourikos-check 755 root <"$MODULE_DIR/tourikos-check"
+ensure_file /usr/local/bin/tourikos-profile 755 root <"$MODULE_DIR/tourikos-profile"
+ensure_file /usr/local/bin/tourikos-tsc 755 root <"$MODULE_DIR/tourikos-tsc"
+ensure_hooks

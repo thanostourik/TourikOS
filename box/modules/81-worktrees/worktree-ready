@@ -111,6 +111,7 @@ pick_node() {
     values+=("${engines[i]}")
   done
   while IFS= read -r -d '' workflow; do
+    [[ -n $workflow ]] || continue
     while IFS= read -r value; do
       sources+=("node-version in $workflow")
       values+=("${value#*node-version:}")
@@ -171,6 +172,18 @@ if [[ ${1:-} == --list ]]; then
   exit
 fi
 
+if [[ ${1:-} == --node ]]; then
+  folder=${2:-.}
+  {
+    read -r _
+    read -r own_engines
+    read -r root_engines
+  } < <(package_fields "$worktree/$folder/package.json" "$worktree/package.json")
+  pick_node "$folder" "${own_engines:-}" "${root_engines:-}"
+  if [[ -n $node ]]; then echo "/opt/node-$node/bin"; fi
+  exit
+fi
+
 [[ $git_dir != "$common" ]] || exit
 log=$git_dir/tourikos/worktree-ready.log
 mkdir -p "${log%/*}" || exit
@@ -213,6 +226,16 @@ else
 fi
 echo "scope: $scope"
 
+in_scope() {
+  n=$((n + 1))
+  if [[ $scope == MemoryMax=* ]]; then
+    systemd-run --user --scope --quiet --collect --unit="tourikos-worktree-ready-$$-$n" \
+      -p MemoryMax="$TOURIKOS_WORLD_MEMORY_MAX" -p MemorySwapMax=0 -- "$@"
+  else
+    "$@"
+  fi
+}
+
 n=0
 for folder in "${folders[@]}"; do
   dir=$worktree/$folder
@@ -240,17 +263,11 @@ for folder in "${folders[@]}"; do
   pick_node "$folder" "${own_engines:-}" "${root_engines:-}"
   path=$PATH
   if [[ -n $node ]]; then path=/opt/node-$node/bin:$PATH; fi
-  n=$((n + 1))
-  run=(env -C "$dir" PATH="$path" timeout -k 10s 10m "${command[@]}")
-  if [[ $scope == MemoryMax=* ]]; then
-    run=(systemd-run --user --scope --quiet --collect --unit="tourikos-worktree-ready-$$-$n"
-      -p MemoryMax="$TOURIKOS_WORLD_MEMORY_MAX" -p MemorySwapMax=0 -- "${run[@]}")
-  fi
   where=
   if [[ $folder != . ]]; then where=" in $folder/"; fi
   echo "install$where: ${command[*]}, Node ${node:-first on PATH} ($node_source), scope ${scope%%,*}"
   started=$EPOCHREALTIME
-  "${run[@]}" </dev/null 4>&-
+  in_scope env -C "$dir" PATH="$path" timeout -k 10s 10m "${command[@]}" </dev/null 4>&-
   status=$?
   seconds=$(elapsed "$started")
   echo "install$where: exit $status after $seconds s"
@@ -261,6 +278,55 @@ for folder in "${folders[@]}"; do
     failed=yes
   fi
 done
+
+profile=$common/tourikos/profile.toml
+commands=()
+if [[ -f $profile ]]; then
+  mapfile -d '' commands < <(python3 -I -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as file:
+    commands = tomllib.load(file).get("install", {}).get("commands", [])
+if not isinstance(commands, list) or not all(isinstance(command, str) for command in commands):
+    sys.exit("install.commands is not a list of strings")
+for command in commands:
+    sys.stdout.write(command + "\0")
+' "$profile")
+  if ! wait $!; then
+    commands=()
+    parts+=("profile install failed: $profile is not a profile")
+    failed=yes
+  fi
+fi
+if [[ ${#commands[@]} -gt 0 ]]; then
+  {
+    read -r _
+    read -r _
+    read -r root_engines
+  } < <(package_fields "$worktree/package.json" "$worktree/package.json")
+  pick_node . "" "${root_engines:-}"
+  path=$PATH
+  if [[ -n $node ]]; then path=/opt/node-$node/bin:$PATH; fi
+  started=$EPOCHREALTIME
+  for command in "${commands[@]}"; do
+    echo "profile install: $command, Node ${node:-first on PATH} ($node_source), scope ${scope%%,*}"
+    in_scope env -C "$worktree" PATH="$path" timeout -k 10s 10m bash -c "$command" </dev/null 4>&-
+    status=$?
+    echo "profile install: exit $status"
+    if [[ $status -ne 0 ]]; then break; fi
+  done
+  seconds=$(elapsed "$started")
+  if [[ $status -eq 0 ]]; then
+    parts+=("profile install: $(count ${#commands[@]} command) in $seconds s")
+  else
+    parts+=("profile install failed (exit $status): $command")
+    failed=yes
+  fi
+fi
+
+if [[ -x /usr/local/bin/tourikos-check ]]; then
+  echo "baseline: tourikos-check --baseline, scope ${scope%%,*}"
+  in_scope env -C "$worktree" setsid -f /usr/local/bin/tourikos-check --baseline </dev/null >/dev/null 2>&1 4>&-
+fi
 
 if [[ -n $copied ]]; then parts+=("$copied"); fi
 if [[ ${#parts[@]} -eq 0 ]]; then parts=("nothing listed in .worktreeinclude and no lockfile"); fi

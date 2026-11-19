@@ -1,0 +1,21 @@
+{
+  "claude": {
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/tell claude"}]}
+    ],
+    "PostToolUseFailure": [
+      {"hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/tell claude"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/tell claude"}]}
+    ]
+  },
+  "codex": {
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/tell codex"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/tell codex"}]}
+    ]
+  }
+}

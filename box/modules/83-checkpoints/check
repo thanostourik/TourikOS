@@ -88,16 +88,15 @@ hook_is_quiet() {
 
 assert_match "the hook, the helper, and tourikos-undo are installed" $'^755 0:0\n644 0:0\n755 0:0$' \
   stat -c '%a %u:%g' "$LIB/checkpoint" "$LIB/checkpoints.py" /usr/local/bin/tourikos-undo
-assert "managed-settings.json is the module's file and valid JSON" bash -c '
-cmp "$1" /etc/claude-code/managed-settings.json &&
-  python3 -I -c "import json, sys; json.load(open(sys.argv[1]))" /etc/claude-code/managed-settings.json' \
-  _ "$MODULE_DIR/managed-settings.json"
-assert "config.toml is the module's file, and Codex's hook command is the checkpoint" bash -c '
-cmp "$1" /etc/codex/config.toml && python3 -I -c "
-import sys, tomllib
-command = tomllib.load(open(sys.argv[1], \"rb\"))[\"hooks\"][\"UserPromptSubmit\"][0][\"hooks\"][0][\"command\"]
-sys.exit(command != \"/usr/local/lib/tourikos/checkpoint codex\" and command)" /etc/codex/config.toml' \
-  _ "$MODULE_DIR/config.toml"
+assert "the hook fragment is installed" cmp "$MODULE_DIR/hooks.json" "/etc/tourikos/hooks.d/$MODULE.json"
+assert "both box-wide hook files hold the fragment's hooks" python3 -I -c '
+import json, sys, tomllib
+built = {"claude": json.load(open("/etc/claude-code/managed-settings.json"))["hooks"],
+         "codex": tomllib.load(open("/etc/codex/config.toml", "rb"))["hooks"]}
+missing = [f"{harness} {event}" for harness, events in json.load(open(sys.argv[1])).items()
+           for event, groups in events.items() for group in groups if group not in built[harness].get(event, [])]
+sys.exit(", ".join(missing) or 0)
+' "$MODULE_DIR/hooks.json"
 assert_match "checkpoint reflogs never expire" $'^never\nnever$' \
   bash -c 'git config --system --get-all "$1.reflogExpire" && git config --system --get-all "$1.reflogExpireUnreachable"' _ "$P"
 
@@ -304,11 +303,9 @@ wait_for_file() {
 }
 
 start_stub() {
-  local kind=$1 script=$2 port_file=$tmp/stub-$3.port
-  python3 -I "$BOX_DIR/stub/$kind.py" "$tmp/stub-$3.log" "$script" >"$port_file" 2>/dev/null &
+  python3 -I "$BOX_DIR/stub/$1.py" "$tmp/stub-$1.log" "$2" >"$tmp/stub-$1.port" 2>/dev/null &
   stubs+=($!)
-  wait_for_file "$port_file" || die "the $kind stub didn't start"
-  head -n 1 "$port_file"
+  wait_for_file "$tmp/stub-$1.port" || die "the $1 stub didn't start"
 }
 
 scenario_fixture() {
@@ -365,8 +362,8 @@ codex_out=$tmp/codex-out
 as_user mkdir "$claude_out" "$codex_out" "$tmp/t3" "$tmp/t3/userdata"
 turn_script "$claude_out" >"$tmp/claude-turns.json"
 turn_script "$codex_out" >"$tmp/codex-turns.json"
-anthropic_port=$(start_stub anthropic "$tmp/claude-turns.json" anthropic)
-openai_port=$(start_stub openai "$tmp/codex-turns.json" openai)
+start_stub anthropic "$tmp/claude-turns.json"
+start_stub openai "$tmp/codex-turns.json"
 
 t3_home=$tmp/t3
 t3_port=$(free_port)
@@ -386,7 +383,7 @@ if worlds == "yes":
     claude["config"] = {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}
     codex["environment"] = [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}]
 json.dump({"providerInstances": {"claudeAgent": claude, "codex": codex}}, open(path, "w"), indent=2)
-' "$t3_home/userdata/settings.json" "$worlds" "$anthropic_port" "$openai_port"
+' "$t3_home/userdata/settings.json" "$worlds" "$(head -n 1 "$tmp/stub-anthropic.port")" "$(head -n 1 "$tmp/stub-openai.port")"
 chown "$TOURIKOS_USER:" "$t3_home/userdata/settings.json"
 
 t3_unit=tourikos-check-t3-$$.service

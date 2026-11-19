@@ -9,10 +9,7 @@ ensure_dir "$LIB" 755 root
 ensure_file "$LIB/checkpoint" 755 root <"$MODULE_DIR/checkpoint"
 ensure_file "$LIB/checkpoints.py" 644 root <"$MODULE_DIR/checkpoints.py"
 ensure_file /usr/local/bin/tourikos-undo 755 root <"$MODULE_DIR/tourikos-undo"
-ensure_dir /etc/claude-code 755 root
-ensure_file /etc/claude-code/managed-settings.json 644 root <"$MODULE_DIR/managed-settings.json"
-ensure_dir /etc/codex 755 root
-ensure_file /etc/codex/config.toml 644 root <"$MODULE_DIR/config.toml"
+ensure_hooks
 ensure_git_config 'gc.*refs/worktree/tourikos/checkpoints/*.reflogExpire' never
 ensure_git_config 'gc.*refs/worktree/tourikos/checkpoints/*.reflogExpireUnreachable' never
 ensure_instructions

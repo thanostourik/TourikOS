@@ -1,0 +1,22 @@
+{
+  "claude": {
+    "PreToolUse": [
+      {"matcher": "Edit|Write|NotebookEdit",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit claude"}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Edit|Write|NotebookEdit",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit claude"}]}
+    ]
+  },
+  "codex": {
+    "PreToolUse": [
+      {"matcher": "apply_patch",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit codex"}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "apply_patch",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit codex"}]}
+    ]
+  }
+}

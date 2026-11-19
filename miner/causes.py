@@ -182,6 +182,7 @@ RULES = [
     ),
 ]
 COMPILED = [(cause, kind, re.compile(pattern)) for cause, kind, pattern in RULES]
+GIT_USAGE = re.compile(r"(?m)^usage: git\b")
 
 
 def classify(call):
@@ -193,6 +194,9 @@ def classify(call):
     tool_messages = "\n".join(TOOL_MESSAGE.findall(call.error))
     if call.exit_code == 1 and reads_only and not tool_messages:
         return "non-zero exit as an answer", "not a failure"
+    # git exits 129 on a usage error, the code a shell gives a command that SIGHUP killed
+    if call.exit_code == 129 and GIT_USAGE.search(call.error):
+        return "bad command usage", "agent"
     text = tool_messages if reads_only else call.error
     text += f"\nexit code {call.exit_code}" if call.exit_code is not None else ""
     for cause, kind, pattern in COMPILED:
@@ -227,6 +231,10 @@ PACKAGE_CACHE = re.compile(
 )
 
 
+OWN_TIMEOUT = re.compile(r"(?:^|[\s;&|(])timeout\s+(?:-\S+\s+)*\d")
+KILL_BY_PATTERN = re.compile(r"\bp(?:kill|grep)\s+(?:-\S+\s+)*-\w*f")
+
+
 def matching(pattern):
     compiled = re.compile(pattern)
     return lambda call: bool(compiled.search(call.error))
@@ -238,6 +246,14 @@ def database_data_folder(call):
 
 def codex_sandbox(call):
     return call.harness == "codex" and bool(CODEX_SANDBOX.search(call.error))
+
+
+def own_timeout(call):
+    return bool(OWN_TIMEOUT.search(call.command))
+
+
+def killed_own_shell(call):
+    return call.harness == "claude" and call.exit_code == 144 and bool(KILL_BY_PATTERN.search(call.command))
 
 
 def repo_file(call):
@@ -284,6 +300,15 @@ SUBCAUSES = {
         ),
     ],
     "gh deprecated-API error": [("gh deprecated-API error", "step 2", lambda call: True)],
+    "timed out": [
+        ("browser timeout", "none", matching(r"Timeout \d+ms exceeded|TimeoutError|was not visible within")),
+        ("the agent's own `timeout`", "85-jobs", own_timeout),
+    ],
+    "killed by signal": [
+        ("interrupted", "none", lambda call: call.exit_code == 130),
+        ("`pkill -f` matched its own shell", "85-jobs", killed_own_shell),
+        ("the agent's own `timeout`", "85-jobs", own_timeout),
+    ],
     "browser automation failed": [
         ("T3's preview tools", "91-browser", lambda call: call.tool.startswith("mcp__t3-code__preview_")),
         ("Codex's in-app browser", "91-browser", lambda call: call.tool.startswith("mcp__cua_repl__")),

@@ -305,6 +305,64 @@ with open(sys.argv[1], "rb") as toml, open(sys.argv[2], encoding="utf-8", newlin
   CHANGED=$any
 }
 
+ensure_hooks() {
+  local source=$MODULE_DIR/hooks.json claude codex any=no
+  [[ -f $source ]] || die "ensure_hooks: $source is missing"
+  ensure_dir /etc/tourikos 755 root
+  ensure_dir /etc/tourikos/hooks.d 755 root
+  ensure_file "/etc/tourikos/hooks.d/$MODULE.json" 644 root <"$source"
+  if [[ $CHANGED == yes ]]; then any=yes; fi
+  ensure_dir /etc/claude-code 755 root
+  ensure_dir /etc/codex 755 root
+  claude=$(mktemp)
+  codex=$(mktemp)
+  python3 -I -c '
+import glob, json, sys, tomllib
+folder, claude_path, codex_path = sys.argv[1:]
+hooks = {"claude": {}, "codex": {}}
+for path in sorted(glob.glob(f"{folder}/*.json")):
+    try:
+        with open(path, encoding="utf-8") as file:
+            for harness, events in json.load(file).items():
+                for event, groups in events.items():
+                    if not isinstance(groups, list):
+                        raise TypeError(f"{harness} {event} is not a list")
+                    hooks[harness].setdefault(event, []).extend(groups)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        sys.exit(f"{path} is not a hook fragment: {error!r}")
+
+def toml(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(map(toml, value)) + "]"
+    return "{ " + ", ".join(f"{key} = {toml(item)}" for key, item in value.items()) + " }"
+
+text = "[hooks]\n" + "".join(
+    f"{event} = [\n" + "".join(f"  {toml(group)},\n" for group in groups) + "]\n"
+    for event, groups in hooks["codex"].items())
+try:
+    same = tomllib.loads(text) == {"hooks": hooks["codex"]}
+except tomllib.TOMLDecodeError:
+    same = False
+if not same:
+    sys.exit("the Codex hooks of the fragments have no TOML form:\n" + text)
+with open(claude_path, "w", encoding="utf-8") as file:
+    file.write(json.dumps({"hooks": hooks["claude"]}, indent=2) + "\n")
+with open(codex_path, "w", encoding="utf-8") as file:
+    file.write(text)
+' /etc/tourikos/hooks.d "$claude" "$codex" || die "ensure_hooks: can't build the hook files from /etc/tourikos/hooks.d"
+  _install_file "$claude" /etc/claude-code/managed-settings.json 644 0:0 /etc/claude-code/managed-settings.json
+  if [[ $CHANGED == yes ]]; then any=yes; fi
+  _install_file "$codex" /etc/codex/config.toml 644 0:0 /etc/codex/config.toml
+  if [[ $CHANGED == yes ]]; then any=yes; fi
+  CHANGED=$any
+}
+
 _skill_field() {
   local line seen=no
   while IFS= read -r line; do
