@@ -68,7 +68,7 @@ if [ -e "$tmp/tunnel-down" ]; then
   echo "the check's tunnel is down" >&2
   exit 1
 fi
-echo "https://$NAME:\$2"
+echo "https://\$(cat "$tmp/tunnel-name" 2>/dev/null || echo "$NAME"):\$2"
 SH
   chmod 755 "$TUNNEL"
 }
@@ -402,7 +402,7 @@ restart_keeps_urls() {
 }
 
 tunnel_address() {
-  local png
+  local png renamed=box-1.tail1234.ts.net
   png=$(fact "$meet/a/facts" evidence)/preview-3000.png
   [[ $(out_of a published) == "https://$NAME:$pa/"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/" && -s $png &&
     $(out_of a published-path) == "https://$NAME:$pa/admin?tab=2"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/admin?tab=2" ]] ||
@@ -410,8 +410,14 @@ tunnel_address() {
   [[ $(state_file "$pa") == *"\"url\": \"https://$NAME:$pa/\"}" &&
     $(out_of a published-list) == "3000 https://$NAME:$pa/"$'\n'"3001 http://127.0.0.1:$praw/"* ]] ||
     { state_file "$pa"; out_of a published-list; return 1; }
-  [[ $(out_of a opens-1) -gt 0 && $(out_of a opens-1) == "$(out_of a opens-2)" ]] ||
-    { echo "preview-tunnel open $pa ran $(out_of a opens-1) times until the preview was published, and $(out_of a opens-2) times after 3 more calls"; return 1; }
+  [[ $(out_of a opens-1) -gt 0 && $(out_of a opens-2) == $(($(out_of a opens-1) + 2)) ]] ||
+    { echo "preview-tunnel open $pa ran $(out_of a opens-1) times until the preview was published, and $(out_of a opens-2) times after 2 more calls for it"; return 1; }
+  [[ $(out_of a logged-out) == "http://127.0.0.1:$pa/"$'\n'"note: the check's tunnel is down; until then this address opens only on the box itself" &&
+    $(out_of a logged-out-list) == "3000 http://127.0.0.1:$pa/"$'\n'* &&
+    $(out_of a renamed) == "https://$renamed:$pa/"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/" &&
+    $(out_of a renamed-list) == "3000 https://$renamed:$pa/"$'\n'* &&
+    $(line "$meet/a/named-back" 1) == "https://$NAME:$pa/" ]] ||
+    { out_of a logged-out; out_of a logged-out-list; out_of a renamed; out_of a renamed-list; out_of a named-back; return 1; }
   facts "$tmp/page-a-published" 'status=HTTP/1.1 200 OK' body=page-a || return 1
   [[ $(line "$meet/a/published-raw" 1) == "https://$NAME:$praw/" && $(cat "$meet/a/close-failing.exit") == 0 &&
     $(out_of a close-failing) == "closed the preview of port 3001"$'\n'"note: the tunnel still publishes https://$NAME:$praw/: the check's tunnel can't close; nothing answers there, and the gateway unpublishes it when it next starts" ]] ||
@@ -611,6 +617,15 @@ if [ "$side" = a ]; then
   chmod 755 "$out/bin/qrencode"
   PATH="$out/bin:$PATH" run qr-failing tourikos-preview 3000
   PATH=/nonexistent run qr-missing /usr/local/bin/tourikos-preview --qr 3000
+  : > "$meet/../tunnel-down"
+  run logged-out tourikos-preview 3000
+  run logged-out-list tourikos-preview list
+  rm "$meet/../tunnel-down"
+  echo box-1.tail1234.ts.net > "$meet/../tunnel-name"
+  run renamed tourikos-preview 3000
+  run renamed-list tourikos-preview list
+  rm "$meet/../tunnel-name"
+  run named-back tourikos-preview 3000
   : > "$meet/published"
 fi
 stage host-done
@@ -729,7 +744,7 @@ wait_for "$meet/published" || true
 rm -f "$tmp/state"/*
 cp "$STATE"/* "$tmp/state/" 2>/dev/null || true
 probe show "${pa:-1}" "$NAME:$pa" /marker >"$tmp/page-a-published" 2>&1 || true
-assert "once the tunnel is up, the same call prints the tunnel's address, the QR code's file in the evidence folder, and the loopback address as local; list and the state file hold the tunnel's address; when the tunnel fails to unpublish, close still ends the preview, says so in a note, and the gateway logs it" \
+assert "once the tunnel is up, the same call prints the tunnel's address, the QR code's file in the evidence folder, and the loopback address as local; list and the state file hold the tunnel's address; each call asks the tunnel again, so the address follows it: while it is down, as after a logout, the call and list give the loopback address and the tunnel's line, and under another name, as after a new login, the new address; when the tunnel fails to unpublish, close still ends the preview, says so in a note, and the gateway logs it" \
   tunnel_address
 assert "a second call leaves the PNG's inode alone, and --qr also draws the code in the terminal; when qrencode fails or is missing, the call says so in a note and exits 0" \
   qr_kept_and_drawn

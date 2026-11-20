@@ -14,9 +14,12 @@ others=
 outside=
 outside_made=no
 logged_in_here=no
+preview_inner=
 
 teardown() {
   local port
+  if [[ -n $preview_inner ]]; then as_user /usr/local/bin/tourikos-preview close "$preview_inner" >/dev/null 2>&1 || true; fi
+  preview_inner=
   if [[ $logged_in_here == yes ]]; then
     "$stand_in" down || true
     logged_in_here=no
@@ -253,7 +256,40 @@ key_is_gone() {
 }
 
 device_fetches() {
-  answers "$stand_in" device -fsS -m 10 "$url/"
+  answers "$stand_in" device -fsS -m 10 "$1"
+}
+
+logs_in_again() {
+  local control
+  read -r control _ <"$stand_in_state/ports"
+  tailscale logout || return 1
+  TOURIKOS_TAILSCALE_AUTHKEY=$(<"$stand_in_state/key") TOURIKOS_TAILSCALE_LOGIN_SERVER=http://127.0.0.1:$control \
+    TOURIKOS_TAILSCALE_HOSTNAME=box "$MODULE_DIR/apply" >/dev/null || return 1
+  is "$(backend_state)" Running && ports_are
+}
+
+new_login_lines() {
+  local published_before after
+  if [[ -x /usr/local/bin/tourikos-preview ]]; then
+    preview_inner=$first
+    published_before=$(as_user /usr/local/bin/tourikos-preview "$first" 2>&1 | sed -n 1p) || true
+    assert_match "stand-in: tourikos-preview $first publishes a preview port, as $published_before" \
+      "^http://$name:1[0-9]{4}/\$" echo "$published_before"
+  else
+    skip "stand-in: tourikos-preview before the logout and after the new login" "87-previews isn't installed"
+  fi
+  assert "stand-in: after tailscale logout and a new login, tailscale serve holds no entry" logs_in_again
+  url=$(as_user "$tunnel" open "$first" 2>&1) || true
+  assert_match "stand-in: open publishes the port again, as $url" "^http://$(box_name):$first\$" echo "$url"
+  assert_match "stand-in: the device fetches the page there" "^$marker\$" device_fetches "$url/"
+  if [[ -n $preview_inner ]]; then
+    after=$(as_user /usr/local/bin/tourikos-preview "$first" 2>&1 | sed -n 1p) || true
+    assert_match "stand-in: the same tourikos-preview call now gives $after, and the device fetches the page there" \
+      "^$marker\$" device_fetches "$after"
+    as_user /usr/local/bin/tourikos-preview close "$first" >/dev/null || true
+    preview_inner=
+  fi
+  as_user "$tunnel" close "$first" || true
 }
 
 neighbour_reaches_the_box() {
@@ -275,7 +311,7 @@ stand_in_lines() {
   open_lines stand-in
   assert "stand-in: Headscale gives no certificate, so the URL is http" is "${url%%://*}" http
 
-  assert_match "stand-in: a second tailnet member fetches the page through that URL" "^$marker\$" device_fetches
+  assert_match "stand-in: a second tailnet member fetches the page through that URL" "^$marker\$" device_fetches "$url/"
   tries=$("$stand_in" outsider "$url/" 2>&1) || true
   assert "stand-in: a neighbour outside the tailnet reaches the box's address on its side" neighbour_reaches_the_box "$tries"
   assert "stand-in: the neighbour gets no connection to the preview port on that address, the box's own address, or its tailnet address" \
@@ -288,6 +324,7 @@ stand_in_lines() {
     skip "stand-in: a world fetches the page, and 80-worlds' check passes with the tailnet up" "80-worlds isn't installed"
   fi
   close_lines stand-in
+  new_login_lines
   teardown
   assert "the check left the box as it found it: logged out, no entry, none of its units, no namespace" left_as_found
 }

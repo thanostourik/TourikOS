@@ -636,18 +636,23 @@ class Gateway:
                     left.append(f"{preview.url}/: {result[2] or f'preview-tunnel close exited {result[0]}'}")
         return left
 
+    # Asked at every call, also for a published preview: a logout of the tunnel removes its address,
+    # and a new login can publish it under another name.
     async def publish(self, preview):
         note = None
         async with preview.tunnel_calls:
-            if preview.url == preview.local and not preview.closed:
+            if not preview.closed:
+                url = preview.local
                 result = await tunnel("open", str(preview.port))
                 if result is None:
                     note = "the box has no tunnel, so this address opens only on the box itself"
                 elif result[0] or not re.fullmatch(r"https?://[^/\s]+", result[1]):
                     note = (f"{result[2] or f'preview-tunnel open exited {result[0]}'}; "
                             "until then this address opens only on the box itself")
-                elif not preview.closed:
-                    preview.url = result[1]
+                else:
+                    url = result[1]
+                if url != preview.url and not preview.closed:
+                    preview.url = url
                     preview.save()
         if preview.closed:
             raise Failure(f"the preview of port {preview.inner_port} was closed while it opened")

@@ -79,15 +79,20 @@ def remove(port, handler):
     tailscale("serve", "--yes", f"--{kind}={port}", "off")
 
 
-def open_port(port):
-    name, scheme = tunnel()
-    target = f"http://127.0.0.1:{port}"
-    said = tailscale("serve", "--bg", "--yes", f"--{scheme}={port}", target)
+def publishes(name, scheme, port, target):
     config = read("serve", "status")
     handler = config.get("TCP", {}).get(str(port), {})
     proxy = config.get("Web", {}).get(f"{name}:{port}", {}).get("Handlers", {}).get("/", {}).get("Proxy")
-    if not handler.get(scheme.upper()) or proxy != target:
-        raise Failure(f"tailscale serve didn't publish port {port}: {one_line(said.stdout + said.stderr)}")
+    return bool(handler.get(scheme.upper())) and proxy == target
+
+
+def open_port(port):
+    name, scheme = tunnel()
+    target = f"http://127.0.0.1:{port}"
+    if not publishes(name, scheme, port, target):
+        said = tailscale("serve", "--bg", "--yes", f"--{scheme}={port}", target)
+        if not publishes(name, scheme, port, target):
+            raise Failure(f"tailscale serve didn't publish port {port}: {one_line(said.stdout + said.stderr)}")
     print(f"{scheme}://{name}:{port}")
 
 

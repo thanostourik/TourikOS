@@ -23,7 +23,8 @@ local: http://127.0.0.1:14003/
 
 - The first line is the URL for the human. Put it in your reply instead of the `localhost` URL.
 - `tourikos-preview 3000 '/admin?tab=2'` prints the URL with that path.
-- The same call again prints the same URL. The preview ends with your world.
+- The same call again prints the same URL, or a new one if the box's tunnel changed. When the
+  human says the URL doesn't open, run it again. The preview ends with your world.
 - The server doesn't have to be up yet. Until something listens on the port, the URL shows a page
   that says so and reloads itself.
 - The page, its hot reload, and its redirects work as on `localhost`: the dev server sees
