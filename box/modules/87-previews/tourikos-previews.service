@@ -1,6 +1,9 @@
 [Unit]
 Description=TourikOS preview gateway
+# no start limit: hitting it fails the socket unit too, and only reset-failed brings it back
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/lib/tourikos/previews.py serve
 Restart=on-failure
+RestartSec=1s
