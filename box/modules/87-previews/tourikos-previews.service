@@ -1,0 +1,6 @@
+[Unit]
+Description=TourikOS preview gateway
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tourikos/previews.py serve
+Restart=on-failure

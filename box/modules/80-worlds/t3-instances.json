@@ -1,6 +1,4 @@
 {
   "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}},
-  "codex": {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}]},
-  "claudeNoWorld": {"driver": "claudeAgent", "displayName": "Claude (no world)"},
-  "codexNoWorld": {"driver": "codex", "displayName": "Codex (no world)"}
+  "codex": {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}]}
 }

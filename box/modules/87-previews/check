@@ -1,0 +1,879 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+UNITS=/etc/systemd/user
+STATE=/run/user/$TOURIKOS_UID/tourikos/previews
+TUNNEL=$LIB/preview-tunnel
+SKILL_FOLDERS=(/etc/claude-code/.claude/skills/human-preview /etc/codex/skills/human-preview)
+NAME=box.tail1234.ts.net
+GATEWAY='^/usr/bin/python3 -I /usr/local/lib/tourikos/previews[.]py'
+EVIDENCE=$TOURIKOS_HOME/.local/state/tourikos/evidence
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+meet=$tmp/meet
+cd "$tmp"
+
+background=()
+t3_unit=
+t3_slices=()
+host_inner=
+host_dead=
+tunnel_swapped=no
+started=$EPOCHSECONDS
+DROPIN=/run/user/$TOURIKOS_UID/systemd/user/tourikos-previews.service.d
+cleanup() {
+  local pid dir port
+  for pid in "${background[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
+  if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
+  # runuser doesn't pass a kill on to the host's server
+  pkill -f -- "$tmp/host\.log" 2>/dev/null || true
+  if [[ -e $DROPIN/check.conf ]]; then unrestricted_gateway || true; fi
+  for port in $host_inner $host_dead; do
+    as_user /usr/local/bin/tourikos-preview close "$port" >/dev/null 2>&1 || true
+  done
+  restore_tunnel
+  for dir in $(sed -n 's/^evidence=//p' "$meet"/*/facts 2>/dev/null); do
+    if [[ $dir == "$EVIDENCE"/?* && $dir != *..* ]]; then
+      rm -f "$dir"/preview-*.png
+      rmdir "$dir" 2>/dev/null || true
+    fi
+  done
+  if [[ -x /usr/local/bin/tourikos-job ]]; then as_user /usr/local/bin/tourikos-job list >/dev/null 2>&1 || true; fi
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+# The fake stands at the real path, so the gateway has no setting that only a check uses.
+# A program of 24-tailscale waits next to it; one left there by a killed check is put back too.
+fake_tunnel() {
+  if [[ -e $TUNNEL && ! -e $TUNNEL.check-aside ]]; then mv "$TUNNEL" "$TUNNEL.check-aside"; fi
+  tunnel_swapped=yes
+  cat >"$TUNNEL" <<SH
+#!/bin/sh
+echo "\$*" >> "$tmp/tunnel.log"
+if [ "\$1" = close ] && [ -e "$tmp/tunnel-close-fails" ]; then
+  echo "the check's tunnel can't close" >&2
+  exit 1
+fi
+if [ "\$1" = close ]; then
+  if [ -e "$tmp/tunnel-close-slow" ]; then sleep 4; fi
+  echo "closed \$2" >> "$tmp/tunnel.log"
+fi
+[ "\$1" = open ] || exit 0
+if [ -e "$tmp/tunnel-down" ]; then
+  echo "the check's tunnel is down" >&2
+  exit 1
+fi
+echo "https://$NAME:\$2"
+SH
+  chmod 755 "$TUNNEL"
+}
+
+restore_tunnel() {
+  [[ $tunnel_swapped == yes ]] || return 0
+  rm -f "$TUNNEL"
+  if [[ -e $TUNNEL.check-aside ]]; then mv "$TUNNEL.check-aside" "$TUNNEL"; fi
+  tunnel_swapped=no
+}
+
+wait_until_gateway_serves() {
+  preview list >/dev/null 2>&1 || true
+}
+
+restart_gateway() {
+  user_systemctl daemon-reload
+  user_systemctl restart tourikos-previews.service
+  wait_until_gateway_serves
+}
+
+# RestrictAddressFamilies refuses the gateway and its connectors an IPv6 socket, as a box without IPv6 does.
+# LimitNOFILE leaves the gateway so few descriptors that 80 held connections use them up.
+no_ipv6_sockets_and_few_descriptors() {
+  as_user mkdir -p "$DROPIN"
+  printf '[Service]\nRestrictAddressFamilies=AF_UNIX AF_INET\nLimitNOFILE=64\n' | as_user tee "$DROPIN/check.conf" >/dev/null
+  restart_gateway
+}
+
+unrestricted_gateway() {
+  rm -f "$DROPIN/check.conf"
+  rmdir "$DROPIN" 2>/dev/null || true
+  restart_gateway
+}
+
+connector_pids() {
+  pgrep -u "$TOURIKOS_UID" -f "$GATEWAY connect" | sort -n | paste -sd ' ' || true
+}
+
+free_port() {
+  python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for() {
+  local file missing
+  for _ in {1..600}; do
+    missing=no
+    for file in "$@"; do
+      if [[ ! -e $file ]]; then missing=yes; fi
+    done
+    if [[ $missing == no ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+probe() {
+  as_user python3 -I "$MODULE_DIR/check-http.py" "$@"
+}
+
+preview() {
+  as_user /usr/local/bin/tourikos-preview "$@"
+}
+
+# not --user-unit: for root it finds none of what the gateway wrote
+journal() {
+  journalctl _SYSTEMD_USER_UNIT=tourikos-previews.service "_UID=$TOURIKOS_UID" --since "@$started" --no-pager -o cat
+}
+
+logged() {
+  for _ in {1..20}; do
+    if [[ $(journal) == *"$1"* ]]; then return 0; fi
+    sleep 0.1
+  done
+  echo "the gateway's journal lacks: $1"
+  journal | tail -n 5
+  return 1
+}
+
+fact() {
+  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1 || true
+}
+
+facts() {
+  local file=$1 pair
+  shift
+  for pair in "$@"; do
+    [[ $(fact "$file" "${pair%%=*}") == "${pair#*=}" ]] ||
+      { echo "${pair%%=*} is '$(fact "$file" "${pair%%=*}")', wanted '${pair#*=}'"; cat "$file"; return 1; }
+  done
+}
+
+line() {
+  sed -n "$2p" "$1" 2>/dev/null || true
+}
+
+port_of() {
+  sed -n '1s|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' "$1" 2>/dev/null || true
+}
+
+ms() {
+  awk -v us="$1" 'BEGIN { printf "%.1f", us / 1000 }'
+}
+
+refuses() {
+  local port
+  for _ in {1..50}; do
+    for port in "$@"; do
+      if [[ $(fact <(probe show "$port" "127.0.0.1:$port" /marker) status) != 'no connection: Connection refused' ]]; then
+        sleep 0.1
+        continue 2
+      fi
+    done
+    return 0
+  done
+  echo "still open after 5 s, of $*: $(ss -ltnH | grep -oE ':14[0-9]{3} ' | paste -sd ' ')"
+  return 1
+}
+
+commands_installed() {
+  local unit
+  [[ $(stat -c '%a %U' "$LIB/previews.py") == '644 root' ]] && cmp "$LIB/previews.py" "$MODULE_DIR/previews.py" || return 1
+  [[ $(stat -c '%a %U' /usr/local/bin/tourikos-preview) == '755 root' ]] &&
+    cmp /usr/local/bin/tourikos-preview "$MODULE_DIR/tourikos-preview" || return 1
+  for unit in tourikos-previews.socket tourikos-previews.service; do
+    [[ $(stat -c '%a %U' "$UNITS/$unit") == '644 root' ]] && cmp "$UNITS/$unit" "$MODULE_DIR/$unit" || return 1
+  done
+  [[ $(readlink "$UNITS/sockets.target.wants/tourikos-previews.socket") == "$UNITS/tourikos-previews.socket" ]] &&
+    command -v qrencode >/dev/null
+}
+
+socket_listens() {
+  [[ $(user_systemctl is-enabled tourikos-previews.socket) == enabled &&
+    $(user_systemctl is-active tourikos-previews.socket) == active && -S /run/user/$TOURIKOS_UID/tourikos/previews.sock ]] ||
+    { user_systemctl status tourikos-previews.socket; return 1; }
+}
+
+skill_installed() {
+  local folder wrong name description
+  for folder in "${SKILL_FOLDERS[@]}"; do
+    prints_nothing diff -r "$MODULE_DIR/human-preview" "$folder" || return 1
+    wrong=$(find "$folder" \( -type f ! -perm 644 \) -o \( -type d ! -perm 755 \) -o ! -user root -o ! -group root)
+    [[ -z $wrong ]] || { echo "not root-owned with mode 644 or 755: $wrong"; return 1; }
+  done
+  name=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" name)
+  description=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" description)
+  [[ $name == human-preview && -n $description && $(printf %s "$description" | wc -c) -le 300 ]] ||
+    { echo "name: $name, description: $description"; return 1; }
+}
+
+exits_with() {
+  local wanted=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [[ $status -eq $wanted ]] || { echo "$* exited $status, wanted $wanted"; return 1; }
+}
+
+usage_errors_exit_2() {
+  exits_with 2 preview && exits_with 2 preview web && exits_with 2 preview 0 && exits_with 2 preview 70000 &&
+    exits_with 2 preview close && exits_with 2 preview close web && exits_with 2 preview list 3000 &&
+    exits_with 2 preview --port 3000 && exits_with 2 preview 3000 / extra && exits_with 2 preview ² &&
+    exits_with 2 preview close ³ && exits_with 0 preview --help
+}
+
+sentence_in_always_on_text() {
+  grep -qF 'a human' /etc/claude-code/CLAUDE.md && grep -qF 'needs `tourikos-preview <port>`.' /etc/claude-code/CLAUDE.md &&
+    [[ $(wc -c </etc/claude-code/CLAUDE.md) -le 4096 ]] ||
+    { echo "$(wc -c </etc/claude-code/CLAUDE.md) bytes"; grep -n preview /etc/claude-code/CLAUDE.md; return 1; }
+}
+
+no_tunnel_note() {
+  [[ $(line "$tmp/host-bare" 1) =~ ^http://127\.0\.0\.1:14[0-9]{3}/$ && $(wc -l <"$tmp/host-bare") == 2 &&
+    $(line "$tmp/host-bare" 2) == 'note: the box has no tunnel, so this address opens only on the box itself' ]] ||
+    { cat "$tmp/host-bare"; return 1; }
+}
+
+host_preview() {
+  local port
+  port=$(port_of "$tmp/host-first")
+  [[ $(cat "$tmp/host-first.exit") == 0 && $port =~ ^14[0-9]{3}$ && $(wc -l <"$tmp/host-first") == 2 &&
+    $(line "$tmp/host-first" 2) == "note: the check's tunnel is down; until then this address opens only on the box itself" ]] ||
+    { cat "$tmp/host-first"; return 1; }
+  [[ $(cat "$tmp/host-again") == "$(cat "$tmp/host-first")" && $(line "$tmp/host-path" 1) == "http://127.0.0.1:$port/a/b?c=1" &&
+    $(line "$tmp/host-slashless" 1) == "http://127.0.0.1:$port/a" && $(cat "$tmp/host-list") == "$host_inner http://127.0.0.1:$port/" ]] ||
+    { cat "$tmp/host-again" "$tmp/host-path" "$tmp/host-slashless" "$tmp/host-list"; return 1; }
+  facts "$tmp/host-page" 'status=HTTP/1.1 200 OK' body=page-host connection=close || return 1
+  [[ $(cat "$tmp/host-state") == "{\"world\": \"host\", \"holder\": null, \"inner_port\": $host_inner, \"preview_port\": $port, \"url\": \"http://127.0.0.1:$port/\"}" ]] ||
+    { cat "$tmp/host-state"; return 1; }
+}
+
+host_close() {
+  local port
+  port=$(port_of "$tmp/host-first")
+  [[ $(cat "$tmp/host-close") == "closed the preview of port $host_inner" && $(cat "$tmp/host-close-again") == "port $host_inner had no preview" &&
+    $(cat "$tmp/host-list-after") == 'no previews' && ! -e $STATE/$port.json ]] && refuses "$port" ||
+    { cat "$tmp/host-close" "$tmp/host-close-again" "$tmp/host-list-after"; ls "$STATE"; return 1; }
+  [[ $(port_of "$tmp/host-reopened") == $((port + 1)) ]] || { echo "after $port came: $(cat "$tmp/host-reopened")"; return 1; }
+  grep -qx "closed $port" "$tmp/tunnel.log" && [[ $(cat "$tmp/host-close-quiet") == "closed the preview of port $host_inner" ]] ||
+    { cat "$tmp/tunnel.log" "$tmp/host-close-quiet"; return 1; }
+  logged "preview-tunnel close $((port + 1)) exited 1: the check's tunnel can't close"
+}
+
+out_of() {
+  cat "$meet/$1/$2" 2>/dev/null || true
+}
+
+two_urls() {
+  [[ $pa =~ ^14[0-9]{3}$ && $pb =~ ^14[0-9]{3}$ && $pa != "$pb" && $(cat "$meet/a/first.exit") == 0 && $(cat "$meet/b/first.exit") == 0 ]] ||
+    { echo "a: $(out_of a first) $(out_of a first.err)"; echo "b: $(out_of b first) $(out_of b first.err)"; cat "$tmp"/world-?.log; return 1; }
+  facts "$tmp/page-a" 'status=HTTP/1.1 200 OK' body=page-a && facts "$tmp/page-b" 'status=HTTP/1.1 200 OK' body=page-b || return 1
+  [[ $(out_of a list) == "3000 http://127.0.0.1:$pa/"$'\n'"3001 http://127.0.0.1:$praw/"$'\n'"3005 http://127.0.0.1:$plate/"$'\n'"8080 http://127.0.0.1:$papi/" &&
+    $(out_of b list) == "3000 http://127.0.0.1:$pb/" ]] || { echo "a lists: $(out_of a list)"; echo "b lists: $(out_of b list)"; return 1; }
+}
+
+same_url_again() {
+  [[ $(out_of a again) == "$(out_of a first)" && $(line "$meet/a/path" 1) == "http://127.0.0.1:$pa/admin?tab=2" ]] ||
+    { out_of a first; out_of a again; out_of a path; return 1; }
+}
+
+preview_is_fast() {
+  [[ $(out_of a first.ms) -lt 1000 ]] && awk -v us="$(out_of a preview.us)" 'BEGIN { exit !(us > 0 && us < 500000) }' ||
+    { echo "the opening call: $(out_of a first.ms) ms; median: $(out_of a preview.us) us"; return 1; }
+}
+
+server_sees_localhost() {
+  facts "$tmp/battery" 'seen-first=GET /headers?a=1 HTTP/1.1' seen-host=localhost:3000 seen-origin=http://localhost:3000 \
+    'seen-referer=http://localhost:3000/some/page?x=1' seen-connection=close seen-keep-alive=none seen-hidden=0 \
+    seen-loopback-origin=http://localhost:3000 seen-no-host=localhost:3000
+}
+
+websocket_accepted() {
+  facts "$meet/a/direct-websocket" ws-status=Unauthorized &&
+    facts "$tmp/battery" 'ws-status=HTTP/1.1 101 Switching Protocols' ws-accept=True 'ws-hello=hello from page-a' \
+      'ws-echo=bytes after the upgrade'
+}
+
+redirects_come_back() {
+  local public=https%3A%2F%2Fbox.tail1234.ts.net%3A
+  facts "$tmp/battery" "redirect-https=302 https://$NAME:$pa/landed?x=1" "redirect-loopback=302 http://127.0.0.1:$pa/landed?x=1" \
+    "redirect-ip=302 https://$NAME:$pa" "redirect-api=302 https://$NAME:$papi/login?next=/" \
+    'redirect-unknown=302 http://localhost:9999/' 'redirect-longer-port=302 http://localhost:30001/' \
+    'redirect-relative=302 /login?next=http%3A%2F%2Flocalhost%3A3000%2Fdash' \
+    "redirect-own=302 https://$NAME:$pa/login?next=http://localhost:3000/dash" &&
+    facts "$tmp/battery" "redirect-away-plain=302 https://accounts.example/login?back=https://$NAME:$pa/" \
+      "redirect-away-encoded=302 https://example.clerk.accounts.dev/v1/client/handshake?redirect_url=$public$pa%2F&format=nonce" \
+      "redirect-away-loopback=302 https://example.clerk.accounts.dev/v1/client/handshake?redirect_url=http%3A%2F%2F127.0.0.1%3A$pa%2F&format=nonce" \
+      "redirect-away-lower=302 https://id.example/a?next=$public$papi&x=1" "redirect-away-end=302 https://id.example/a?next=$public$pa" \
+      "redirect-capitals=302 https://$NAME:$pa/Landed" "redirect-ipv6=302 https://$NAME:$pa/landed" \
+      "redirect-away-ipv6=302 https://id.example/a?next=$public$pa%2F&u=https://$NAME:$papi/&v=https://$NAME:$pa" \
+      'redirect-away-others=302 https://id.example/a?next=http%3A%2F%2Flocalhost%3A30001%2F&u=http://localhost:9999/&v=http://localhost:3000.example/' \
+      'redirect-body=https://id.example/a?next=http%3A%2F%2Flocalhost%3A30001%2F&u=http://localhost:9999/&v=http://localhost:3000.example/'
+}
+
+origins_and_cookies() {
+  facts "$tmp/battery" cors-page-seen=http://localhost:3000 "cors-page-allowed=https://$NAME:$pa" \
+    "cors-evil-seen=https://evil.example:$pa" "cors-evil-allowed=https://evil.example:$pa" \
+    "cors-other-world-seen=https://$NAME:$pb" "cors-no-port-seen=https://$NAME" \
+    'cookies=sid=1; Path=/; HttpOnly | theme=dark; Path=/'
+}
+
+one_request_per_connection() {
+  facts "$tmp/battery" pipelined-answers=1 post-then-request=True &&
+    facts "$tmp/log-a" log-hosts=localhost:3000 'log-paths=/echo /first /headers /hints /marker /redirect /stream /vanish /ws' \
+      log-hidden=0 log-not-closing=0 log-extra=0
+}
+
+bodies_and_interim_answers() {
+  facts "$tmp/battery" post=True post-chunked=True 'hints=103 200' hints-link=True \
+    'bad-length-superscript=HTTP/1.1 400 Bad Request' 'bad-length-words=HTTP/1.1 400 Bad Request' \
+    'bad-length-signed=HTTP/1.1 400 Bad Request' 'bad-head=HTTP/1.1 400 Bad Request'
+}
+
+client_end_frees_server() {
+  facts "$tmp/battery" stream=tick && facts "$tmp/log-a" log-stream-closed=1 || return 1
+  facts "$tmp/full" paused=yes && [[ $(fact "$tmp/full" ticks) -lt 100 ]] &&
+    facts "$tmp/full-after" 'status=HTTP/1.1 200 OK' body=page-host ||
+    { cat "$tmp/full" "$tmp/full-after"; grep -E '^(Max open files|Seccomp)' "/proc/$gateway_after/limits" 2>/dev/null; return 1; }
+}
+
+waiting_page() {
+  facts "$tmp/waiting-navigate" 'status=HTTP/1.1 502 Bad Gateway' 'type=text/html; charset=utf-8' connection=close &&
+    grep -qF '<meta http-equiv="refresh" content="1">' "$tmp/waiting-navigate" &&
+    grep -qF 'Nothing listens on port 3005 yet' "$tmp/waiting-navigate" &&
+    facts "$tmp/waiting-fetch" 'status=HTTP/1.1 502 Bad Gateway' 'type=text/plain; charset=utf-8' 'body=Nothing listens on port 3005 yet.' &&
+    facts "$tmp/waiting-plain" 'status=HTTP/1.1 502 Bad Gateway' 'type=text/plain; charset=utf-8' &&
+    facts "$tmp/late-page" 'status=HTTP/1.1 200 OK' body=late-a || return 1
+  local label why='The server on port 3000 ended the connection without an answer'
+  for label in closed reset; do
+    [[ $(fact "$tmp/battery" "vanish-$label") == 'HTTP/1.1 502 Bad Gateway | text/html; charset=utf-8 | '*'<meta http-equiv="refresh" content="1">'*"$why"* &&
+      $(fact "$tmp/battery" "vanish-$label-plain") == "HTTP/1.1 502 Bad Gateway | $why." ]] ||
+      { grep "^vanish-$label" "$tmp/battery"; return 1; }
+  done
+  facts "$tmp/no-ipv6" seccomp=2 && [[ $(fact "$tmp/no-ipv6" connectors-before) =~ ^[0-9]+\ [0-9]+$ &&
+    $(fact "$tmp/no-ipv6" connectors-before) == "$(fact "$tmp/no-ipv6" connectors-after)" ]] &&
+    facts "$tmp/dead-host-page" 'status=HTTP/1.1 502 Bad Gateway' 'type=text/html; charset=utf-8' &&
+    facts "$tmp/dead-world-page" 'status=HTTP/1.1 502 Bad Gateway' 'type=text/html; charset=utf-8' ||
+    { cat "$tmp/no-ipv6" "$tmp/dead-host"; return 1; }
+}
+
+plain_tcp() {
+  facts "$tmp/raw" 'raw-server-first=220 raw-a' raw-echo=True raw-client-first=True raw-line-feeds=True
+}
+
+cant_close_another_worlds() {
+  [[ $(out_of b close-other) == 'port 8080 had no preview' && $(cat "$meet/b/close-other.exit") == 0 ]] &&
+    facts "$tmp/api-after-close" 'status=HTTP/1.1 200 OK' body=api-a || { out_of b close-other; return 1; }
+}
+
+state_file() {
+  cat "$tmp/state/$1.json" 2>/dev/null
+}
+
+state_files() {
+  local world holder
+  world=$(fact "$meet/a/facts" world)
+  holder=$(fact "$meet/a/facts" holder)
+  [[ $(ls "$tmp/state" | paste -sd ' ') == "$(printf '%s.json\n' "$pa" "$papi" "$praw" "$plate" "$pb" | sort | paste -sd ' ') last" &&
+    $(state_file "$pa") == "{\"world\": \"$world\", \"holder\": $holder, \"inner_port\": 3000, \"preview_port\": $pa, \"url\": \"http://127.0.0.1:$pa/\"}" &&
+    $(state_file "$pb") == *"\"world\": \"$(fact "$meet/b/facts" world)\", \"holder\": $(fact "$meet/b/facts" holder), \"inner_port\": 3000,"* ]] ||
+    { ls "$tmp/state"; cat "$tmp/state"/*.json; cat "$meet"/?/facts; return 1; }
+  [[ $connectors == 2 ]] || { echo "$connectors connectors"; pgrep -u "$TOURIKOS_UID" -af "$GATEWAY"; return 1; }
+}
+
+restart_keeps_urls() {
+  facts "$tmp/page-a-restarted" 'status=HTTP/1.1 200 OK' body=page-a && facts "$tmp/page-b-restarted" 'status=HTTP/1.1 200 OK' body=page-b &&
+    [[ $(out_of a after-restart) == "$(out_of a first)" && $(out_of b after-restart) == "$(out_of b first)" &&
+      $gateway_before != "$gateway_after" && $gateway_after =~ ^[0-9]+$ ]] ||
+    { echo "gateway $gateway_before, then $gateway_after"; out_of a after-restart; out_of b after-restart; return 1; }
+  [[ $(grep '^sync' "$tmp/tunnel.log" | tail -n 1) == "sync $(printf '%s\n' "$pa" "$papi" "$praw" "$plate" "$pb" | sort -n | paste -sd ' ')" ]] ||
+    { cat "$tmp/tunnel.log"; return 1; }
+}
+
+tunnel_address() {
+  local png
+  png=$(fact "$meet/a/facts" evidence)/preview-3000.png
+  [[ $(out_of a published) == "https://$NAME:$pa/"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/" && -s $png &&
+    $(out_of a published-path) == "https://$NAME:$pa/admin?tab=2"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/admin?tab=2" ]] ||
+    { out_of a published; out_of a published.err; out_of a published-path; return 1; }
+  [[ $(state_file "$pa") == *"\"url\": \"https://$NAME:$pa/\"}" &&
+    $(out_of a published-list) == "3000 https://$NAME:$pa/"$'\n'"3001 http://127.0.0.1:$praw/"* ]] ||
+    { state_file "$pa"; out_of a published-list; return 1; }
+  [[ $(out_of a opens-1) -gt 0 && $(out_of a opens-1) == "$(out_of a opens-2)" ]] ||
+    { echo "preview-tunnel open $pa ran $(out_of a opens-1) times until the preview was published, and $(out_of a opens-2) times after 3 more calls"; return 1; }
+  facts "$tmp/page-a-published" 'status=HTTP/1.1 200 OK' body=page-a || return 1
+  [[ $(line "$meet/a/published-raw" 1) == "https://$NAME:$praw/" && $(cat "$meet/a/close-failing.exit") == 0 &&
+    $(out_of a close-failing) == "closed the preview of port 3001"$'\n'"note: the tunnel still publishes https://$NAME:$praw/: the check's tunnel can't close; nothing answers there, and the gateway unpublishes it when it next starts" ]] ||
+    { out_of a published-raw; out_of a close-failing; return 1; }
+  logged "preview-tunnel close $praw exited 1: the check's tunnel can't close"
+}
+
+qr_kept_and_drawn() {
+  [[ $(out_of a inode-1) == "$(out_of a inode-2)" && $(out_of a inode-1) =~ ^[0-9]+$ ]] ||
+    { echo "inodes $(out_of a inode-1) and $(out_of a inode-2)"; return 1; }
+  [[ $(sed -n 1,3p "$meet/a/published-qr") == "$(out_of a published)" && $(wc -l <"$meet/a/published-qr") -gt 15 ]] &&
+    grep -q '█' "$meet/a/published-qr" || { out_of a published-qr; return 1; }
+  [[ $(cat "$meet/a/qr-failing.exit") == 0 && $(cat "$meet/a/qr-missing.exit") == 0 && ! -s $meet/a/qr-missing.err &&
+    $(out_of a qr-failing) == "https://$NAME:$pa/"$'\n'"note: no QR code: qrencode exited 3"$'\n'"local: http://127.0.0.1:$pa/" &&
+    $(out_of a qr-missing) == "https://$NAME:$pa/"$'\n'"note: no QR code: No such file or directory: qrencode"$'\n'"local: http://127.0.0.1:$pa/" ]] ||
+    { out_of a qr-failing; out_of a qr-failing.err; out_of a qr-missing; out_of a qr-missing.err; return 1; }
+}
+
+qr_reads_back() {
+  [[ $(zbarimg -q --raw "$meet/a/qr.png") == "https://$NAME:$pa/" &&
+    $(zbarimg -q --raw "$meet/a/qr-path.png") == "https://$NAME:$pa/admin?tab=2" ]] ||
+    { zbarimg --raw "$meet/a/qr.png" "$meet/a/qr-path.png"; return 1; }
+}
+
+world_gone() {
+  local id
+  for id in "$@"; do
+    for _ in {1..50}; do
+      if [[ ! -e /tmp/tourikos-worlds/$id ]]; then continue 2; fi
+      sleep 0.1
+    done
+    echo "the world folder of $id is still there"
+    return 1
+  done
+}
+
+previews_end_with_world() {
+  world_gone "$(fact "$meet/a/facts" world)" "$(fact "$meet/b/facts" world)" || return 1
+  [[ $refused_ms -lt 3000 && $list_ms -lt 3000 && $(cat "$tmp/list-during-closes") == 'no previews' ]] ||
+    { echo "the ports refused after $refused_ms ms: $(cat "$tmp/refused"); list took $list_ms ms: $(cat "$tmp/list-during-closes")"; return 1; }
+  facts "$tmp/ended-holder" exit=0 errors= || return 1
+  [[ $(ls "$STATE" | paste -sd ' ') == last ]] || { echo "left in $STATE: $(ls "$STATE" | paste -sd ' ')"; return 1; }
+  if pgrep -u "$TOURIKOS_UID" -af "$GATEWAY connect"; then return 1; fi
+  local port
+  for _ in {1..250}; do
+    if [[ $(grep -c '^closed ' "$tmp/tunnel.log") -ge $closed_wanted ]]; then break; fi
+    sleep 0.1
+  done
+  for port in "$pa" "$papi" "$plate" "$pb"; do
+    grep -qx "closed $port" "$tmp/tunnel.log" || { echo "preview-tunnel close $port didn't run to its end"; cat "$tmp/tunnel.log"; return 1; }
+  done
+  [[ $(grep -cx "close $praw" "$tmp/tunnel.log") == 1 ]] || { cat "$tmp/tunnel.log"; return 1; }
+}
+
+gateway_ends_when_idle() {
+  for _ in {1..200}; do
+    if ! user_systemctl is-active --quiet tourikos-previews.service; then break; fi
+    sleep 0.1
+  done
+  if pgrep -u "$TOURIKOS_UID" -af "$GATEWAY"; then echo "still runs 20 s after the last preview closed"; return 1; fi
+  [[ $(user_systemctl is-active tourikos-previews.socket) == active && $(preview list 2>&1) == 'no previews' ]] &&
+    user_systemctl is-active --quiet tourikos-previews.service
+}
+
+assert "previews.py, tourikos-preview, and the two units are the module's, root-owned; the socket unit is linked into sockets.target.wants; qrencode is installed" \
+  commands_installed
+assert_in_shells "notty pty" "tourikos-preview is on PATH" '^/usr/local/bin/tourikos-preview$' 'command -v tourikos-preview'
+assert "the socket unit is enabled and listens in the box user's manager" socket_listens
+assert "both skill folders equal the module's human-preview, and its description is at most 300 bytes" skill_installed
+assert "a usage error exits 2, also a port of digits that aren't ASCII, and --help exits 0" usage_errors_exit_2
+if [[ -f /etc/tourikos/instructions.d/80-worlds.md ]]; then
+  assert "the always-on text says a human needs tourikos-preview <port>, in $(wc -c </etc/claude-code/CLAUDE.md) of 4096 bytes" \
+    sentence_in_always_on_text
+else
+  skip "the always-on text says a human needs tourikos-preview <port>" 'needs 80-worlds'
+fi
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the human-preview skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts human-preview
+else
+  skip "the human-preview skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+
+host_inner=$(free_port)
+as_user python3 -I "$MODULE_DIR/check-http.py" serve page-host "$host_inner" "$tmp/host.log" >/dev/null 2>&1 &
+for _ in {1..100}; do
+  if [[ $(fact <(probe show "$host_inner" localhost /marker) body) == page-host ]]; then break; fi
+  sleep 0.1
+done
+if [[ -e $TUNNEL ]]; then
+  skip "without a tunnel program, the URL is the loopback address and a note says so" "24-tailscale's preview-tunnel is installed"
+else
+  preview "$host_inner" >"$tmp/host-bare" 2>&1 || true
+  preview close "$host_inner" >/dev/null 2>&1 || true
+  assert "without a tunnel program, the URL is the loopback address and a note says so" no_tunnel_note
+fi
+
+as_user touch "$tmp/tunnel.log" "$tmp/tunnel-down"
+fake_tunnel
+status=0
+preview "$host_inner" >"$tmp/host-first" 2>&1 || status=$?
+echo "$status" >"$tmp/host-first.exit"
+preview "$host_inner" >"$tmp/host-again" 2>&1 || true
+preview "$host_inner" '/a/b?c=1' >"$tmp/host-path" 2>&1 || true
+preview "$host_inner" a >"$tmp/host-slashless" 2>&1 || true
+preview list >"$tmp/host-list" 2>&1 || true
+host_port=$(port_of "$tmp/host-first")
+probe show "${host_port:-1}" "127.0.0.1:$host_port" /marker >"$tmp/host-page" 2>&1 || true
+cat "$STATE/$host_port.json" >"$tmp/host-state" 2>&1 || true
+assert "outside every world, tourikos-preview gives a port of the box's own localhost a URL on a preview port: the same URL at each call, with a path when asked, in list, and in a state file; a tunnel that is down gives the loopback address and the tunnel's line as a note" \
+  host_preview
+preview close "$host_inner" >"$tmp/host-close" 2>&1 || true
+preview close "$host_inner" >"$tmp/host-close-again" 2>&1 || true
+preview list >"$tmp/host-list-after" 2>&1 || true
+preview "$host_inner" >"$tmp/host-reopened" 2>&1 || true
+as_user touch "$tmp/tunnel-close-fails"
+preview close "$host_inner" >"$tmp/host-close-quiet" 2>&1 || true
+rm -f "$tmp/tunnel-close-fails"
+assert "tourikos-preview close ends the preview: its port refuses connections, list is empty, and a second close exits 0; the next preview takes the port after it, not the freed one; the tunnel is asked to close a preview it never published, and its failure there stays out of the output" \
+  host_close
+
+if [[ ! -x /usr/local/bin/tourikos-world || ! -x /usr/local/bin/tourikos-job ]]; then
+  skip "previews of worlds" 'needs 80-worlds and 85-jobs'
+  restore_tunnel
+  assert "with no preview left, the gateway ends itself after 10 s; the socket still listens, and the next call starts a gateway" \
+    gateway_ends_when_idle
+  finish
+  exit
+fi
+
+SIDE='
+meet=$1 side=$2 module=$3
+out=$meet/$side
+mkdir "$out"
+run() {
+  local name=$1 start=$EPOCHREALTIME
+  shift
+  "$@" > "$out/$name" 2> "$out/$name.err"
+  echo $? > "$out/$name.exit"
+  echo $(( (${EPOCHREALTIME/[.,]/} - ${start/[.,]/}) / 1000 )) > "$out/$name.ms"
+}
+stage() { tourikos-wait --timeout 240 file "$meet/$1" > /dev/null; }
+serve() {
+  tourikos-job start --name "$1" -- python3 -I "$module/check-http.py" serve "$1-$side" "$2" "$out/$1.log" ${3:-} > /dev/null
+  tourikos-wait --job "$1" port "$2" > /dev/null
+}
+{ echo "world=$TOURIKOS_WORLD_ID"; echo "holder=$(cat "$TOURIKOS_WORLD_DIR/pid")"; echo "evidence=$TOURIKOS_EVIDENCE_DIR"; } > "$out/facts"
+serve page 3000
+run first tourikos-preview 3000
+run again tourikos-preview 3000
+run path tourikos-preview 3000 "/admin?tab=2"
+if [ "$side" = a ]; then
+  serve api 8080
+  serve raw 3001 raw
+  run api tourikos-preview 8080
+  run raw tourikos-preview 3001
+  run late tourikos-preview 3005
+  port=$(sed -n "1s|.*:\([0-9]*\)/|\1|p" "$out/first")
+  python3 -I "$module/check-http.py" websocket 3000 localhost:3000 "https://box.tail1234.ts.net:$port" > "$out/direct-websocket" 2>&1
+  python3 -I "$module/check-http.py" time 3000 localhost:3000 100 > "$out/direct.ms" 2>&1
+else
+  stage up-a
+  run close-other tourikos-preview close 8080
+fi
+run list tourikos-preview list
+: > "$meet/up-$side"
+if [ "$side" = a ]; then
+  stage start-late
+  serve late 3005
+  : > "$meet/late-up"
+fi
+stage restarted
+run after-restart tourikos-preview 3000
+: > "$meet/after-restart-$side"
+if [ "$side" = a ]; then
+  stage tunnel-up
+  run published tourikos-preview 3000
+  grep -cx "open $port" "$meet/../tunnel.log" > "$out/opens-1"
+  stat -c %i "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" > "$out/inode-1"
+  cp "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" "$out/qr.png"
+  run published-qr tourikos-preview --qr 3000
+  stat -c %i "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" > "$out/inode-2"
+  run published-path tourikos-preview 3000 "/admin?tab=2"
+  cp "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" "$out/qr-path.png"
+  run published-list tourikos-preview list
+  run published-raw tourikos-preview 3001
+  : > "$meet/../tunnel-close-fails"
+  run close-failing tourikos-preview close 3001
+  rm "$meet/../tunnel-close-fails"
+  grep -cx "open $port" "$meet/../tunnel.log" > "$out/opens-2"
+  for i in $(seq 21); do
+    start=${EPOCHREALTIME/[.,]/}
+    tourikos-preview 3000 > /dev/null
+    echo $(( ${EPOCHREALTIME/[.,]/} - start ))
+  done | sort -n | sed -n 11p > "$out/preview.us"
+  mkdir "$out/bin"
+  printf "#!/bin/sh\nexit 3\n" > "$out/bin/qrencode"
+  chmod 755 "$out/bin/qrencode"
+  PATH="$out/bin:$PATH" run qr-failing tourikos-preview 3000
+  PATH=/nonexistent run qr-missing /usr/local/bin/tourikos-preview --qr 3000
+  : > "$meet/published"
+fi
+stage host-done
+'
+
+as_user mkdir -p "$meet" "$tmp/state"
+launchers=()
+for side in a b; do
+  in_world bash -c "$SIDE" side "$meet" "$side" "$MODULE_DIR" >"$tmp/world-$side.log" 2>&1 &
+  launchers+=($!)
+done
+background+=("${launchers[@]}")
+wait_for "$meet/up-a" "$meet/up-b" || true
+pa=$(port_of "$meet/a/first")
+pb=$(port_of "$meet/b/first")
+papi=$(port_of "$meet/a/api")
+praw=$(port_of "$meet/a/raw")
+plate=$(port_of "$meet/a/late")
+
+probe show "${pa:-1}" "127.0.0.1:$pa" /marker >"$tmp/page-a" 2>&1 || true
+probe show "${pb:-1}" "127.0.0.1:$pb" /marker >"$tmp/page-b" 2>&1 || true
+probe show "${papi:-1}" "$NAME:$papi" /marker >"$tmp/api-after-close" 2>&1 || true
+probe battery "${pa:-1}" "${papi:-1}" "${pb:-1}" >"$tmp/battery" 2>&1 || true
+probe raw "${praw:-1}" >"$tmp/raw" 2>&1 || true
+probe show "${plate:-1}" "$NAME:$plate" / navigate >"$tmp/waiting-navigate" 2>&1 || true
+probe show "${plate:-1}" "$NAME:$plate" / fetch >"$tmp/waiting-fetch" 2>&1 || true
+probe show "${plate:-1}" "$NAME:$plate" / >"$tmp/waiting-plain" 2>&1 || true
+cp "$STATE"/* "$tmp/state/" 2>/dev/null || true
+connectors=$(pgrep -u "$TOURIKOS_UID" -fc "$GATEWAY connect" || true)
+
+gateway_before=$(user_systemctl show -p MainPID --value tourikos-previews.service)
+no_ipv6_sockets_and_few_descriptors
+gateway_after=$(user_systemctl show -p MainPID --value tourikos-previews.service)
+probe show "${pa:-1}" "127.0.0.1:$pa" /marker >"$tmp/page-a-restarted" 2>&1 || true
+probe show "${pb:-1}" "127.0.0.1:$pb" /marker >"$tmp/page-b-restarted" 2>&1 || true
+host_dead=$(free_port)
+preview "$host_dead" >"$tmp/dead-host" 2>&1 || true
+probe show "$(port_of "$tmp/dead-host")" "$NAME:$(port_of "$tmp/dead-host")" / navigate >"$tmp/dead-host-page" 2>&1 || true
+{
+  echo "seccomp=$(sed -n 's/^Seccomp:\t//p' "/proc/$gateway_after/status" 2>/dev/null || true)"
+  echo "connectors-before=$(connector_pids)"
+  probe show "${plate:-1}" "$NAME:$plate" / navigate >/dev/null 2>&1 || true
+  probe show "${plate:-1}" "$NAME:$plate" / navigate >"$tmp/dead-world-page" 2>&1 || true
+  echo "connectors-after=$(connector_pids)"
+} >"$tmp/no-ipv6"
+preview close "$host_dead" >/dev/null 2>&1 || true
+
+cpu_ticks() {
+  awk '{ print $14 + $15 }' "/proc/$gateway_after/stat" 2>/dev/null || true
+}
+preview "$host_inner" >"$tmp/full-host" 2>&1 || true
+full=$(port_of "$tmp/full-host")
+probe hold "${full:-1}" 80 6 >/dev/null 2>&1 &
+holding=$!
+{
+  if logged 'takes no connection for 1 s: Too many open files' >/dev/null; then echo paused=yes; else echo paused=no; fi
+  ticks=$(cpu_ticks)
+  sleep 3
+  echo "ticks=$(($(cpu_ticks) - ticks))"
+} >"$tmp/full"
+wait "$holding" || true
+for _ in {1..50}; do
+  probe show "${full:-1}" "127.0.0.1:$full" /marker >"$tmp/full-after" 2>&1 || true
+  if [[ $(fact "$tmp/full-after" body) == page-host ]]; then break; fi
+  sleep 0.1
+done
+preview close "$host_inner" >/dev/null 2>&1 || true
+unrestricted_gateway
+
+as_user touch "$meet/start-late"
+wait_for "$meet/late-up" || true
+probe show "${plate:-1}" "$NAME:$plate" /marker navigate >"$tmp/late-page" 2>&1 || true
+for _ in {1..20}; do
+  if grep -q '"stream"' "$meet/a/page.log" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+probe log "$meet/a/page.log" >"$tmp/log-a" 2>&1 || true
+gateway_ms=$(probe time "${pa:-1}" "127.0.0.1:$pa" 100 2>/dev/null || true)
+direct_ms=$(out_of a direct.ms)
+added_ms=$(awk -v gateway="${gateway_ms:-0}" -v direct="${direct_ms:-0}" 'BEGIN { printf "%.2f", gateway - direct }')
+
+assert "two worlds that each serve port 3000 get two URLs; fetched from outside every world, each URL gives its own world's page; each world lists only its own previews" \
+  two_urls
+assert "the same call again prints the same URL, and a path is added to it" same_url_again
+assert "the server sees Host localhost:3000, Origin and Referer on http://localhost:3000, Connection: close, and no X-Forwarded-*, Forwarded, or Tailscale-* header" \
+  server_sees_localhost
+assert "a WebSocket through the URL is accepted by a server that answers Unauthorized to any Origin but localhost, and bytes pass both ways after the 101" \
+  websocket_accepted
+assert "a redirect to http://localhost:3000, 127.0.0.1:3000, or [::1]:3000, in any case, comes back as the preview's URL, with the scheme and name of the request; one to the world's port 8080 as that preview's URL; one to another site that holds the app's own address, plain or percent-encoded, comes back with the preview's address in it; others unchanged" \
+  redirects_come_back
+assert "an Origin that names another preview of the world reaches the server as its localhost origin, and Access-Control-Allow-Origin comes back as the browser's; an Origin of another name or another world's preview is unchanged; Set-Cookie loses Domain=localhost" \
+  origins_and_cookies
+assert "a second request on one connection never reaches the server, pipelined or after a body; every request the server got has Host localhost:3000 and Connection: close" \
+  one_request_per_connection
+assert "a body of 307,200 bytes arrives whole, with Content-Length and chunked; a 103 answer before the 200 passes; a Content-Length that is no number, and a head with a bare line feed in it, get 400 and never reach the server" \
+  bodies_and_interim_answers
+assert "when the client leaves a streaming answer, the server's connection closes; a gateway with 64 descriptors and 80 held connections stops taking connections for a second at a time and says so, uses $(fact "$tmp/full" ticks) hundredths of a CPU second in 3 s, and serves again once the connections are gone" \
+  client_end_frees_server
+assert "a URL whose server isn't up yet answers 502: a page that reloads itself for a navigation, plain text for anything else; once the server is up, the URL gives its page; a server that ends the connection without an answer, closed or reset, gets the same 502; so does a dead port, on the host and in a world, when the gateway can't create an IPv6 socket, and the world's connector stays" \
+  waiting_page
+assert "bytes that are no HTTP request pass unchanged, also when the server speaks first, and also a request whose lines end in a bare line feed" \
+  plain_tcp
+assert "a world can't close another world's preview: close 8080 in the second world finds no preview, and the first world's still serves" \
+  cant_close_another_worlds
+assert "each preview has a state file with world, holder, inner_port, preview_port, and url; one connector runs per world" state_files
+assert "the gateway adds ${added_ms} ms to a request (median of 100: ${gateway_ms:-?} ms through the URL from outside, ${direct_ms:-?} ms inside the world)" \
+  awk -v added="$added_ms" -v gateway="${gateway_ms:-0}" 'BEGIN { exit !(gateway > 0 && added < 20) }'
+
+as_user touch "$meet/restarted"
+wait_for "$meet/after-restart-a" "$meet/after-restart-b" || true
+assert "a restarted gateway serves the same URLs, and its first act is preview-tunnel sync with the ports it serves" restart_keeps_urls
+
+rm -f "$tmp/tunnel-down"
+as_user touch "$meet/tunnel-up"
+wait_for "$meet/published" || true
+rm -f "$tmp/state"/*
+cp "$STATE"/* "$tmp/state/" 2>/dev/null || true
+probe show "${pa:-1}" "$NAME:$pa" /marker >"$tmp/page-a-published" 2>&1 || true
+assert "once the tunnel is up, the same call prints the tunnel's address, the QR code's file in the evidence folder, and the loopback address as local; list and the state file hold the tunnel's address; when the tunnel fails to unpublish, close still ends the preview, says so in a note, and the gateway logs it" \
+  tunnel_address
+assert "a second call leaves the PNG's inode alone, and --qr also draws the code in the terminal; when qrencode fails or is missing, the call says so in a note and exits 0" \
+  qr_kept_and_drawn
+assert "tourikos-preview takes $(ms "$(out_of a preview.us)") ms (median of 21 calls in a world, each with the tunnel's address and the QR code; the call that opened the preview took $(out_of a first.ms) ms)" \
+  preview_is_fast
+if command -v zbarimg >/dev/null; then
+  assert "zbarimg reads the first line's URL back from the PNG, with and without a path" qr_reads_back
+else
+  skip "zbarimg reads the first line's URL back from the PNG" 'needs zbar-tools: apt install zbar-tools'
+fi
+
+# Each close now takes 4 s, so world a's three closes outlast the gateway's 10 idle seconds
+as_user touch "$tmp/tunnel-close-slow"
+closed_wanted=$(($(grep -c '^closed ' "$tmp/tunnel.log" || true) + 4))
+as_user touch "$meet/host-done"
+wait "${launchers[@]}" || true
+ended=$(_now)
+refuses "$pa" "$papi" "$praw" "$plate" "$pb" >"$tmp/refused" 2>&1 || true
+refused_ms=$((($(_now) - ended) / 1000))
+asked=$(_now)
+preview list >"$tmp/list-during-closes" 2>&1 || true
+list_ms=$((($(_now) - asked) / 1000))
+probe ended-holder >"$tmp/ended-holder" 2>&1 || true
+assert "when a world ends, its preview ports refuse connections at once ($refused_ms ms for the five) and a command of another world is answered ($list_ms ms), while the tunnel takes 4 s for each close; its state files are gone, no connector is left, and a connector whose world is gone ends quietly; preview-tunnel close ran to its end for every preview, though the closes took longer than the gateway's idle time" \
+  previews_end_with_world
+rm -f "$tmp/tunnel-close-slow"
+
+if [[ ! -x $bin/claude || ! -x $bin/codex || ! -x $bin/t3 ]]; then
+  skip "a preview opened in a Claude Code and in a Codex tool call" "needs 21-harnesses and 22-t3"
+  restore_tunnel
+  assert "with no preview left, the gateway ends itself after 10 s; the socket still listens, and the next call starts a gateway" \
+    gateway_ends_when_idle
+  finish
+  exit
+fi
+
+as_user touch "$tmp/tunnel-down"
+out=$tmp/threads
+t3_home=$tmp/t3
+as_user mkdir -p "$out" "$t3_home/userdata" "$tmp/repo"
+as_user git -C "$tmp/repo" init -q
+as_user git -C "$tmp/repo" -c user.name=check -c user.email=check@tourikos commit -q --allow-empty -m init
+python3 -I -c '
+import json, sys
+call = ("{ echo \"world=$TOURIKOS_WORLD_ID\"; tourikos-job start --name page -- python3 -I " + sys.argv[1] +
+        "/check-http.py serve \"page-$TOURIKOS_CHECK_LABEL\" 3000 \"$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL.log\"; "
+        "tourikos-wait --job page port 3000; tourikos-preview 3000; } > \"$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL\" 2>&1")
+json.dump([[call]], sys.stdout)
+' "$MODULE_DIR" >"$tmp/turns.json"
+for kind in anthropic openai; do
+  python3 -I "$BOX_DIR/stub/$kind.py" "$tmp/$kind.log" "$tmp/turns.json" >"$tmp/$kind.port" 2>/dev/null &
+  background+=($!)
+done
+for _ in {1..100}; do
+  if [[ -s $tmp/anthropic.port && -s $tmp/openai.port ]]; then break; fi
+  sleep 0.1
+done
+[[ -s $tmp/anthropic.port && -s $tmp/openai.port ]] || die "the stubs didn't start"
+
+# Claude Code runs in a world, so it reaches its stub through host.docker.internal; Codex's
+# app-server runs outside one, so it uses 127.0.0.1.
+python3 -I -c '
+import json, sys
+box, path, out, anthropic, openai = sys.argv[1:]
+instances = {name: value for name, value in json.load(open(box))["providerInstances"].items()
+             if name in ("claudeAgent", "codex")}
+for name, instance in instances.items():
+    env = {"TOURIKOS_CHECK_OUT": out, "TOURIKOS_CHECK_LABEL": name}
+    if name == "claudeAgent":
+        env.update(ANTHROPIC_BASE_URL=f"http://host.docker.internal:{anthropic}", ANTHROPIC_API_KEY="tourikos-check",
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+    else:
+        instance.setdefault("config", {})["launchArgs"] = (
+            "-c model_provider=stub -c model_providers.stub.name=stub "
+            f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")
+    instance["environment"] = instance.get("environment", []) + [
+        {"name": key, "value": value} for key, value in env.items()]
+json.dump({"providerInstances": instances}, open(path, "w"), indent=2)
+' "$TOURIKOS_HOME/.t3/userdata/settings.json" "$t3_home/userdata/settings.json" "$out" "$(head -n 1 "$tmp/anthropic.port")" "$(head -n 1 "$tmp/openai.port")"
+chown "$TOURIKOS_USER:" "$t3_home/userdata/settings.json"
+
+t3_unit=tourikos-check-$MODULE-t3-$$.service
+as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
+  --working-directory="$tmp/repo" --setenv=T3CODE_HOME="$t3_home" \
+  --setenv=PATH="$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "$bin/t3" serve --base-dir "$t3_home" --port "$(free_port)" --host 127.0.0.1 --no-browser
+wait_for "$t3_home/userdata/server-runtime.json" || die "T3 didn't write its server-runtime.json"
+t3() {
+  as_user env T3CODE_HOME="$t3_home" timeout 180 "$bin/t3" "$1" "$2" --base-dir "$t3_home" "${@:3}"
+}
+t3 project add "$tmp/repo" >/dev/null
+
+declare -A turn
+for provider in claudeAgent:claude-haiku-5-5 codex:tourikos-stub; do
+  turn[${provider%%:*}]=$(t3 thread start --provider "${provider%%:*}" --model "${provider#*:}" --wait --json "$tmp/repo" \
+    'Run the tool call.' 2>&1) || true
+done
+
+thread_port() {
+  sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/$|\1|p' "$out/$1" 2>/dev/null || true
+}
+
+thread_preview() {
+  local harness=$1 world port
+  world=$(fact "$out/$harness" world)
+  port=$(thread_port "$harness")
+  [[ ${turn[$harness]} == *'"status":"completed"'* && $world =~ ^[0-9a-f]{8}$ && $port =~ ^14[0-9]{3}$ ]] ||
+    { echo "${turn[$harness]}"; cat "$out/$harness" 2>&1; return 1; }
+  facts "$out/$harness-page" 'status=HTTP/1.1 200 OK' "body=page-$harness" || return 1
+  [[ $(cat "$out/$harness-state") == "{\"world\": \"$world\", "*"\"inner_port\": 3000, \"preview_port\": $port, "* ]] ||
+    { cat "$out/$harness-state"; return 1; }
+}
+
+thread_previews_end() {
+  world_gone "$(fact "$out/claudeAgent" world)" "$(fact "$out/codex" world)" &&
+    refuses "$(thread_port claudeAgent)" "$(thread_port codex)" &&
+    [[ $(ls "$STATE" | paste -sd ' ') == last ]] || { ls "$STATE"; return 1; }
+}
+
+for harness in claudeAgent codex; do
+  port=$(thread_port "$harness")
+  probe show "${port:-1}" "127.0.0.1:$port" /marker >"$out/$harness-page" 2>&1 || true
+  cat "$STATE/$port.json" >"$out/$harness-state" 2>&1 || true
+done
+assert "a Claude Code tool call under T3 opens a preview of its world: the URL gives the page of the server that call started, and the state file names the thread's world" \
+  thread_preview claudeAgent
+assert "a Codex tool call under T3 opens a preview of its thread's world, the same way" thread_preview codex
+
+mapfile -t t3_slices < <(for harness in claudeAgent codex; do
+  pid=$(sed -n 's/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p' "$out/$harness" 2>/dev/null)
+  sed -n 's|.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "/proc/${pid:-0}/cgroup" 2>/dev/null
+done | sort -u)
+user_systemctl stop "$t3_unit" "${t3_slices[@]}" 2>/dev/null || true
+t3_unit=
+t3_slices=()
+assert "both threads' previews end with their worlds" thread_previews_end
+
+restore_tunnel
+assert "with no preview left, the gateway ends itself after 10 s; the socket still listens, and the next call starts a gateway" \
+  gateway_ends_when_idle
+
+no_traceback() {
+  if journal | grep -E 'Traceback|exception was never retrieved|Unhandled'; then return 1; fi
+}
+assert "the gateway logged no traceback during this check" no_traceback
+
+finish

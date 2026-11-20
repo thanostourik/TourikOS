@@ -33,6 +33,8 @@ HOOK_TARGET = 5.0
 EDIT_TARGET = 2.0
 EDIT_TIMES = (("edit_named_seconds", "Error named s"), ("edit_hook_seconds", "Hook s"),
               ("edit_pass_seconds", "Checks' pass s"), ("edit_syntax_seconds", "Syntax error named s"))
+PREVIEW_TIMES = (("preview_command_seconds", "`tourikos-preview` ms"), ("preview_first_seconds", "First page through the URL ms"),
+                 ("preview_inside_seconds", "The same page inside the world ms"))
 TASK_ORDER = (*BASELINE_TASKS, "worktree")
 
 
@@ -239,6 +241,24 @@ def edit_check(rows):
                   for repo in REPO_ORDER for of_repo in [[row for row in found if row["repo"] == repo]] if of_repo])
 
 
+def millis_text(found):
+    if found is None:
+        return "no time"
+    return f"{found['median'] * 1000:.0f} ({found['min'] * 1000:.0f} to {found['max'] * 1000:.0f})"
+
+
+def preview_urls(rows):
+    return ", ".join(dict.fromkeys(row["preview_url"].rsplit(":", 1)[0] for row in rows
+                                   if row.get("ok") and not row.get("warmup"))) or "-"
+
+
+def preview(rows):
+    found = [row for row in rows if row["task"] == "preview"]
+    return table(["Repo", *[title + " (min to max)" for _, title in PREVIEW_TIMES], "URL without its port"],
+                 [[f"`{repo}`", *[millis_text(edit_times(of_repo, field)) for field, _ in PREVIEW_TIMES], preview_urls(of_repo)]
+                  for repo in REPO_ORDER for of_repo in [[row for row in found if row["repo"] == repo]] if of_repo])
+
+
 def noisy_list(found):
     noisy = [(key, cell) for key, cell in sorted(found.items(), key=lambda item: str(item[0]))
              if cell.get("noisy")]
@@ -296,6 +316,10 @@ def report(rows, env):
            "A new worktree, then one fixed edit that adds a type error: the time from the edit hook's start to the output "
            "that names the error, which is the hook's own output or a note. Then a syntax error, and the hook's time.",
            edit_check(rows)] if any(row["task"] == "edit-check" for row in rows) else []),
+        *(["## 8. Preview",
+           "A dev server in a new world: the time `tourikos-preview <port>` takes, the first page fetched through the URL "
+           "from outside the world, and the same page fetched inside the world.",
+           preview(rows)] if any(row["task"] == "preview" for row in rows) else []),
     ]) + "\n"
 
 
@@ -759,7 +783,8 @@ def verdict_box(stock_runs, box_runs, fs):
             if name in modules and claim["fs"] in (None, fs) and claim["strategy"] in (None, "plain"):
                 tuned[(claim["repo"], claim["task"], claim["strategy"], claim["measure"])].append(name)
     keys = sorted({(key[0], key[2], key[3]) for run in stock_runs + box_runs for key in run["cells"]
-                   if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain") and key[2] != "edit-check"}
+                   if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain")
+                   and key[2] not in ("edit-check", "preview")}
                   | {key[:3] for key in tuned},
                   key=lambda key: (TASK_ORDER.index(key[1]), REPO_ORDER.index(key[0])))
     rows, problems = [], []
@@ -889,6 +914,29 @@ def verdict_edit_check(runs, fs):
         f"- edit-check target < {EDIT_TARGET:g} s: {summary or 'no edit-check cell'}.\n- {syntax_line}."]) + "\n"
 
 
+def verdict_preview(runs, fs):
+    fs = only_filesystem(runs, fs)
+    n = range(1, len(runs) + 1)
+    rows, targets = [], []
+    for repo in REPO_ORDER:
+        cells = [run["cells"].get((repo, fs, "preview", None, "stock")) for run in runs]
+        if not any(cells):
+            continue
+        found = [cell["rows"] if passed(cell) else [] for cell in cells]
+        times = {field: [edit_times(each, field) for each in found] for field, _ in PREVIEW_TIMES}
+        rows.append([f"`{repo}`", *[millis_text(spread) for field, _ in PREVIEW_TIMES for spread in times[field]],
+                     ", ".join(dict.fromkeys(preview_urls(each) for each in found))])
+        if repo == "site" and all(found):
+            for field, title in PREVIEW_TIMES[:2]:
+                largest = max(spread["median"] for spread in times[field]) * 1000
+                targets.append(f"- {title.removesuffix(' ms')} target < {round_up(largest):g} ms: `site`'s median in the "
+                               f"larger run, {largest:.0f} ms, rounded up.")
+    return "\n\n".join([
+        f"# Verdict: previews on {fs}", runs_text(runs),
+        table(["Repo", *[f"{title} (min to max), run {i}" for _, title in PREVIEW_TIMES for i in n], "URL without its port"], rows),
+        "\n".join(targets or ["- no target: `site` has no run where every rep passed."])]) + "\n"
+
+
 def verdict_main(argv):
     parser = argparse.ArgumentParser(prog="report.py verdict", description="Apply the speed-tuning plan's rules to two or "
                                      "three runs. A run is a folder, or folders joined by commas: a later folder's cells "
@@ -912,6 +960,9 @@ def verdict_main(argv):
     edit = modes.add_parser("edit-check", help="Phase 4: the time from an edit to the output that names its type error")
     edit.add_argument("runs", nargs="+")
     edit.add_argument("--fs")
+    preview_mode = modes.add_parser("preview", help="Phase 5: the time tourikos-preview takes, and the first page through its URL")
+    preview_mode.add_argument("runs", nargs="+")
+    preview_mode.add_argument("--fs")
     args = parser.parse_args(argv)
     if args.mode == "filesystem":
         print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
@@ -923,6 +974,8 @@ def verdict_main(argv):
         print(verdict_browser([load_run(spec) for spec in args.runs], args.fs), end="")
     elif args.mode == "edit-check":
         print(verdict_edit_check([load_run(spec) for spec in args.runs], args.fs), end="")
+    elif args.mode == "preview":
+        print(verdict_preview([load_run(spec) for spec in args.runs], args.fs), end="")
     else:
         print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
 

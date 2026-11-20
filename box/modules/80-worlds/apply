@@ -29,43 +29,11 @@ memory_gib=$((memory_gib > 10 ? 10 : memory_gib < 1 ? 1 : memory_gib))
 ensure_environment "TOURIKOS_WORLD_MEMORY_MAX=${memory_gib}G"
 
 if [[ -d $TOURIKOS_HOME/.t3/userdata ]]; then
-  merge=$(as_user python3 -I -c '
-import json, os, sys, tempfile
-path = sys.argv[1]
-wanted = json.load(sys.stdin)
-try:
-    with open(path, encoding="utf-8") as file:
-        settings = json.load(file)
-    mode = os.stat(path).st_mode & 0o777
-except FileNotFoundError:
-    settings, mode = {}, 0o644
-instances = settings.setdefault("providerInstances", {})
-before = json.dumps(instances, sort_keys=True)
-for name, fields in wanted.items():
-    instance = instances.setdefault(name, {})
-    for key, value in fields.items():
-        if key == "config":
-            instance.setdefault("config", {}).update(value)
-        elif key == "environment":
-            ours = {entry["name"] for entry in value}
-            instance["environment"] = [entry for entry in instance.get("environment", [])
-                                       if entry.get("name") not in ours] + value
-        else:
-            instance[key] = value
-if json.dumps(instances, sort_keys=True) == before:
-    print("same")
-    sys.exit()
-fd, staged = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.json.")
-with os.fdopen(fd, "w", encoding="utf-8") as file:
-    json.dump(settings, file, indent=2)
-    file.write("\n")
-os.chmod(staged, mode)
-os.replace(staged, path)
-print("changed")
-' "$SETTINGS" <"$MODULE_DIR/t3-instances.json")
-  if [[ $merge == changed ]]; then
-    changed "$SETTINGS (provider instances)"
-  fi
+  merge=$(as_user python3 -I - "$SETTINGS" "$(<"$MODULE_DIR/t3-instances.json")" \
+    "$(<"$MODULE_DIR/t3-instances-retired.json")" <"$MODULE_DIR/t3-instances.py")
+  while IFS= read -r what; do
+    if [[ -n $what ]]; then changed "$SETTINGS ($what)"; fi
+  done <<<"$merge"
 else
   note "T3 isn't installed; its provider instances were skipped"
 fi

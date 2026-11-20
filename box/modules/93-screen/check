@@ -1,0 +1,763 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+STATE=/run/user/$TOURIKOS_UID/tourikos/previews
+EVIDENCE=$TOURIKOS_HOME/.local/state/tourikos/evidence
+PAGE='/vnc.html?autoconnect=1&resize=scale&reconnect=1'
+NO_DISPLAY='tourikos-screen: there is no display here: run it inside a world'
+NO_EMULATOR='tourikos-screen: no emulator is online: start it with the Start block of the android-emulator skill, then run this again'
+TEXT='Ada-42 (x_y)!'
+FRAMES_LIMIT=10
+FRAMES_SHARE=70
+tmp=$(user_tmpdir)
+meet=$tmp/meet
+title="Tourikos screen $$"
+desk=tourikos-check-desk-$$
+phone=tourikos-check-phone-$$
+unit_d=tourikos-check-screen-d-$$
+unit_a=tourikos-check-screen-a-$$
+cd "$tmp"
+
+blocked=
+if [[ ! -x /usr/local/bin/emulator ]]; then
+  blocked='needs 92-android'
+elif [[ $(systemd-detect-virt --vm || true) == oracle ]]; then
+  blocked="VirtualBox's nested VT-x can't run the emulator's guest; box/test/kvm runs these lines"
+fi
+browser=yes
+if [[ ! -x /usr/local/bin/playwright-cli || ! -x /opt/google/chrome/chrome ]]; then browser=no; fi
+
+sessions=()
+cleanup() {
+  local session dir
+  for session in "${sessions[@]}"; do
+    as_user env -C "$tmp" playwright-cli "-s=$session" close >/dev/null 2>&1 || true
+  done
+  user_systemctl stop "$unit_d" "$unit_a" 2>/dev/null || true
+  for dir in $(sed -n 's/^evidence=//p' "$meet"/?/facts 2>/dev/null); do
+    if [[ $dir == "$EVIDENCE"/?* && $dir != *..* ]]; then rm -rf "$dir"; fi
+  done
+  as_user /usr/local/bin/tourikos-job list >/dev/null 2>&1 || true
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+as_user mkdir "$meet"
+as_user tee "$meet/cost.py" >/dev/null <<'PY'
+import os
+import sys
+import time
+
+seconds = float(sys.argv[1])
+cgroup = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().strip().split(":", 2)[2]
+
+
+def sample():
+    found = {}
+    for pid in open(f"{cgroup}/cgroup.procs").read().split():
+        try:
+            command = open(f"/proc/{pid}/cmdline", "rb").read()
+            fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            pss = sum(int(line.split()[1]) for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
+        except OSError:
+            continue
+        words = [os.path.basename(word.decode(errors="replace")) for word in command.split(b"\0")[:2]]
+        name = next((name for name in ("x11vnc", "websockify", "scrcpy") if name in words), None)
+        # Python 3.14 starts websockify's process per viewer through multiprocessing's fork server
+        if b"multiprocessing" in command:
+            name = "websockify"
+        if name:
+            found[pid] = (name, int(fields[11]) + int(fields[12]), pss)
+    return found
+
+
+before = sample()
+time.sleep(seconds)
+after = sample()
+for name in ("x11vnc", "websockify", "scrcpy"):
+    pids = [pid for pid in after if after[pid][0] == name and pid in before]
+    if pids:
+        ticks = sum(after[pid][1] - before[pid][1] for pid in pids)
+        print(f"{name}={ticks * 100 / os.sysconf('SC_CLK_TCK') / seconds:.1f}% of a CPU and "
+              f"{sum(after[pid][2] for pid in pids) / 1024:.0f} MB" + (f" in {len(pids)} processes" if len(pids) > 1 else ""))
+PY
+
+as_user tee "$meet/ui.py" >/dev/null <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+command, text, path = sys.argv[1:4]
+root = ET.parse(path).getroot()
+if command == "texts":
+    print(" | ".join(n.get("text") for n in root.iter("node") if n.get("text"))[:300])
+    sys.exit()
+node = next((n for n in root.iter("node") if n.get("text") == text), None)
+if node is None:
+    sys.exit(1)
+if command == "center":
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+    print((x1 + x2) // 2, (y1 + y2) // 2)
+PY
+
+as_user tee "$meet/common.sh" >/dev/null <<'SH'
+set -u
+stage() { tourikos-wait --timeout 240 file "$meet/$1" >/dev/null; }
+run() {
+  local name=$1 start=${EPOCHREALTIME/[.,]/}
+  shift
+  "$@" >"$out/$name" 2>"$out/$name.err"
+  echo $? >"$out/$name.exit"
+  echo $(((${EPOCHREALTIME/[.,]/} - start) / 1000)) >"$out/$name.ms"
+}
+cgroup=$(cut -d: -f3 /proc/self/cgroup)
+mkdir "$out"
+{ echo "world=$TOURIKOS_WORLD_ID"; echo "cgroup=${cgroup%/main}"; echo "evidence=$TOURIKOS_EVIDENCE_DIR"; } >"$out/facts"
+SH
+
+as_user tee "$meet/display.sh" >/dev/null <<'SH'
+meet=$1 module=$2 title=$3 page=$4
+out=$meet/d
+. "$meet/common.sh"
+state() {
+  python3 -c "
+from dogtail.tree import root
+app = root.application('tourikos-check-screen')
+print('entry=' + app.child(name='Name').text)
+print('label=' + app.findChildren(lambda node: node.roleName == 'label')[0].name)
+" 2>&1 | grep -E '^(entry|label)=' >"$out/$1"
+}
+write() {
+  xdotool mousemove $entry click 1
+  xdotool key ctrl+a
+  xdotool type "$1"
+  xdotool mousemove 60 760
+}
+setsid -f python3 -I "$module/check-app.py" "$title" >"$TMPDIR/app.log" 2>&1
+timeout 10 xdotool search --sync --onlyvisible --name "^$title\$" windowactivate --sync >/dev/null
+python3 -c "
+from dogtail.tree import root
+app = root.application('tourikos-check-screen')
+for key, node in (('entry', app.child(name='Name')), ('button', app.child(roleName='button', name='Greet'))):
+    (x, y), (wide, high) = node.position, node.size
+    print(f'{key}={x + wide // 2} {y + high // 2}')
+" 2>&1 | grep -E '^(entry|button)=' >>"$out/facts"
+entry=$(sed -n 's/^entry=//p' "$out/facts")
+run port-before tourikos-wait --timeout 0 port 6080
+: >"$meet/started"
+stage call
+run first tourikos-screen
+run preview tourikos-preview 6080 "$page"
+ss -ltnxpH 2>/dev/null | grep -E '"(x11vnc|websockify)"' | awk '{ print $1, $5 }' | sort >"$out/listeners"
+tourikos-job list >"$out/jobs-1"
+: >"$meet/up"
+stage shot
+import -window root "$out/root.png"
+: >"$meet/shot-done"
+stage typed
+state state-1
+write again
+: >"$meet/away"
+stage clicked
+state state-2
+write phone
+: >"$meet/for-phone"
+stage tapped
+state state-3
+python3 -I "$meet/cost.py" 5 >"$out/cost-idle"
+setsid -f python3 -I "$module/check-app.py" "$title mover" move >"$TMPDIR/mover.log" 2>&1
+timeout 10 xdotool search --sync --onlyvisible --name "^$title mover\$" >/dev/null
+: >"$meet/moving"
+python3 -I "$meet/cost.py" 10 >"$out/cost-moving"
+: >"$meet/measured"
+stage counted
+run again tourikos-screen
+tourikos-job list >"$out/jobs-2"
+run android-none tourikos-screen android
+: >"$meet/again"
+stage end
+SH
+
+as_user tee "$meet/android.sh" >/dev/null <<'SH'
+meet=$1
+out=$meet/a
+. "$meet/common.sh"
+give_up() {
+  echo "$1" >"$out/failed"
+  cp "$TOURIKOS_WORLD_DIR/log/emulator" "$out/emulator.log" 2>/dev/null
+  exit 1
+}
+dump() {
+  for _ in 1 2 3; do
+    adb exec-out uiautomator dump /dev/tty | sed -n 's|\(.*</hierarchy>\).*|\1|p' >"$1"
+    [ -s "$1" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+dump_until() {
+  for _ in $(seq 15); do
+    if dump "$1"; then
+      python3 -I "$meet/ui.py" has "$2" "$1" && return 0
+      for dialog in "Settings isn't responding" "Process system isn't responding"; do
+        if python3 -I "$meet/ui.py" has "$dialog" "$1"; then adb shell input tap $(python3 -I "$meet/ui.py" center Wait "$1"); fi
+      done
+    fi
+    sleep 2
+  done
+  return 1
+}
+idle() {
+  adb shell 'head -n 1 /proc/stat; sleep 2; head -n 1 /proc/stat' | tr -d '\r' | awk '
+    { total[NR] = 0; for (i = 2; i <= NF; i++) total[NR] += $i; idle[NR] = $5 }
+    END { print (total[2] > total[1] ? int((idle[2] - idle[1]) * 100 / (total[2] - total[1])) : 0) }'
+}
+world_processes() {
+  for pid in $(cat "/sys/fs/cgroup$cgroup/cgroup.procs"); do
+    exe=$(readlink "/proc/$pid/exe") || continue
+    for name in "$@"; do
+      case $(cat "/proc/$pid/comm") in $name) echo "$pid $exe" ;; esac
+    done
+  done 2>/dev/null
+}
+adb_server() {
+  world_processes adb | while read -r pid exe; do
+    if grep -qa fork-server "/proc/$pid/cmdline"; then echo "$pid $exe"; fi
+  done
+}
+drawn_frames() {
+  adb shell dumpsys gfxinfo com.android.settings | tr -d '\r' | sed -n 's/^Total frames rendered: \([0-9]*\)$/\1/p' | sed -n 1p
+}
+started=${EPOCHREALTIME/[.,]/}
+setsid -f emulator -avd tourikos -read-only -no-window -no-audio -no-boot-anim -gpu swangle -feature -Vulkan \
+  >"$TOURIKOS_WORLD_DIR/log/emulator" 2>&1 </dev/null
+timeout 120 adb wait-for-device || give_up "no device after 120 s"
+timeout 120 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 1; done' ||
+  give_up "no boot_completed after 120 s"
+echo $(((${EPOCHREALTIME/[.,]/} - started) / 100000)) >"$out/boot"
+calm=0
+for _ in $(seq 180); do
+  if [ "$(idle)" -ge 70 ]; then calm=$((calm + 1)); else calm=0; fi
+  [ "$calm" -ge 3 ] && break
+done
+[ "$calm" -ge 3 ] || give_up "Android's CPUs weren't 70% idle within 6 minutes of the boot"
+echo $(((${EPOCHREALTIME/[.,]/} - started) / 1000000)) >"$out/calm"
+adb_server >"$out/adb-before"
+adb shell wm size | tr -d '\r' | sed -n 's/^Physical size: \([0-9]*\)x\([0-9]*\)$/size=\1 \2/p' >>"$out/facts"
+adb shell am start -W -a android.settings.SETTINGS >/dev/null
+dump_until "$out/ui-home.xml" "Network & internet" ||
+  give_up "Settings didn't show Network & internet, but: $(python3 -I "$meet/ui.py" texts - "$out/ui-home.xml" 2>&1)"
+echo "network=$(python3 -I "$meet/ui.py" center "Network & internet" "$out/ui-home.xml")" >>"$out/facts"
+run first tourikos-screen android
+: >"$meet/a-up"
+stage a-shot
+adb exec-out screencap -p >"$out/cap.png"
+: >"$meet/a-shot-done"
+stage a-clicked
+dump_until "$out/ui-network.xml" "Airplane mode"
+echo $? >"$out/network.exit"
+echo "internet=$(python3 -I "$meet/ui.py" center Internet "$out/ui-network.xml")" >>"$out/facts"
+: >"$meet/a-network"
+stage a-tapped
+dump_until "$out/ui-internet.xml" "Network preferences"
+echo $? >"$out/internet.exit"
+adb shell am start -W -S -a android.settings.SETTINGS >/dev/null
+dump_until "$out/ui-list.xml" "Network & internet" ||
+  give_up "Settings didn't come back to its list, but showed: $(python3 -I "$meet/ui.py" texts - "$out/ui-list.xml" 2>&1)"
+: >"$meet/a-listed"
+stage a-scroll
+setsid -f adb shell input swipe 540 1700 540 300 14000 >/dev/null 2>&1 </dev/null
+sleep 2
+drawn_at=${EPOCHREALTIME/[.,]/}
+drawn=$(drawn_frames)
+: >"$meet/a-scrolling"
+python3 -I "$meet/cost.py" 10 >"$out/cost-scrolling"
+drawn_until=${EPOCHREALTIME/[.,]/}
+awk -v before="${drawn:-0}" -v after="$(drawn_frames)" -v us="$((drawn_until - drawn_at))" \
+  'BEGIN { printf "%.1f\n", (after - before) * 1000000 / us }' >"$out/drawn"
+: >"$meet/a-measured"
+stage a-counted
+adb_server >"$out/adb-after"
+adb devices >"$out/devices"
+world_processes adb scrcpy x11vnc websockify 'qemu-system-x86*' >"$out/pids"
+tourikos-job list >"$out/jobs"
+: >"$meet/a-done"
+stage a-end
+SH
+
+launcher=
+wait_for() {
+  local seconds=$1 file
+  shift
+  for ((i = 0; i < seconds * 10; i++)); do
+    for file in "$@"; do
+      if [[ ! -e $meet/$file ]]; then
+        kill -0 "$launcher" 2>/dev/null || return 1
+        sleep 0.1
+        continue 2
+      fi
+    done
+    return 0
+  done
+  return 1
+}
+
+go() {
+  as_user touch "${@/#/$meet/}"
+}
+
+fact() {
+  sed -n "s/^$2=//p" "$meet/$1" 2>/dev/null | head -n 1 || true
+}
+
+out_of() {
+  cat "$meet/$1" 2>/dev/null || true
+}
+
+# Runs the body as Playwright code in a viewer's tab, and prints what it returns as key=value lines.
+# A returned png is written to the file named third.
+page() {
+  local session=$1 body=$2 png=${3:-}
+  as_user tee "$tmp/page.js" >/dev/null <<JS
+async page => {
+  const picture = () => page.evaluate(() => {
+    const canvas = document.querySelector('canvas');
+    const box = canvas.getBoundingClientRect();
+    return { left: box.left, top: box.top, width: Math.round(box.width), height: Math.round(box.height), wide: canvas.width,
+             high: canvas.height, viewport: innerWidth, state: document.documentElement.className };
+  });
+  const point = async (x, y, wide, high) => {
+    const at = await picture();
+    return [at.left + x * at.width / (wide || at.wide), at.top + y * at.height / (high || at.high)];
+  };
+  const shown = () => page.waitForFunction(() => {
+    const canvas = document.querySelector('canvas');
+    return canvas && canvas.width > 300 &&
+      canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data[3] === 255;
+  }, null, { polling: 10, timeout: 30000 });
+  $body
+}
+JS
+  as_user env -C "$tmp" playwright-cli "-s=$session" --raw run-code "--filename=$tmp/page.js" 2>&1 | python3 -I -c '
+import base64, json, sys
+text = sys.stdin.read()
+try:
+    value = json.loads(text)
+except ValueError:
+    sys.exit(text)
+png = value.pop("png", None)
+if png:
+    open(sys.argv[1], "wb").write(base64.b64decode(png))
+for key, item in value.items():
+    print(f"{key}={item}")
+' "$png"
+}
+
+open_browser() {
+  sessions+=("$1")
+  as_user env -C "$tmp" playwright-cli "-s=$1" open "${@:2}" >/dev/null 2>&1 || true
+}
+
+# noVNC shows its control bar for 2 s after it connects, and at a phone's width the bar covers part of the picture
+view() {
+  page "$1" "
+  const started = Date.now();
+  await page.goto('$2');
+  await shown();
+  const ms = Date.now() - started;
+  await page.waitForFunction(() => document.getElementById('noVNC_control_bar').getBoundingClientRect().right <= 0);
+  return { ms, ...(await picture()) };"
+}
+
+canvas_png() {
+  page "$1" "return { png: await page.evaluate(() => document.querySelector('canvas').toDataURL('image/png').split(',')[1]) };" "$2" >/dev/null 2>&1 || true
+}
+
+FRAMES="
+  await page.evaluate(async () => {
+    const rfb = (await import(new URL('app/ui.js', location.href).href)).default.rfb;
+    if (!rfb.counted) {
+      const flip = rfb._display.flip.bind(rfb._display);
+      rfb._display.flip = (...args) => {
+        if (window.repainted > 0) window.updates.push(window.repainted);
+        window.repainted = 0;
+        return flip(...args);
+      };
+      const handleRect = rfb._handleRect.bind(rfb);
+      rfb._handleRect = () => {
+        const done = handleRect();
+        if (done && rfb._FBU.encoding >= 0) window.repainted += rfb._FBU.width * rfb._FBU.height;
+        return done;
+      };
+      rfb.counted = true;
+    }
+    window.updates = [];
+    window.repainted = 0;
+  });
+  await page.waitForTimeout(10000);
+  return await page.evaluate(() => {
+    const canvas = document.querySelector('canvas');
+    const pixels = window.updates.reduce((sum, repainted) => sum + repainted, 0);
+    return { updates: (window.updates.length / 10).toFixed(1),
+             share: Math.round(pixels * 100 / Math.max(window.updates.length, 1) / (canvas.width * canvas.height)) };
+  });"
+
+stream_processes() {
+  local pid name
+  for pid in $(cat "/sys/fs/cgroup$1"/cgroup.procs "/sys/fs/cgroup$1"/*/cgroup.procs 2>/dev/null); do
+    name=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
+    case $name in x11vnc | websockify | scrcpy) echo "$pid $name" ;; esac
+  done | sort
+}
+
+refuses() {
+  local port
+  for _ in {1..50}; do
+    for port in "$@"; do
+      if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        sleep 0.1
+        continue 2
+      fi
+    done
+    return 0
+  done
+  echo "still open after 5 s, of $*: $(ss -ltnH | grep -oE ':14[0-9]{3} ' | paste -sd ' ')"
+  return 1
+}
+
+# $2 holds one line per process the world had: its pid, then any words
+world_gone() {
+  local id=$1 pid rest left
+  for _ in {1..50}; do
+    if [[ ! -e /tmp/tourikos-worlds/$id ]]; then break; fi
+    sleep 0.1
+  done
+  [[ -n $id && ! -e /tmp/tourikos-worlds/$id ]] || { echo "the world folder of '$id' is still there"; return 1; }
+  [[ -n $2 ]] || { echo "the world's processes weren't listed"; return 1; }
+  for _ in {1..50}; do
+    left=$(while read -r pid rest; do
+      if [[ -e /proc/$pid ]]; then echo "pid $pid ($rest)"; fi
+    done <<<"$2")
+    if [[ -z $left ]]; then break; fi
+    sleep 0.1
+  done
+  [[ -z $left ]] || { echo "still there 5 s after the world's end: $left"; return 1; }
+  if grep -l "\"world\": \"$id\"" "$STATE"/*.json 2>/dev/null; then return 1; fi
+  refuses "${@:3}"
+}
+
+world_processes() {
+  local pid
+  for pid in $(cat "/sys/fs/cgroup$1"/cgroup.procs "/sys/fs/cgroup$1"/*/cgroup.procs 2>/dev/null); do
+    echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null || true)"
+  done
+}
+
+pixels_differ() {
+  compare -metric AE -fuzz "$1" "$2" "$3" null: 2>&1 | awk '{ printf "%d", $1 }' || true
+}
+
+exits_with() {
+  local wanted=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [[ $status -eq $wanted ]] || { echo "$* exited $status, wanted $wanted"; return 1; }
+}
+
+screen() {
+  as_user /usr/local/bin/tourikos-screen "$@"
+}
+
+installed() {
+  local package
+  for package in x11vnc websockify novnc scrcpy; do
+    [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) == installed ]] || { echo "$package is not installed"; return 1; }
+  done
+  [[ $(dpkg-query -W -f='${db:Status-Status}' adb 2>/dev/null) != installed ]] ||
+    { echo "Ubuntu's adb is installed: one run of it kills a world's adb server"; return 1; }
+  [[ $(stat -c '%a %U' /usr/local/bin/tourikos-screen) == '755 root' ]] && cmp /usr/local/bin/tourikos-screen "$MODULE_DIR/tourikos-screen"
+}
+
+usage_errors_exit_2() {
+  exits_with 2 screen web && exits_with 2 screen android now && exits_with 2 screen --port && exits_with 0 screen --help
+}
+
+skills_say_it() {
+  local skill root
+  for skill in 90-desktop/desktop 92-android/android-emulator; do
+    grep -q '^tourikos-screen' "$BOX_DIR/modules/$skill/SKILL.md" || { echo "$skill/SKILL.md doesn't name tourikos-screen"; return 1; }
+    for root in /etc/claude-code/.claude/skills /etc/codex/skills; do
+      if [[ $skill == 92-android/* && ! -d $root/${skill#*/} ]]; then continue; fi
+      cmp "$BOX_DIR/modules/$skill/SKILL.md" "$root/${skill#*/}/SKILL.md" || { echo "run box/install ${skill%/*} again"; return 1; }
+    done
+  done
+}
+
+no_display_outside() {
+  local output status=0
+  output=$(screen 2>&1) || status=$?
+  [[ $status -eq 1 && $output == "$NO_DISPLAY" ]] || { echo "exit $status: $output"; return 1; }
+}
+
+nothing_before() {
+  [[ -z $before && $(out_of d/port-before.exit) == 1 ]] || { echo "processes: $before"; out_of d/port-before; return 1; }
+}
+
+prints_url() {
+  [[ $(out_of d/first.exit) == 0 && $(sed -n 1p "$meet/d/first") =~ ^http://127\.0\.0\.1:14[0-9]{3}/vnc\.html\?autoconnect=1\&resize=scale\&reconnect=1$ &&
+    $(out_of d/first) == "$(out_of d/preview)" ]] || { out_of d/first; out_of d/first.err; out_of d/preview; return 1; }
+}
+
+listens_privately() {
+  [[ $(out_of d/listeners) == "tcp 127.0.0.1:6080"$'\n'"u_str /tmp/tourikos-worlds/$(fact d/facts world)/screen.sock" ]] ||
+    { out_of d/listeners; return 1; }
+  grep -qE '^[0-9]+ +screen +running ' "$meet/d/jobs-1" || { out_of d/jobs-1; return 1; }
+  [[ $(awk '{ print $2 }' <<<"$streaming" | sort | paste -sd ' ') == 'websockify x11vnc' ]] || { echo "$streaming"; return 1; }
+}
+
+shows_display() {
+  [[ $(fact page-desk-open state) == *noVNC_connected* && $(fact page-desk-open wide) == 1280 && $(fact page-desk-open high) == 800 ]] ||
+    { cat "$meet/page-desk-open"; return 1; }
+  [[ $differ =~ ^[0-9]+$ && $differ -lt 10240 ]] || { echo "$differ pixels differ"; return 1; }
+}
+
+input_arrives() {
+  [[ $(fact d/state-1 entry) == "$TEXT" && $(fact d/state-1 label) == "Hello, $TEXT" ]] || { out_of d/state-1; cat "$meet/page-desk-typed"; return 1; }
+}
+
+click_moves_pointer() {
+  [[ $(fact d/state-2 entry) == again && $(fact d/state-2 label) == 'Hello, again' ]] || { out_of d/state-2; return 1; }
+}
+
+phone_fits_and_taps() {
+  local width height viewport
+  width=$(fact page-phone-open width)
+  height=$(fact page-phone-open height)
+  viewport=$(fact page-phone-open viewport)
+  [[ $viewport =~ ^[0-9]+$ && $viewport -lt 500 && $width == "$viewport" && $((height * 1280 / 800 - width)) -ge -2 &&
+    $((height * 1280 / 800 - width)) -le 2 ]] || { cat "$meet/page-phone-open"; return 1; }
+  [[ $(fact d/state-3 label) == 'Hello, phone' ]] || { out_of d/state-3; cat "$meet/page-phone-tapped"; return 1; }
+}
+
+enough_frames() {
+  local updates
+  updates=$(fact page-desk-frames updates)
+  awk -v updates="${updates:-0}" -v limit="$FRAMES_LIMIT" 'BEGIN { exit !(updates >= limit) }' || { cat "$meet/page-desk-frames"; return 1; }
+}
+
+# Android's own frame rate is the VM's. The stream answers for the share of those frames that reach the page whole.
+stream_keeps_up() {
+  local updates share drawn
+  updates=$(fact page-a-frames updates)
+  share=$(fact page-a-frames share)
+  drawn=$(out_of a/drawn)
+  awk -v updates="${updates:-0}" -v share="${share:-0}" -v drawn="${drawn:-0}" -v least="$FRAMES_SHARE" \
+    'BEGIN { exit !(drawn > 0 && updates * 100 >= drawn * least && share >= 90) }' ||
+    { echo "Android drew ${drawn:-no} frames per second"; cat "$meet/page-a-frames"; return 1; }
+}
+
+costs_measured() {
+  local file
+  for file in d/cost-idle d/cost-moving; do
+    [[ -n $(fact "$file" x11vnc) && -n $(fact "$file" websockify) ]] || { echo "$file: $(out_of "$file")"; return 1; }
+  done
+}
+
+starts_nothing_twice() {
+  [[ $(out_of d/again.exit) == 0 && $(out_of d/again) == "$(out_of d/first)" ]] || { out_of d/again; out_of d/again.err; return 1; }
+  [[ -n $streaming && $streaming_again == "$streaming" ]] || { echo "before: $streaming"; echo "after: $streaming_again"; return 1; }
+  [[ $(grep -cE '^[0-9]+ +screen ' "$meet/d/jobs-2") == 1 ]] || { out_of d/jobs-2; return 1; }
+}
+
+no_emulator_line() {
+  [[ $(out_of d/android-none.exit) == 1 && -z $(out_of d/android-none) && $(out_of d/android-none.err) == "$NO_EMULATOR" ]] ||
+    { echo "exit $(out_of d/android-none.exit)"; out_of d/android-none; out_of d/android-none.err; return 1; }
+}
+
+android_calm() {
+  [[ ! -e $meet/a/failed && $(out_of a/boot) =~ ^[0-9]+$ && $(out_of a/calm) =~ ^[0-9]+$ ]] ||
+    { out_of a/failed; tail -n 20 "$meet/a/emulator.log" "$tmp/world-a.log" 2>/dev/null; return 1; }
+}
+
+android_url() {
+  [[ $(out_of a/first.exit) == 0 && $port_a =~ ^14[0-9]{3}$ && $port_a != "$port_d" && $(sed -n 1p "$meet/a/first") == "http://127.0.0.1:$port_a$PAGE" ]] ||
+    { out_of a/first; out_of a/first.err; return 1; }
+}
+
+shows_emulator() {
+  local wide high
+  wide=$(fact page-a-open wide)
+  high=$(fact page-a-open high)
+  [[ $(fact page-a-open state) == *noVNC_connected* && $wide =~ ^[0-9]+$ && $high =~ ^[0-9]+$ && $device_wide -gt 0 ]] || { cat "$meet/page-a-open"; return 1; }
+  awk -v wide="$wide" -v high="$high" -v device_wide="$device_wide" -v device_high="$device_high" \
+    'BEGIN { ratio = wide * device_high / (high * device_wide); exit !(ratio > 0.98 && ratio < 1.02) }' ||
+    { echo "the picture is ${wide}x$high, the phone ${device_wide}x$device_high"; return 1; }
+  [[ $differ_a =~ ^[0-9]+$ && $((differ_a * 10)) -lt $((wide * high)) ]] || { echo "$differ_a of $((wide * high)) pixels differ"; return 1; }
+}
+
+click_opens_page() {
+  [[ $(out_of a/network.exit) == 0 ]] || { echo "no Airplane mode in the dump after the click"; cat "$meet/page-a-clicked"; return 1; }
+}
+
+tap_opens_page() {
+  [[ $(out_of a/internet.exit) == 0 ]] || { echo "no Network preferences in the dump after the tap"; cat "$meet/page-a-phone-open" "$meet/page-a-tapped"; return 1; }
+}
+
+sdk_adb_serves() {
+  [[ $(out_of a/adb-before) =~ ^[0-9]+\ /opt/android-sdk/platform-tools/adb$ && $(out_of a/adb-after) == "$(out_of a/adb-before)" ]] ||
+    { echo "before: $(out_of a/adb-before)"; echo "after: $(out_of a/adb-after)"; return 1; }
+  [[ $(sed -n 's|^[0-9]* \(.*/adb\)$|\1|p' "$meet/a/pids" | sort -u) == /opt/android-sdk/platform-tools/adb ]] || { out_of a/pids; return 1; }
+  grep -qx $'emulator-5554\tdevice' "$meet/a/devices" || { out_of a/devices; return 1; }
+  grep -q '/scrcpy$' "$meet/a/pids" && grep -q '/qemu-system-x86_64-headless$' "$meet/a/pids" || { out_of a/pids; return 1; }
+}
+
+assert "x11vnc, websockify, novnc, and scrcpy are installed, Ubuntu's adb is not, and tourikos-screen is the module's, root, 755" installed
+assert_in_shells "notty pty" "tourikos-screen is on PATH" '^/usr/local/bin/tourikos-screen$' 'command -v tourikos-screen'
+if [[ -x /usr/local/bin/adb ]]; then
+  assert_match "an agent's node is still the box's, and its adb the SDK's" $'^/usr/local/bin/node\n/opt/android-sdk/platform-tools/adb$' \
+    run_as_agent notty 'command -v node; readlink -f "$(command -v adb)"'
+else
+  assert_match "an agent's node is still the box's" '^/usr/local/bin/node$' run_as_agent notty 'command -v node'
+fi
+assert "a usage error exits 2, and --help exits 0" usage_errors_exit_2
+assert "the desktop and android-emulator skills, as installed, say how to let the human watch" skills_say_it
+assert "outside every world, tourikos-screen exits 1 and says that there is no display" no_display_outside
+
+in_user_manager --unit="$unit_d" env -C "$tmp" /usr/local/bin/tourikos-world bash "$meet/display.sh" "$meet" "$MODULE_DIR" "$title" "$PAGE" \
+  >"$tmp/world-d.log" 2>&1 &
+launcher=$!
+wait_for 60 started || true
+cgroup_d=$(fact d/facts cgroup)
+before=$(stream_processes "${cgroup_d:-/none}")
+go call
+wait_for 60 up || true
+streaming=$(stream_processes "${cgroup_d:-/none}")
+url=$(sed -n 1p "$meet/d/first" 2>/dev/null || true)
+port_d=$(sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' <<<"$url")
+command_ms=$(out_of d/first.ms)
+assert "in a world, nothing of the stream runs before the call: no x11vnc, websockify, or scrcpy, and port 6080 is closed" nothing_before
+assert "tourikos-screen prints the URL of noVNC's page, and exactly what tourikos-preview prints for port 6080, in ${command_ms:-?} ms" prints_url
+assert "x11vnc listens only on a Unix socket in the world folder, websockify only on the world's 127.0.0.1:6080, and the stream is the job screen" \
+  listens_privately
+
+if [[ $browser == yes ]]; then
+  open_browser "$desk"
+  open_browser "$phone" --mobile
+  view "$desk" "$url" >"$meet/page-desk-open" 2>&1 || true
+  go shot
+  wait_for 30 shot-done || true
+  canvas_png "$desk" "$tmp/canvas.png"
+  differ=$(pixels_differ 10% "$meet/d/root.png" "$tmp/canvas.png")
+  first_ms=$(fact page-desk-open ms)
+  assert "a browser outside the world shows what the display shows: of 1,024,000 pixels, ${differ:-?} differ from a screenshot taken in the world (limit 10,240, at -fuzz 10%); the first picture came ${first_ms:-?} ms after the page was opened, $((${command_ms:-0} + ${first_ms:-0})) ms with the command" \
+    shows_display
+  page "$desk" "
+  await page.mouse.click(...await point($(fact d/facts entry | tr ' ' ,)));
+  await page.keyboard.type('$TEXT', { delay: 30 });
+  await page.waitForTimeout(300);
+  await page.mouse.click(...await point($(fact d/facts button | tr ' ' ,)));
+  await page.waitForTimeout(500);
+  return { typed: 1 };" >"$meet/page-desk-typed" 2>&1 || true
+  go typed
+  wait_for 30 away || true
+  assert "a click and typed text in that browser reach a desktop app: its entry holds $TEXT, and a click on its button greets with it" input_arrives
+  page "$desk" "
+  await page.mouse.click(...await point($(fact d/facts button | tr ' ' ,)));
+  await page.waitForTimeout(500);
+  return { clicked: 1 };" >/dev/null 2>&1 || true
+  go clicked
+  wait_for 30 for-phone || true
+  assert "a click at the place of the viewer's last click lands there, also after xdotool moved the pointer away" click_moves_pointer
+  view "$phone" "$url" >"$meet/page-phone-open" 2>&1 || true
+  page "$phone" "
+  await page.touchscreen.tap(...await point($(fact d/facts button | tr ' ' ,)));
+  await page.waitForTimeout(700);
+  return { tapped: 1 };" >"$meet/page-phone-tapped" 2>&1 || true
+  go tapped
+  wait_for 30 moving || true
+  page "$desk" "$FRAMES" >"$meet/page-desk-frames" 2>&1 || true
+  wait_for 30 measured || true
+  assert "at a phone's viewport, $(fact page-phone-open viewport) points wide with touch, the picture fits the width at $(fact page-phone-open width)x$(fact page-phone-open height), and a tap presses the button" \
+    phone_fits_and_taps
+  assert "while a bar moves on the display, $(fact page-desk-frames updates) updates per second reach the page (limit $FRAMES_LIMIT), each repainting $(fact page-desk-frames share)% of the picture" \
+    enough_frames
+  assert "with two viewers, x11vnc takes $(fact d/cost-idle x11vnc) idle and $(fact d/cost-moving x11vnc) while the bar moves; websockify $(fact d/cost-idle websockify) idle and $(fact d/cost-moving websockify) while it moves" \
+    costs_measured
+else
+  skip "a browser outside the world shows the display, its clicks, keys, and taps arrive, and the frames per second" 'needs 91-browser'
+  go shot typed clicked tapped
+  wait_for 60 measured || true
+fi
+go counted
+wait_for 60 again || true
+streaming_again=$(stream_processes "${cgroup_d:-/none}")
+processes_d=$(world_processes "${cgroup_d:-/none}")
+assert "a second call prints the same URL and starts nothing: x11vnc and websockify keep their pids, and there is one screen job" starts_nothing_twice
+assert "with no emulator online, tourikos-screen android exits 1 and names the android-emulator skill's Start block" no_emulator_line
+go end
+wait "$launcher" || true
+assert "when the world ends, nothing is left: no process of it, no world folder, no preview of it, and its preview port refuses connections" \
+  world_gone "$(fact d/facts world)" "$processes_d" "${port_d:-1}"
+
+if [[ -n $blocked || $browser == no ]]; then
+  skip "tourikos-screen android shows the emulator's screen, a click and a tap in the browser open Settings pages, and the frames per second while the screen scrolls" \
+    "${blocked:-needs 91-browser}"
+  finish
+  exit
+fi
+
+in_user_manager --unit="$unit_a" -p RuntimeMaxSec=900 env -C "$tmp" TOURIKOS_WORLD_MEMORY_MAX=5G \
+  /usr/local/bin/tourikos-world bash "$meet/android.sh" "$meet" >"$tmp/world-a.log" 2>&1 &
+launcher=$!
+wait_for 600 a-up || true
+boot=$(out_of a/boot)
+boot=${boot:-0}
+url_a=$(sed -n 1p "$meet/a/first" 2>/dev/null || true)
+port_a=$(sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' <<<"$url_a")
+read -r device_wide device_high <<<"$(fact a/facts size)" || true
+device_wide=${device_wide:-0}
+device_high=${device_high:-0}
+assert "the emulator boots as the android-emulator skill says in $((boot / 10)).$((boot % 10)) s, and Android's CPUs are 70% idle $(out_of a/calm) s after its start" android_calm
+assert "tourikos-screen android prints a URL on a preview port of its own, in $(out_of a/first.ms) ms" android_url
+view "$desk" "$url_a" >"$meet/page-a-open" 2>&1 || true
+go a-shot
+wait_for 30 a-shot-done || true
+canvas_png "$desk" "$tmp/canvas-a.png"
+as_user convert "$meet/a/cap.png" -resize "$(fact page-a-open wide)x$(fact page-a-open high)!" "$tmp/cap.png" 2>/dev/null || true
+differ_a=$(pixels_differ 20% "$tmp/cap.png" "$tmp/canvas-a.png")
+assert "the browser shows the emulator's screen at the phone's proportions, $(fact page-a-open wide)x$(fact page-a-open high) for ${device_wide}x$device_high: ${differ_a:-?} pixels differ from adb's screencap scaled to that size (limit 10%, at -fuzz 20%); the first picture came $(fact page-a-open ms) ms after the page was opened" \
+  shows_emulator
+page "$desk" "
+  await page.mouse.click(...await point($(fact a/facts network | tr ' ' ,), $device_wide, $device_high));
+  return { clicked: 1 };" >"$meet/page-a-clicked" 2>&1 || true
+go a-clicked
+wait_for 60 a-network || true
+assert "a click in the browser on Network & internet opens that Settings page: uiautomator's next dump holds Airplane mode" click_opens_page
+view "$phone" "$url_a" >"$meet/page-a-phone-open" 2>&1 || true
+page "$phone" "
+  await page.touchscreen.tap(...await point($(fact a/facts internet | tr ' ' ,), $device_wide, $device_high));
+  return { tapped: 1 };" >"$meet/page-a-tapped" 2>&1 || true
+go a-tapped
+wait_for 120 a-listed || true
+assert "at a phone's viewport the picture is $(fact page-a-phone-open width)x$(fact page-a-phone-open height) of $(fact page-a-phone-open viewport) points of width, and a tap on Internet opens that page: the next dump holds Network preferences" \
+  tap_opens_page
+page "$phone" "await page.goto('about:blank'); return { left: 1 };" >/dev/null 2>&1 || true
+go a-scroll
+wait_for 30 a-scrolling || true
+page "$desk" "$FRAMES" >"$meet/page-a-frames" 2>&1 || true
+wait_for 30 a-measured || true
+drawn=$(out_of a/drawn)
+reached=$(awk -v updates="$(fact page-a-frames updates)" -v drawn="${drawn:-0}" 'BEGIN { printf "%d", (drawn > 0 ? updates * 100 / drawn : 0) }')
+assert "while the emulator's screen scrolls, $(fact page-a-frames updates) frames per second reach the page, $reached% of the ${drawn:-?} that Android itself drew (limit $FRAMES_SHARE%), each a framebuffer update that repaints $(fact page-a-frames share)% of the picture; scrcpy takes $(fact a/cost-scrolling scrcpy), x11vnc $(fact a/cost-scrolling x11vnc), websockify $(fact a/cost-scrolling websockify)" \
+  stream_keeps_up
+go a-counted
+wait_for 60 a-done || true
+assert "scrcpy talks through the world's own adb server: it is the SDK's, with the pid it had before the stream, every adb process of the world is the SDK's, and emulator-5554 is still its device" \
+  sdk_adb_serves
+processes_a=$(out_of a/pids)
+go a-end
+wait "$launcher" || true
+assert "when that world ends, no emulator, adb, scrcpy, x11vnc, or websockify of it is left, and its preview port refuses connections" \
+  world_gone "$(fact a/facts world)" "$processes_a" "${port_a:-1}"
+
+finish

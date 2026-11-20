@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+[[ -x /usr/local/bin/tourikos-world ]] || die "needs 80-worlds: the stream shows a world's display"
+[[ -x /usr/local/bin/tourikos-job ]] || die "needs 85-jobs: the stream runs as a job"
+[[ -x /usr/local/bin/tourikos-preview ]] || die "needs 87-previews: tourikos-preview gives the stream its URL"
+command -v xdotool >/dev/null || die "needs 90-desktop: tourikos-screen finds the display and scrcpy's window with xdotool"
+
+# not a stray setting: scrcpy recommends Ubuntu's adb, and one run of that version kills a world's adb server
+APT_CONFIG=$MODULE_DIR/apt.conf ensure_packages x11vnc websockify novnc scrcpy
+ensure_file /usr/local/bin/tourikos-screen 755 root <"$MODULE_DIR/tourikos-screen"

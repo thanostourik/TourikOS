@@ -1,0 +1,9 @@
+[Unit]
+Description=TourikOS preview gateway socket
+
+[Socket]
+ListenStream=%t/tourikos/previews.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

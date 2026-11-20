@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+UNITS=/etc/systemd/user
+
+wait_until_gateway_serves() {
+  as_user /usr/local/bin/tourikos-preview list >/dev/null 2>&1
+}
+
+ensure_packages qrencode
+
+ensure_dir "$LIB" 755 root
+ensure_file "$LIB/previews.py" 644 root <"$MODULE_DIR/previews.py"
+gateway_changed=$CHANGED
+ensure_file /usr/local/bin/tourikos-preview 755 root <"$MODULE_DIR/tourikos-preview"
+
+reload=no
+ensure_file "$UNITS/tourikos-previews.socket" 644 root <"$MODULE_DIR/tourikos-previews.socket"
+socket_changed=$CHANGED
+ensure_file "$UNITS/tourikos-previews.service" 644 root <"$MODULE_DIR/tourikos-previews.service"
+if [[ $CHANGED == yes || $socket_changed == yes ]]; then reload=yes; fi
+ensure_dir "$UNITS/sockets.target.wants" 755 root
+ensure_link "$UNITS/sockets.target.wants/tourikos-previews.socket" "$UNITS/tourikos-previews.socket"
+if [[ $reload == yes ]]; then
+  user_systemctl daemon-reload
+fi
+# a gateway that stops loses no preview: the next one reads them back from its state files
+serving=no
+if [[ $gateway_changed == yes || $reload == yes ]] && user_systemctl is-active --quiet tourikos-previews.service; then
+  serving=yes
+fi
+if [[ $socket_changed == yes ]] && user_systemctl is-active --quiet tourikos-previews.socket; then
+  # systemd starts no socket unit while its service runs, so both stop
+  user_systemctl stop tourikos-previews.socket tourikos-previews.service
+  user_systemctl start tourikos-previews.socket
+elif [[ $serving == yes ]]; then
+  user_systemctl restart tourikos-previews.service
+fi
+if ! user_systemctl is-active --quiet tourikos-previews.socket; then
+  user_systemctl start tourikos-previews.socket
+  changed "started tourikos-previews.socket of $TOURIKOS_USER"
+fi
+if [[ $serving == yes ]]; then
+  wait_until_gateway_serves
+  note "restarted the preview gateway"
+fi
+
+ensure_skill "$MODULE_DIR/human-preview"

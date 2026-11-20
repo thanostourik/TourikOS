@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+keyring=/usr/share/keyrings/tailscale-archive-keyring.gpg
+codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+
+# the package tailscale-archive-keyring owns this file once tailscale is installed, so it is written only when missing
+if [[ ! -f $keyring ]]; then
+  keyring_source=$(mktemp)
+  curl -fsSL -o "$keyring_source" "https://pkgs.tailscale.com/stable/ubuntu/$codename.noarmor.gpg"
+  ensure_file "$keyring" 644 root <"$keyring_source"
+  rm -f "$keyring_source"
+fi
+ensure_file /etc/apt/sources.list.d/tailscale.sources 644 root <<SOURCES
+Types: deb
+URIs: https://pkgs.tailscale.com/stable/ubuntu
+Suites: $codename
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: $keyring
+SOURCES
+ensure_packages --latest tailscale
+
+if [[ $(systemctl is-enabled tailscaled.service 2>/dev/null || true) != enabled ]] ||
+  ! systemctl is-active --quiet tailscaled.service; then
+  systemctl enable --now --quiet tailscaled.service
+  changed "tailscaled.service is enabled and runs"
+fi
+
+ensure_dir /usr/local/lib/tourikos 755 root
+ensure_file /usr/local/lib/tourikos/preview-tunnel 755 root <"$MODULE_DIR/preview-tunnel"
+
+backend_state() {
+  tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["BackendState"])'
+}
+
+deadline=$((SECONDS + 10))
+until state=$(backend_state 2>/dev/null) && [[ $state != NoState && $state != Starting ]]; do
+  [[ $SECONDS -lt $deadline ]] ||
+    die "tailscaled is still ${state:-not answering} after 10 s: see systemctl status tailscaled and tailscale status"
+  sleep 0.1
+done
+if [[ $state == NeedsLogin ]]; then
+  if [[ -z ${TOURIKOS_TAILSCALE_AUTHKEY:-} ]]; then
+    note "tailscale is logged out: run sudo tailscale login --operator=$TOURIKOS_USER"
+    exit 0
+  fi
+  key_file=$(mktemp)
+  trap 'rm -f "$key_file"' EXIT
+  printf '%s\n' "$TOURIKOS_TAILSCALE_AUTHKEY" >"$key_file"
+  login=(--auth-key="file:$key_file" --operator="$TOURIKOS_USER" --accept-routes=false --timeout=60s)
+  if [[ -n ${TOURIKOS_TAILSCALE_LOGIN_SERVER:-} ]]; then login+=(--login-server="$TOURIKOS_TAILSCALE_LOGIN_SERVER"); fi
+  if [[ -n ${TOURIKOS_TAILSCALE_HOSTNAME:-} ]]; then login+=(--hostname="$TOURIKOS_TAILSCALE_HOSTNAME"); fi
+  tailscale login "${login[@]}"
+  changed "tailscale is logged in"
+fi
+
+# after the login, never before: a login resets both settings, and so does a restart while logged out
+settings=$(tailscale debug prefs |
+  python3 -I -c 'import json, sys; prefs = json.load(sys.stdin); print(prefs.get("OperatorUser"), prefs["RouteAll"])')
+if [[ $settings != "$TOURIKOS_USER False" ]]; then
+  tailscale set --operator="$TOURIKOS_USER" --accept-routes=false
+  changed "tailscale: $TOURIKOS_USER is the operator, and no routes are accepted"
+fi

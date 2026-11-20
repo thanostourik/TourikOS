@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+tunnel=/usr/local/lib/tourikos/preview-tunnel
+headscale=${TOURIKOS_TAILSCALE_CHECK_HEADSCALE:-}
+how_to_log_in="run sudo tailscale login --operator=$TOURIKOS_USER"
+stand_in=$BOX_DIR/test/tailnet
+stand_in_state=$TOURIKOS_HOME/.cache/tourikos-tailnet
+tmp=$(user_tmpdir)
+marker=tourikos-check-$$
+units=()
+first=
+others=
+outside=
+outside_made=no
+logged_in_here=no
+
+teardown() {
+  local port
+  if [[ $logged_in_here == yes ]]; then
+    "$stand_in" down || true
+    logged_in_here=no
+  elif [[ -n $first ]]; then
+    for port in $first $others; do
+      as_user "$tunnel" close "$port" 2>/dev/null || true
+    done
+    if [[ $outside_made == yes ]]; then as_user tailscale serve --yes --http="$outside" off >/dev/null 2>&1 || true; fi
+  fi
+  first=
+  if [[ ${#units[@]} -gt 0 ]]; then user_systemctl stop "${units[@]}" 2>/dev/null || true; fi
+  units=()
+}
+
+cleanup() {
+  teardown
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+start_unit() {
+  local unit=tourikos-check-$MODULE-$1-$$.service
+  shift
+  units+=("$unit")
+  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" "$@"
+}
+
+answers() {
+  local output
+  for _ in {1..100}; do
+    if output=$("$@" 2>/dev/null); then
+      printf '%s\n' "$output"
+      return 0
+    fi
+    sleep 0.1
+  done
+  "$@"
+}
+
+is() {
+  [[ $1 == "$2" ]] || { printf 'got:  %s\nwant: %s\n' "$1" "$2"; return 1; }
+}
+
+backend_state() {
+  tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["BackendState"])'
+}
+
+box_name() {
+  tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
+}
+
+published() {
+  tailscale serve status --json |
+    python3 -I -c 'import json, sys; print(*sorted(map(int, json.load(sys.stdin).get("TCP", {}))))'
+}
+
+entry() {
+  tailscale serve status --json | python3 -I -c '
+import json, sys
+config, name, port = json.load(sys.stdin), *sys.argv[1:]
+print(*map(str.lower, config["TCP"][port]), config["Web"][f"{name}:{port}"]["Handlers"]["/"]["Proxy"])' "$(box_name)" "$1"
+}
+
+ports_are() {
+  is "$(published)" "$(printf '%s\n' "$@" | sort -nu | paste -sd ' ')"
+}
+
+free_ports() {
+  tailscale serve status --json | python3 -I -c '
+import json, socket, sys
+published = set(map(int, json.load(sys.stdin).get("TCP", {})))
+
+def free(ports):
+    for port in ports:
+        if port in published:
+            continue
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        yield port
+
+preview = free(range(14999, 13999, -1))
+print(next(free(range(15999, 14999, -1))), *(next(preview) for _ in range(10)))'
+}
+
+tunnel_gives() {
+  local code=$1 out=$2 err=$3 got_code=0 got_out got_err
+  shift 3
+  got_out=$(as_user "$tunnel" "$@" 2>"$tmp/stderr") || got_code=$?
+  got_err=$(<"$tmp/stderr")
+  if [[ $got_code != "$code" || $got_out != "$out" || $got_err != "$err" ]]; then
+    printf 'preview-tunnel %s: exit %s\nstdout: %s\nstderr: %s\n' "$*" "$got_code" "$got_out" "$got_err"
+    return 1
+  fi
+}
+
+tailscale_is_current() {
+  local candidate installed
+  candidate=$(apt-cache policy tailscale | sed -n 's/^  Candidate: //p')
+  installed=$(dpkg-query -W -f='${Version}' tailscale)
+  apt-cache madison tailscale | awk -F'|' -v version="$candidate" '
+    { gsub(/ /, "", $2) } $2 == version && $3 ~ /pkgs\.tailscale\.com\/stable\/ubuntu/ { found = 1 } END { exit !found }' ||
+    { echo "the candidate $candidate of tailscale doesn't come from pkgs.tailscale.com"; return 1; }
+  [[ $installed == "$candidate" ]] || { echo "tailscale $installed is installed, the candidate is $candidate"; return 1; }
+  [[ $(tailscale version | head -n 1) == "$installed" ]]
+}
+
+service_runs() {
+  [[ $(systemctl is-enabled tailscaled.service) == enabled ]] && systemctl is-active --quiet tailscaled.service
+}
+
+tunnel_installed() {
+  cmp "$MODULE_DIR/preview-tunnel" "$tunnel" && is "$(stat -c '%a %U' "$tunnel")" "755 root"
+}
+
+usage_errors() {
+  local call code out
+  for call in "" open "open 13999" "open 15000" "open 3000" "open x" "open 14000 14001" "close 443" \
+    "sync 14000 80" "publish 14000"; do
+    code=0
+    # shellcheck disable=SC2086
+    out=$(as_user "$tunnel" $call 2>/dev/null) || code=$?
+    [[ $code -eq 2 && -z $out ]] || { echo "preview-tunnel $call: exit $code, stdout: $out"; return 1; }
+  done
+  { as_user "$tunnel" 2>&1 || true; } | head -n 1
+}
+
+settings_hold() {
+  is "$(tailscale debug prefs | python3 -I -c '
+import json, sys
+prefs = json.load(sys.stdin)
+print(prefs.get("OperatorUser"), prefs["RouteAll"])')" "$TOURIKOS_USER False"
+}
+
+install_again() {
+  env -u TOURIKOS_TAILSCALE_AUTHKEY "$MODULE_DIR/apply"
+}
+
+logged_out_lines() {
+  assert "logged out: preview-tunnel open exits 1 and says how to log in" \
+    tunnel_gives 1 "" "tailscale is logged out: $how_to_log_in" open 14000
+  assert "logged out: close has nothing to remove and exits 0" tunnel_gives 0 "" "" close 14000
+  assert "logged out: sync has nothing to remove and exits 0" tunnel_gives 0 "" "" sync
+  assert_match "logged out: the install passes, changes nothing, and says how to log in" \
+    "^note: tailscale is logged out: $how_to_log_in\$" install_again
+}
+
+open_lines() {
+  local label=$1 started ms again
+  name=$(box_name)
+  before=$(published)
+  read -r outside first others < <(free_ports)
+  as_user mkdir "$tmp/web"
+  echo "$marker" | as_user tee "$tmp/web/index.html" >/dev/null
+  start_unit web --working-directory="$tmp/web" python3 -m http.server "$first" --bind 127.0.0.1
+  answers curl -fsS "http://127.0.0.1:$first/" >/dev/null
+
+  assert "$label: $TOURIKOS_USER is the operator, and no routes are accepted" settings_hold
+  started=$(_now)
+  url=$(as_user "$tunnel" open "$first" 2>&1) || true
+  ms=$((($(_now) - started) / 1000))
+  assert_match "$label: open prints the box's URL, $url, in $ms ms" "^https?://$name:$first\$" echo "$url"
+  again=$(as_user "$tunnel" open "$first" 2>&1) || true
+  assert "$label: a second open prints the same line" is "$again" "$url"
+  assert "$label: tailscale serve holds that entry and no other new one" entry_holds
+  assert_match "$label: the box itself fetches the page by that URL" "^$marker\$" curl -fsS -m 60 "$url/"
+}
+
+entry_holds() {
+  is "$(entry "$first")" "${url%%://*} http://127.0.0.1:$first" && ports_are $before "$first"
+}
+
+close_lines() {
+  local label=$1 kept=() port
+  for port in $before; do
+    if ((port >= 14000 && port <= 14999)); then kept+=("$port"); fi
+  done
+  assert "$label: close removes the entry" closes
+  assert "$label: a second close exits 0" tunnel_gives 0 "" "" close "$first"
+
+  outside_made=yes
+  as_user tailscale serve --bg --yes --http="$outside" "http://127.0.0.1:$outside" >/dev/null 2>&1 || true
+  assert "$label: ten opens at once all publish, next to an entry on $outside, outside the range" opens_at_once
+  assert "$label: sync removes the nine ports that aren't listed, keeps $first, and leaves $outside alone" \
+    syncs_to "${kept[*]} $first" $before "$first" "$outside"
+  assert "$label: sync without $first removes it too, and still leaves $outside alone" \
+    syncs_to "${kept[*]}" $before "$outside"
+  as_user tailscale serve --yes --http="$outside" off >/dev/null 2>&1 || true
+  outside_made=no
+}
+
+opens_at_once() {
+  local port pid pids=()
+  for port in $first $others; do
+    as_user "$tunnel" open "$port" >/dev/null &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || return 1
+  done
+  ports_are $before $first $others "$outside"
+}
+
+closes() {
+  tunnel_gives 0 "" "" close "$first" && ports_are $before
+}
+
+syncs_to() {
+  local listed=$1
+  shift
+  # shellcheck disable=SC2086
+  tunnel_gives 0 "" "" sync $listed && ports_are "$@"
+}
+
+left_as_found() {
+  is "$(backend_state)" "$state" && ports_are $before &&
+    prints_nothing as_user systemctl --user list-units --plain --no-legend "tourikos-check-$MODULE-*-$$.service" \
+      "tourikos-tailnet-*.service" &&
+    [[ ! -e /run/netns/tourikos-tailnet && ! -e $stand_in_state ]]
+}
+
+joined() {
+  [[ $1 == *"changed: tailscale is logged in"* ]] || { printf '%s\n' "$1"; return 1; }
+  is "$(backend_state) $(box_name)" "Running box.tailnet.test"
+}
+
+key_is_gone() {
+  [[ $1 != *"$key"* ]] || { echo "the installer printed the key"; return 1; }
+  ! grep -rlF -D skip -- "$key" /tmp /var/tmp /run /etc /var/lib/tailscale /var/log 2>/dev/null || return 1
+  ! journalctl --boot --no-pager | grep -cF -- "$key" || { echo "the journal holds the key"; return 1; }
+  ! pgrep -af -- "$key" || return 1
+}
+
+device_fetches() {
+  answers "$stand_in" device -fsS -m 10 "$url/"
+}
+
+neighbour_reaches_the_box() {
+  grep '^reaches the box: ' <<<"$1" || { printf '%s\n' "$1"; return 1; }
+}
+
+neighbour_gets_no_connection() {
+  [[ $(grep -c '^no connection to ' <<<"$1") -eq 3 ]] || { printf '%s\n' "$1"; return 1; }
+}
+
+stand_in_lines() {
+  local output key tries
+  logged_in_here=yes
+  output=$("$stand_in" up "$headscale" 2>&1) || true
+  key=$(cat "$stand_in_state/key" 2>/dev/null || true)
+  assert "stand-in: with Headscale as the control server and a key, the installer logs the box in" joined "$output"
+  assert "stand-in: the key is in no output, file, log, or command line" key_is_gone "$output"
+  assert "stand-in: a second install changes nothing" prints_nothing install_again
+  open_lines stand-in
+  assert "stand-in: Headscale gives no certificate, so the URL is http" is "${url%%://*}" http
+
+  assert_match "stand-in: a second tailnet member fetches the page through that URL" "^$marker\$" device_fetches
+  tries=$("$stand_in" outsider "$url/" 2>&1) || true
+  assert "stand-in: a neighbour outside the tailnet reaches the box's address on its side" neighbour_reaches_the_box "$tries"
+  assert "stand-in: the neighbour gets no connection to the preview port on that address, the box's own address, or its tailnet address" \
+    neighbour_gets_no_connection "$tries"
+  if [[ -x /usr/local/bin/tourikos-world ]]; then
+    assert_match "stand-in: a world fetches the page by that URL" "^$marker\$" in_world curl -fsS -m 10 "$url/"
+    assert_match "stand-in: 80-worlds' check passes with the tailnet up" '[0-9]+ ok, 0 failed, [0-9]+ skipped$' \
+      "$BOX_DIR/modules/80-worlds/check"
+  else
+    skip "stand-in: a world fetches the page, and 80-worlds' check passes with the tailnet up" "80-worlds isn't installed"
+  fi
+  close_lines stand-in
+  teardown
+  assert "the check left the box as it found it: logged out, no entry, none of its units, no namespace" left_as_found
+}
+
+assert "tailscale comes from Tailscale's repository and is its newest version" tailscale_is_current
+assert "tailscaled.service is enabled and runs" service_runs
+assert "preview-tunnel is installed" tunnel_installed
+assert_match "a wrong word, a missing port, and a port outside 14000 to 14999 are usage errors, exit 2" \
+  '^usage: preview-tunnel open <preview port>$' usage_errors
+
+state=$(backend_state)
+case $state in
+  NeedsLogin)
+    logged_out_lines
+    if [[ -n $headscale ]]; then
+      stand_in_lines
+    else
+      skip "the settings, open, close, and sync on a tailnet, a device, and a neighbour" \
+        "the box is logged out; log in, or set TOURIKOS_TAILSCALE_CHECK_HEADSCALE=<version or path> for the stand-in"
+    fi
+    ;;
+  Running)
+    skip "logged out: open, close, sync, and the install" "the box is logged in to $(box_name)"
+    open_lines "logged in"
+    close_lines "logged in"
+    teardown
+    assert "the check left the box as it found it: its entries, none of the check's units" left_as_found
+    skip "stand-in: a device, a neighbour, and 80-worlds' check" "the box is logged in, and a box joins one tailnet at a time"
+    ;;
+  *)
+    assert "tailscale is logged out or runs; it is $state" false
+    ;;
+esac
+finish

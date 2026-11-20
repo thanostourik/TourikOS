@@ -19,4 +19,15 @@ if [[ $(user_systemctl is-enabled t3code.service 2>/dev/null || true) != enabled
   changed "installed t3code.service"
 fi
 
+browser_needs=$(as_user "$bin/t3" browser setup 2>&1 || true)
+if [[ $browser_needs == *'This needs root'* ]]; then
+  SUDO_USER=$TOURIKOS_USER DEBIAN_FRONTEND=noninteractive "$bin/t3" browser setup >&2
+  changed "t3 browser setup"
+fi
+# t3 browser setup is content once the profile's file exists, loaded or not
+if ! grep -qx 't3-chrome-headless-shell (unconfined)' /sys/kernel/security/apparmor/profiles; then
+  apparmor_parser -r /etc/apparmor.d/t3-chrome-headless-shell
+  changed "loaded the AppArmor profile t3-chrome-headless-shell"
+fi
+
 ensure_instructions

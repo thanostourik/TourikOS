@@ -111,6 +111,34 @@ for name, fields in wanted.items():
 ' "$MODULE_DIR/t3-instances.json" "$TOURIKOS_HOME/.t3/userdata/settings.json"
 }
 
+merge_instances() {
+  as_user python3 -I - "$1" "$(<"$MODULE_DIR/t3-instances.json")" "$(<"$MODULE_DIR/t3-instances-retired.json")" \
+    <"$MODULE_DIR/t3-instances.py"
+}
+
+no_world_instances_removed() {
+  local said
+  as_user cp "$TOURIKOS_HOME/.t3/userdata/settings.json" "$tmp/box-settings.json"
+  said=$(merge_instances "$tmp/box-settings.json")
+  [[ -z $said ]] || { echo "an install would still change the box's settings.json: $said"; return 1; }
+  as_user tee "$tmp/settings.json" >/dev/null <<'JSON'
+{"providerInstances": {
+  "claudeNoWorld": {"driver": "claudeAgent", "displayName": "Claude (no world)"},
+  "codexNoWorld": {"driver": "codex", "displayName": "Codex (no world)", "enabled": false},
+  "mine": {"driver": "codex", "displayName": "Mine"}}}
+JSON
+  said=$(merge_instances "$tmp/settings.json")
+  [[ $said == $'provider instances\nremoved the provider instances claudeNoWorld' ]] || { echo "the merge said: $said"; return 1; }
+  [[ -z $(merge_instances "$tmp/settings.json") ]] || { echo "a second merge changed the file"; return 1; }
+  python3 -I -c '
+import json, sys
+instances = json.load(open(sys.argv[1]))["providerInstances"]
+kept = {"driver": "codex", "displayName": "Codex (no world)", "enabled": False}
+if sorted(instances) != ["claudeAgent", "codex", "codexNoWorld", "mine"] or instances["codexNoWorld"] != kept:
+    sys.exit(f"the file holds {instances!r}")
+' "$tmp/settings.json"
+}
+
 memory_kb=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
 memory_gib=$(((memory_kb + 1048576) / 2097152))
 memory_gib=$((memory_gib > 10 ? 10 : memory_gib < 1 ? 1 : memory_gib))
@@ -139,9 +167,11 @@ assert_match "/etc/environment sets TOURIKOS_WORLD_MEMORY_MAX=${memory_gib}G" \
   "^TOURIKOS_WORLD_MEMORY_MAX=\"?${memory_gib}G\"?\$" grep '^TOURIKOS_WORLD_MEMORY_MAX=' /etc/environment
 assert_match "the user manager has it" "^${memory_gib}G\$" in_user_manager printenv TOURIKOS_WORLD_MEMORY_MAX
 if [[ -x $bin/t3 ]]; then
-  assert "T3's settings.json holds the four provider instances" instances_installed
+  assert "T3's settings.json holds the two provider instances" instances_installed
+  assert "an install removes a no-world instance that is as the module once wrote it, and keeps one with a field of the user's" \
+    no_world_instances_removed
 else
-  skip "T3's settings.json holds the four provider instances" "needs 22-t3"
+  skip "T3's settings.json holds the two provider instances, and the no-world instances are removed" "needs 22-t3"
 fi
 
 facts=$(in_world sh -c '
@@ -635,12 +665,11 @@ import json, sys
 box, path, out, anthropic, oom, openai, serve = sys.argv[1:]
 instances = {name: json.loads(json.dumps(value)) for name, value in
              json.load(open(box))["providerInstances"].items()
-             if name in ("claudeAgent", "codex", "claudeNoWorld", "codexNoWorld")}
+             if name in ("claudeAgent", "codex")}
 instances["claudeOom"] = json.loads(json.dumps(instances["claudeAgent"]))
 instances["codexServe"] = json.loads(json.dumps(instances["codex"]))
 for name, instance in instances.items():
-    in_world = instance["driver"] == "claudeAgent" and not name.endswith("NoWorld")
-    host = "host.docker.internal" if in_world else "127.0.0.1"
+    host = "host.docker.internal" if instance["driver"] == "claudeAgent" else "127.0.0.1"
     env = {"TOURIKOS_CHECK_OUT": out, "TOURIKOS_CHECK_LABEL": name}
     if instance["driver"] == "claudeAgent":
         stub = oom if name == "claudeOom" else anthropic
@@ -716,17 +745,9 @@ turns_in_world() {
       { echo "turn $turn: $(cat "$out/$instance-$turn" 2>/dev/null)"; echo "turn 1's world: $world"; return 1; }
   done
 }
-turn_without_world() {
-  local instance=$1 turns=$2
-  turns_completed "$turns" || return 1
-  [[ $(probe_fact "$instance-1" world) == none && $(probe_fact "$instance-1" net) == "$host_net" ]] ||
-    { cat "$out/$instance-1" 2>/dev/null; return 1; }
-}
 
 claude_turns=$(thread_turns claudeAgent claude-haiku-5-5 two)
 codex_turns=$(thread_turns codex tourikos-stub two)
-claude_no_world_turns=$(thread_turns claudeNoWorld claude-haiku-5-5)
-codex_no_world_turns=$(thread_turns codexNoWorld tourikos-stub)
 serve_first=$(turn start --provider codexServe --model tourikos-stub --wait --json "$t3_repo" 'Serve a page.')
 serve_second=$(turn start --provider codexServe --model tourikos-stub --wait --json "$t3_repo" 'Serve a page.')
 serve_turns=$(printf '%s\n%s\n' "$serve_first" "$serve_second"
@@ -736,8 +757,6 @@ assert "Claude Code runs both turns of a T3 thread in one world in T3's agent sl
   turns_in_world claudeAgent "$claude_turns" claude-code-bash
 assert "Codex runs both turns of a T3 thread in one world in T3's agent slice, with its display and bus" \
   turns_in_world codex "$codex_turns" main
-assert "claudeNoWorld runs Claude Code without a world" turn_without_world claudeNoWorld "$claude_no_world_turns"
-assert "codexNoWorld runs Codex without a world" turn_without_world codexNoWorld "$codex_no_world_turns"
 serve_threads() {
   local threads thread world worlds=()
   turns_completed "$serve_turns" || return 1

@@ -29,13 +29,13 @@ FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check")
-EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check"}
+         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check", "preview")
+EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check", "preview"}
 SINGLE_ELSEWHERE = {"install-cold", "build"}
 COLD = {"clone", "install-cold"}
 PROVIDES = {"install-cold": "installed", "install-warm": "installed", "build": "built"}
 NEEDS = {"clone": (), "install-cold": (), "merge": (), "install-warm": ("installed",), "build": ("installed",),
-         "edit-check": ("installed",)}
+         "edit-check": ("installed",), "preview": ("installed",)}
 REPS = 3
 FAST_SECONDS = 2.0
 FAST_REPS = 10
@@ -68,6 +68,9 @@ CHROME = Path("/opt/google/chrome/chrome")
 PLAYWRIGHT_CLI = Path("/usr/local/bin/playwright-cli")
 EDIT_HOOK = Path("/usr/local/lib/tourikos/hooks/check-edit")
 EDIT_DRIVE = Path(__file__).resolve().parent / "edit.py"
+WORLD = Path("/usr/local/bin/tourikos-world")
+PREVIEW = Path("/usr/local/bin/tourikos-preview")
+PREVIEW_DRIVE = Path(__file__).resolve().parent / "preview.py"
 
 
 def sh(command, check=True, **kwargs):
@@ -122,6 +125,8 @@ def steps(repo, fs, everywhere=False, box=False):
                       or strategy == "hook" and not box)]
     if box and "edit" in profile:
         found.append(("edit-check", None, "stock"))
+    if box and "preview" in profile:
+        found.append(("preview", None, "stock"))
     if postgres and "start" in tasks:
         found.append(("start", None, "pg-nosync"))
     found.append(("build", None, "tmpfs-out"))
@@ -605,6 +610,8 @@ class Bench:
             return self.worktree(item["strategy"], variant, check=rep == 1 or self.run.args.everywhere and rep != 0)
         if task == "edit-check":
             return self.edit_check(variant)
+        if task == "preview":
+            return self.preview(variant)
         spec = self.spec(task)
         fact = PROVIDES.get(task)
         self.state.discard(fact)
@@ -773,6 +780,26 @@ class Bench:
                 "edit_pass_seconds": time_of("pass"), "edit_pass_checks": (fields["pass"][1:] or ["-"])[0],
                 "edit_syntax_seconds": time_of("syntax"), "edit_syntax_named": fields["syntax"][1:] == ["named"]}
 
+    def preview(self, variant):
+        start = self.profile["tasks"][self.profile["preview"]]
+        spec = {"run": start["run"], "ready": start["ready"], "port": start["ports"][0]}
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(PREVIEW_DRIVE))} {shlex.quote(json.dumps(spec))}"
+        sh("sync")
+        context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
+        bus = {name: os.environ[name] for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if name in os.environ}
+        result = self.run.measure(command, self.base, self.env(bus, variant))
+        found = dict(re.findall(r"^rig-preview (\S+) (.*)$", (self.run.dir / result["log"]).read_text(errors="replace"), re.M))
+        fields = {name: found.get(name, "").split() for name in ("command", "first", "inside")}
+        times = {name: int(fields[name][0]) / 1e6 if fields[name] else None for name in fields}
+        result.update(rep_seconds=result["seconds"], preview_command_seconds=times["command"],
+                      preview_first_seconds=times["first"], preview_inside_seconds=times["inside"],
+                      preview_url=(fields["command"][1:] or [None])[0])
+        result["ok"] = (result["exit_code"] == 0 and None not in times.values()
+                        and fields["first"][1:] == fields["inside"][1:] == ["200"])
+        if result["ok"]:
+            result["seconds"] = times["command"] + times["first"]
+        return {**context, **result}
+
     def hook_outcome(self, wt, log):
         lines = [line for line in (self.run.dir / log).read_text(errors="replace").splitlines()
                  if line.startswith("tourikos: ")]
@@ -853,6 +880,8 @@ def prerequisites(args, items):
             missing.append("81-worktrees for the hook strategy and the edit-check task")
     if any(item["task"] == "edit-check" for item in items) and not os.access(EDIT_HOOK, os.X_OK):
         missing.append("86-checks for the edit-check task")
+    if any(item["task"] == "preview" for item in items) and not (os.access(WORLD, os.X_OK) and os.access(PREVIEW, os.X_OK)):
+        missing.append("80-worlds and 87-previews for the preview task")
     if any(item["task"] == "browser" for item in items):
         if not os.access(CHROME, os.X_OK):
             missing.append("Google Chrome for the browser task (rig/setup.sh, or 91-browser on a box)")

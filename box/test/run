@@ -2,10 +2,16 @@
 set -euo pipefail
 
 TEST_DIR=$(dirname "$(readlink -f "$0")")
-VM=$TEST_DIR/vm
 CHECKOUT=$(dirname "$(dirname "$TEST_DIR")")
+if [[ ${BOX_TEST_DRIVER:-vm} == kvm ]]; then
+  VM=$TEST_DIR/kvm
+  LOCK=${XDG_STATE_HOME:-$HOME/.local/state}/tourikos/${BOX_TEST_KVM:-tourikos-kvm}/lock
+else
+  VM=$TEST_DIR/vm
+  LOCK=${XDG_RUNTIME_DIR:-/tmp}/${BOX_TEST_VM:-tourikos-box}.lock
+fi
 
-[[ /proc/self/fd/9 -ef ${XDG_RUNTIME_DIR:-/tmp}/${BOX_TEST_VM:-tourikos-box}.lock ]] || exec "$VM" lock "$0" "$@"
+[[ /proc/self/fd/9 -ef $LOCK ]] || exec "$VM" lock "$0" "$@"
 
 LOGS=$CHECKOUT/.plans/scratch/box-test/$(date -u +%Y%m%dT%H%M%SZ)-$(IFS=+ && echo "${*:-all}")
 mkdir -p "$LOGS"

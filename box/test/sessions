@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -181,6 +182,21 @@ def step(turn, results):
     Path(results, f"{name}.{turn}.json").write_text(json.dumps(record))
     for key, value in record.items():
         print(f"{key}={value}")
+
+
+def mark(results):
+    cgroup = own_cgroup()
+    record = {"world_id": os.environ.get("TOURIKOS_WORLD_ID", ""), "net": os.readlink("/proc/self/ns/net"),
+              "cgroup": cgroup, "world_cgroup": world_cgroup(cgroup),
+              "toplevel": out(["git", "rev-parse", "--show-toplevel"])}
+    name = out(["git", "branch", "--show-current"]).rsplit("/", 1)[-1]
+    Path(results, f"{name}.json").write_text(json.dumps(record))
+    for key, value in record.items():
+        print(f"{key}={value}")
+
+
+def in_json(text):
+    return json.dumps(text, ensure_ascii=False)[1:-1]
 
 
 def oom_record(results):
@@ -843,6 +859,180 @@ class Exit:
             self.turn(3)
             self.turn(4)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            failure = f"{type(error).__name__}: {error}"
+            self.say(f"stopped: {failure}")
+        try:
+            clean = self.teardown()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            clean = False
+            self.say(f"teardown failed: {error}")
+        if not clean and not failure:
+            failure = "the teardown found leftovers"
+        return self.report(failure)
+
+
+# One T3 thread per name, claude or codex: each plays its stub's calls in its own world, on its own worktree
+class Threads(Exit):
+    kind = None
+    required = ()
+    commands = ()
+
+    def __init__(self, names):
+        super().__init__(0)
+        self.names = names
+        self.sessions = {name: {"name": name, "calls": []} for name in names}
+        self.summary.update(threads=list(names), rows={})
+
+    def preflight(self):
+        active = sh(["systemctl", "--user", "list-units", "--plain", "--no-legend", "--state=active", "tourikos-exit-*"])
+        if active.stdout.strip():
+            raise Refused(f"a tourikos-exit unit is active: {active.stdout.strip()}")
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+                raise Refused(f"port {PORT} is taken")
+        missing = [str(path) for path in self.required if not path.exists()]
+        missing += [command for command in self.commands if not shutil.which(command)]
+        if missing:
+            raise Refused(f"missing: {', '.join(missing)}")
+        self.before = {"settings_sha256": hashlib.sha256(SETTINGS.read_bytes()).hexdigest(), **main_pids()}
+        self.summary["before"] = self.before
+        self.dir.mkdir(parents=True)
+        self.results.mkdir()
+        self.say(f"preflight: ok, run folder {self.dir}")
+
+    def prepare_repo(self):
+        out(["git", "clone", "-q", MIRROR, str(self.repo)])
+        for label, command in (("pnpm-install", ["pnpm", "install", "--frozen-lockfile"]),
+                               ("profile-init", ["tourikos-profile", "init"])):
+            result = sh(command, cwd=self.repo, timeout=900)
+            self.log(label, result)
+            if result.returncode:
+                raise RuntimeError(f"{' '.join(command)} failed")
+        self.head = out(["git", "-C", str(self.repo), "rev-parse", "HEAD"])
+        with open(self.repo / ".git/tourikos/profile.toml", "rb") as file:
+            profile = tomllib.load(file)
+        if "web" not in profile.get("run", {}):
+            raise RuntimeError("the detected profile needs [run.web]")
+        self.summary.update(head=self.head, profile=profile)
+        return profile
+
+    def branch(self, name):
+        return f"{self.kind}-{name}"
+
+    def instance(self, name):
+        return f"{self.kind}{name.capitalize()}"
+
+    def worktree(self, name):
+        return self.t3_home / "worktrees" / self.repo.name / self.branch(name)
+
+    def model(self, name):
+        return MODELS["claudeAgent" if name == "claude" else "codex"]
+
+    def stub(self, name):
+        return [str(CHECKOUT / f"box/stub/{'anthropic' if name == 'claude' else 'openai'}.py")]
+
+    def wrapped(self, label, command):
+        return (f'tourikos_started=$EPOCHREALTIME; {{ {command}\n}}; '
+                f'echo "{label} $? $tourikos_started $EPOCHREALTIME" >> {self.results}/exits-$TOURIKOS_WORLD_ID')
+
+    def exit_lines(self, world_id):
+        return [line.split() for line in (read(self.results / f"exits-{world_id}") or "").splitlines()] if world_id else []
+
+    def start_stubs(self):
+        self.ports = {}
+        for name in self.names:
+            turns = self.dir / f"turns-{name}.json"
+            turns.write_text(json.dumps(self.turns(name)))
+            port_file = self.dir / f"stub-{name}.port"
+            out(["systemd-run", "--user", f"--unit=tourikos-exit-stub-{name}", "--collect", "--quiet",
+                 "-p", f"StandardOutput=file:{port_file}", "python3", "-I", *self.stub(name),
+                 str(self.dir / f"stub-{name}.log"), str(turns)])
+            for _ in range(100):
+                if read(port_file):
+                    break
+                time.sleep(0.1)
+            if not read(port_file):
+                raise RuntimeError(f"the {name} stub didn't print its port within 10 s")
+            self.ports[name] = int(read(port_file).splitlines()[0])
+        self.say(f"stubs: {self.ports}")
+
+    def write_settings(self):
+        settings = json.loads(SETTINGS.read_text())
+        found = {}
+        for instance in settings.get("providerInstances", {}).values():
+            if (instance.get("config", {}).get("binaryPath", "").startswith(WORLD_BIN)
+                    or PER_THREAD in instance.get("environment", [])):
+                found.setdefault(instance.get("driver"), instance)
+        missing = {"claudeAgent", "codex"} - set(found)
+        if missing:
+            raise RuntimeError(f"the box has no instance in a world for {', '.join(sorted(missing))}")
+        instances = {}
+        for name in self.names:
+            claude = name == "claude"
+            instance = json.loads(json.dumps(found["claudeAgent" if claude else "codex"]))
+            instance.setdefault("config", {})["homePath"] = str(self.dir / f"{name}-home")
+            if claude:
+                instance["environment"] = instance.get("environment", []) + self.claude_environment(name)
+            else:
+                instance["config"]["launchArgs"] = (
+                    "-c model_provider=stub -c model_providers.stub.name=stub "
+                    f"-c model_providers.stub.base_url=http://127.0.0.1:{self.ports[name]}/v1 "
+                    "-c model_providers.stub.wire_api=responses")
+            instances[self.instance(name)] = instance
+        for home in ("claude-home", "codex-home"):
+            (self.dir / home).mkdir()
+        (self.t3_home / "userdata").mkdir(parents=True)
+        settings["providerInstances"] = instances
+        (self.t3_home / "userdata/settings.json").write_text(json.dumps(settings, indent=2))
+
+    def start_thread(self, name, prompt):
+        session = self.sessions[name]
+        started = time.monotonic()
+        model = self.model(name)
+        result = self.t3(f"{name}.turn", "thread", "start", "--provider", self.instance(name), "--model", model,
+                         "--worktree", self.head, "--branch", self.branch(name), "--wait", "--json", str(self.repo), prompt)
+        session.update(calls=[result["code"]], turn=round(time.monotonic() - started, 1), model=model,
+                       thread=result["json"].get("threadId"))
+        if session["thread"]:
+            shown = self.t3(f"{name}.show", "thread", "show", "--json", session["thread"])
+            session["worktree"] = shown["json"].get("thread", {}).get("worktreePath")
+
+    def mark_record(self, name):
+        text = read(self.results / f"{self.branch(name)}.json")
+        return json.loads(text) if text else {}
+
+    def all_worlds(self):
+        return [cgroup for cgroup in (self.mark_record(name).get("world_cgroup") for name in self.names) if cgroup]
+
+    def world_processes(self, cgroup):
+        found = {}
+        for procs in Path(f"/sys/fs/cgroup{cgroup}").rglob("cgroup.procs") if cgroup else []:
+            for pid in map(int, (read(procs) or "").split()):
+                found[pid] = start_time(pid)
+        return found
+
+    def end_world(self, world_id):
+        scope = f"tourikos-world-{world_id}.scope"
+        sh(["systemctl", "--user", "stop", scope])
+        for _ in range(300):
+            folder_gone = not Path("/tmp/tourikos-worlds", world_id).exists()
+            if folder_gone and sh(["systemctl", "--user", "is-active", "-q", scope]).returncode:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def conversation(self, name):
+        found = [""]
+        for line in (read(self.dir / f"stub-{name}.log") or "").splitlines():
+            body = json.loads(line).get("body") or {}
+            found.append(json.dumps(body.get("messages") or body.get("input") or [], ensure_ascii=False))
+        return max(found, key=len)
+
+    def run(self):
+        failure = None
+        try:
+            self.flow()
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError, StopIteration) as error:
             failure = f"{type(error).__name__}: {error}"
             self.say(f"stopped: {failure}")
         try:

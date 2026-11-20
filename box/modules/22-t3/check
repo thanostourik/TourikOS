@@ -14,6 +14,30 @@ runtime_port() {
   as_user "$bin/t3" __ssh-helper runtime-port "$runtime_file"
 }
 
+browser_setup_is_done() {
+  local said
+  said=$(as_user "$bin/t3" browser setup 2>&1)
+  [[ $said != *"This needs root"* ]] || { printf '%s\n' "$said"; return 1; }
+}
+
+profile_loaded() {
+  [[ $(stat -c '%a %U' /etc/apparmor.d/t3-chrome-headless-shell) == '644 root' ]] &&
+    grep -x 't3-chrome-headless-shell (unconfined)' /sys/kernel/security/apparmor/profiles
+}
+
+userns_capabilities_at() {
+  as_user mkdir -p "$(dirname "$1")"
+  as_user cp /usr/bin/unshare "$1"
+  as_user "$1" --user --map-current-user --net --keep-caps -- ip link set lo up
+}
+
+refused() {
+  if "$@" >/dev/null 2>&1; then
+    echo "it succeeded"
+    return 1
+  fi
+}
+
 port=
 for _ in {1..30}; do
   if answer=$(runtime_port 2>/dev/null) && [[ $answer =~ ^[0-9]+\ ([0-9]+)$ ]]; then
@@ -37,5 +61,11 @@ if [[ -n $port ]]; then
 else
   _fail "the server answers" "runtime-port found no port"
 fi
+assert "t3 browser setup finds nothing left to do" browser_setup_is_done
+assert "AppArmor has the profile t3-chrome-headless-shell loaded, from the file T3 wrote" profile_loaded
+tmp=$(user_tmpdir)
+assert "a program at the path of T3's Chrome can use a user namespace's capabilities" \
+  userns_capabilities_at "$tmp/t3/tools/chrome-headless-shell/linux64/1.2.3/chrome-headless-shell"
+assert "the same program at another path can't" refused userns_capabilities_at "$tmp/t3/tools/chrome/linux64/1.2.3/chrome-headless-shell"
 
 finish

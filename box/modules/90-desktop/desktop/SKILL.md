@@ -107,3 +107,19 @@ playwright-cli snapshot
 ```
 
 If the app exits with a sandbox error, add `--no-sandbox`: your world is the sandbox.
+
+## Let the human watch
+
+`tourikos-screen` prints a URL that shows this display live in the human's browser, on their laptop
+or phone. Their clicks and keys arrive in your apps.
+
+```bash
+tourikos-screen
+```
+
+- The output is `tourikos-preview`'s: the URL on the first line, then `qr:` and `local:` lines, or a
+  `note:`. Hand them over as the `human-preview` skill says.
+- The same call again prints the same URL. The stream is the job `screen`: it ends with your world,
+  or with `tourikos-job stop screen`.
+- The human shares your pointer and your keyboard focus. After they clicked, activate your window
+  again before you type.

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAGE='/vnc.html?autoconnect=1&resize=scale&reconnect=1'
+USAGE="usage: tourikos-screen            a URL that shows this world's display live, and takes mouse and keyboard input
+       tourikos-screen android    a URL that shows only the Android emulator's screen; a click or a touch is a tap"
+
+DISPLAY_STREAM='
+x11vnc -display "$DISPLAY" "${@:3}" &
+websockify --web /usr/share/novnc --unix-target "$1" "127.0.0.1:$2" &
+wait -n
+'
+ANDROID_STREAM='
+scrcpy --no-audio --render-driver=software --max-size="$3" --window-height="$3" --window-title=tourikos-screen \
+  --window-borderless --window-x=0 --window-y=0 --always-on-top --no-mouse-hover &
+window=$(timeout 30 xdotool search --sync --onlyvisible --name "^tourikos-screen$" | head -n 1)
+x11vnc -display "$DISPLAY" -id "$window" "${@:4}" &
+websockify --web /usr/share/novnc --unix-target "$1" "127.0.0.1:$2" &
+wait -n
+'
+
+fail() {
+  echo "tourikos-screen: $*" >&2
+  exit 1
+}
+
+case $#:${1:-} in
+  0:) name=screen port=6080 ;;
+  1:android) name=screen-android port=6081 ;;
+  1:--help)
+    echo "$USAGE"
+    exit 0
+    ;;
+  *)
+    echo "$USAGE" >&2
+    exit 2
+    ;;
+esac
+
+geometry=$(xdotool getdisplaygeometry 2>/dev/null) && [[ -d ${TOURIKOS_WORLD_DIR:-} ]] ||
+  fail "there is no display here: run it inside a world"
+socket=$TOURIKOS_WORLD_DIR/$name.sock
+vnc=(-unixsock "$socket" -rfbport 0 -rfbportv6 0 -forever -shared -nopw -always_inject -xd_area 0 -quiet)
+
+if ! tourikos-job list | awk -v name="$name" '$2 == name && $3 == "running" { found = 1 } END { exit !found }'; then
+  rm -f "$socket"
+  if [[ $name == screen ]]; then
+    tourikos-job start --name "$name" -- bash -c "$DISPLAY_STREAM" "$name" "$socket" "$port" "${vnc[@]}" >/dev/null
+  else
+    export ADB=/usr/local/bin/adb
+    [[ $("$ADB" get-state 2>/dev/null) == device ]] ||
+      fail "no emulator is online: start it with the Start block of the android-emulator skill, then run this again"
+    tourikos-job start --name "$name" -- bash -c "$ANDROID_STREAM" "$name" "$socket" "$port" "${geometry#* }" "${vnc[@]}" \
+      >/dev/null
+  fi
+  tourikos-wait --job "$name" file "$socket" >/dev/null
+  tourikos-wait --job "$name" port "$port" >/dev/null
+fi
+exec tourikos-preview "$port" "$PAGE"

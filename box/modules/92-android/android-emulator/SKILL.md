@@ -71,3 +71,20 @@ compare -metric AE -fuzz 1% "$TOURIKOS_EVIDENCE_DIR/before.png" "$TOURIKOS_EVIDE
 - `compare` prints how many pixels changed, draws them red in `diff.png`, and exits 1 when the
   images differ.
 - `gh pr create --attach <file>` uploads a screenshot or a video to the PR.
+
+## Let the human watch
+
+Once the emulator is up, `tourikos-screen android` prints a URL that shows only its screen, live,
+at the phone's proportions. The human opens it on their laptop or phone. A click or a touch there
+is a tap, a drag is a swipe, and keys type.
+
+```bash
+tourikos-screen android
+```
+
+- The output is `tourikos-preview`'s: the URL on the first line, then `qr:` and `local:` lines, or a
+  `note:`. Hand them over as the `human-preview` skill says.
+- The same call again prints the same URL. The stream is the job `screen-android`: it ends with
+  the emulator or your world, or with `tourikos-job stop screen-android`.
+- It mirrors the emulator in a window named `tourikos-screen`, at the top left corner of your
+  display `:0`, always on top. Your `adb` commands work as before.

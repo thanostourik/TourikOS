@@ -1,0 +1,4 @@
+{
+  "claudeNoWorld": {"driver": "claudeAgent", "displayName": "Claude (no world)"},
+  "codexNoWorld": {"driver": "codex", "displayName": "Codex (no world)"}
+}

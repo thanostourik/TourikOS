@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+MODULE=tailnet
+source "$(dirname "$(readlink -f "$0")")/../lib.sh"
+
+state=$TOURIKOS_HOME/.cache/tourikos-tailnet
+namespace=tourikos-tailnet
+veth=tourikos-tn
+box_end=198.18.77.1
+units=(tourikos-tailnet-headscale.service tourikos-tailnet-device.service tourikos-tailnet-page.service)
+
+usage() {
+  cat >&2 <<USAGE
+usage: sudo box/test/tailnet up <Headscale version, or the path of its binary>
+       sudo box/test/tailnet device <curl arguments>
+       sudo box/test/tailnet outsider <URL>
+       sudo box/test/tailnet down
+up       stands in for a tailnet: a Headscale control server, this box logged in to it as box.tailnet.test
+         through 24-tailscale's apply, a second tailnet member as the device, and a network namespace outside
+         the tailnet as the outsider
+device   runs curl as the device
+outsider tries the URL's port on the box's addresses from outside the tailnet; exit 0 when none connects
+down     logs the box out and removes all of it
+USAGE
+  exit 2
+}
+
+start_unit() {
+  local unit=tourikos-tailnet-$1.service
+  shift
+  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" "$@"
+}
+
+answers() {
+  for _ in {1..100}; do
+    if "$@" >/dev/null 2>&1; then return 0; fi
+    sleep 0.1
+  done
+  "$@" >/dev/null
+}
+
+backend_state() {
+  tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["BackendState"])'
+}
+
+control_url() {
+  tailscale debug prefs | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["ControlURL"])'
+}
+
+logged_in_by_up() {
+  [[ $(control_url) == "http://127.0.0.1:$1" && $(backend_state) != NeedsLogin ]]
+}
+
+saved() {
+  [[ -r $state/ports ]] || die "the stand-in isn't up: run sudo box/test/tailnet up <Headscale version>"
+  read -r control socks page <"$state/ports"
+}
+
+headscale_binary() {
+  if [[ -x $1 ]]; then
+    echo "$1"
+    return 0
+  fi
+  as_user curl -fsSL -o "$state/headscale" \
+    "https://github.com/juanfont/headscale/releases/download/v$1/headscale_${1}_linux_$(dpkg --print-architecture)"
+  chmod +x "$state/headscale"
+  echo "$state/headscale"
+}
+
+start_headscale() {
+  local binary=$1 metrics grpc
+  read -r control metrics grpc socks page < <(python3 -I -c '
+import socket
+sockets = [socket.socket() for _ in range(5)]
+for one in sockets:
+    one.bind(("127.0.0.1", 0))
+print(*(one.getsockname()[1] for one in sockets))')
+  echo "$control $socks $page" | as_user tee "$state/ports" >/dev/null
+  as_user tee "$state/headscale.yaml" >/dev/null <<CONFIG
+server_url: http://127.0.0.1:$control
+listen_addr: 127.0.0.1:$control
+metrics_listen_addr: 127.0.0.1:$metrics
+grpc_listen_addr: 127.0.0.1:$grpc
+noise:
+  private_key_path: $state/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+derp:
+  server:
+    enabled: false
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  auto_update_enabled: false
+disable_check_updates: true
+database:
+  type: sqlite
+  sqlite:
+    path: $state/headscale.sqlite
+policy:
+  mode: file
+  path: ""
+dns:
+  magic_dns: true
+  base_domain: tailnet.test
+  override_local_dns: false
+  nameservers:
+    global: []
+unix_socket: $state/headscale.sock
+unix_socket_permission: "0700"
+logtail:
+  enabled: false
+CONFIG
+  start_unit headscale "$binary" serve -c "$state/headscale.yaml"
+  answers curl -fsS "http://127.0.0.1:$control/health"
+  as_user "$binary" -c "$state/headscale.yaml" users create check >/dev/null
+  as_user "$binary" -c "$state/headscale.yaml" preauthkeys create --user 1 --reusable -o json |
+    python3 -I -c 'import json, sys; print(json.load(sys.stdin)["key"])' |
+    as_user env -C "$state" bash -c 'umask 077 && cat >key'
+}
+
+start_device() {
+  local socket=$state/device/tailscaled.sock
+  as_user mkdir "$state/device"
+  start_unit device tailscaled --tun=userspace-networking --socket="$socket" --statedir="$state/device" \
+    --socks5-server="127.0.0.1:$socks"
+  answers as_user tailscale --socket="$socket" status --json
+  as_user tailscale --socket="$socket" up --login-server="http://127.0.0.1:$control" --auth-key="file:$state/key" \
+    --hostname=device --timeout=60s
+}
+
+start_outsider() {
+  ip netns add "$namespace"
+  ip link add "$veth" type veth peer name eth0 netns "$namespace"
+  ip addr add "$box_end/30" dev "$veth"
+  ip link set "$veth" up
+  ip -n "$namespace" addr add 198.18.77.2/30 dev eth0
+  ip -n "$namespace" link set eth0 up
+  ip -n "$namespace" link set lo up
+  ip -n "$namespace" route add default via "$box_end"
+  as_user mkdir "$state/page"
+  echo tourikos-tailnet | as_user tee "$state/page/index.html" >/dev/null
+  start_unit page --working-directory="$state/page" python3 -m http.server "$page" --bind "$box_end"
+}
+
+up() {
+  local binary
+  [[ ! -e $state ]] || die "the stand-in is up already, or a run left $state: run sudo box/test/tailnet down"
+  [[ $(backend_state) == NeedsLogin ]] ||
+    die "the box is logged in to $(control_url), and a box joins one tailnet at a time"
+  trap down EXIT
+  as_user mkdir -p -m 700 "$state"
+  binary=$(headscale_binary "$1")
+  start_headscale "$binary"
+  TOURIKOS_TAILSCALE_AUTHKEY=$(<"$state/key") TOURIKOS_TAILSCALE_LOGIN_SERVER=http://127.0.0.1:$control \
+    TOURIKOS_TAILSCALE_HOSTNAME=box "$BOX_DIR/modules/24-tailscale/apply"
+  start_device
+  start_outsider
+  trap - EXIT
+}
+
+device() {
+  saved
+  as_user curl --socks5-hostname "127.0.0.1:$socks" "$@"
+}
+
+outsider() {
+  local url=$1 authority address code failed=no
+  saved
+  authority=${url#*://}
+  authority=${authority%%/*}
+  if answers ip netns exec "$namespace" curl -fsS -m 5 "http://$box_end:$page/"; then
+    echo "reaches the box: http://$box_end:$page/ answers"
+  else
+    echo "doesn't reach the box: http://$box_end:$page/ gives no answer"
+    failed=yes
+  fi
+  for address in "$box_end" "$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')" "$(tailscale ip -4)"; do
+    code=0
+    ip netns exec "$namespace" curl -sS -m 5 -o /dev/null --resolve "$authority:$address" "$url" 2>/dev/null || code=$?
+    if [[ $code -eq 7 || $code -eq 28 ]]; then
+      echo "no connection to $address:${authority##*:}: curl exits $code"
+    else
+      echo "CONNECTED to $address:${authority##*:}: curl exits $code"
+      failed=yes
+    fi
+  done
+  [[ $failed == no ]]
+}
+
+down() {
+  local control socks page
+  if [[ -r $state/ports ]]; then
+    read -r control socks page <"$state/ports"
+    if logged_in_by_up "$control"; then tailscale logout || true; fi
+  fi
+  user_systemctl stop "${units[@]}" 2>/dev/null || true
+  ip link del "$veth" 2>/dev/null || true
+  ip netns del "$namespace" 2>/dev/null || true
+  rm -rf "$state"
+}
+
+case ${1:-} in
+  up)
+    [[ $# -eq 2 ]] || usage
+    up "$2"
+    ;;
+  device)
+    [[ $# -ge 2 ]] || usage
+    shift
+    device "$@"
+    ;;
+  outsider)
+    [[ $# -eq 2 ]] || usage
+    outsider "$2"
+    ;;
+  down)
+    [[ $# -eq 1 ]] || usage
+    down
+    ;;
+  *) usage ;;
+esac

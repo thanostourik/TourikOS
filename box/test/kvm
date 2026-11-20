@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TEST_DIR=$(dirname "$(readlink -f "$0")")
+CHECKOUT=$(dirname "$(dirname "$TEST_DIR")")
+VM_NAME=${BOX_TEST_KVM:-tourikos-kvm}
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/tourikos/$VM_NAME
+LOCK=$STATE/lock
+IMAGE=resolute-server-cloudimg-amd64.img
+IMAGE_URL=https://cloud-images.ubuntu.com/resolute/current
+SYSTEM=$STATE/system.qcow2
+DATA=$STATE/data.qcow2
+KEY=$STATE/id_ed25519
+SSH_CONFIG=$STATE/ssh_config
+
+usage() {
+  cat >&2 <<USAGE
+Usage: box/test/kvm <command>
+  create           create the VM, provision it to stock Ubuntu, and save the snapshot stock
+  reset [name]     restore a snapshot (default stock) and boot it; /vagrant is this checkout
+  boot             boot the VM as it is; /vagrant is this checkout
+  run <command>    run a command in the VM over ssh, without a terminal
+  ssh-config       print the ssh config that reaches the VM
+  save <name>      halt the VM and save or replace snapshot <name>
+  halt             shut the VM down
+  status           show the VM's state and snapshots
+  destroy          delete the VM, its disks, and its snapshots
+  lock <command>   run a host command while holding the VM lock
+
+BOX_TEST_KVM selects the VM (default tourikos-kvm). Its disks, ssh key, and lock live in
+$STATE, so every checkout reaches the same VM.
+The VM is QEMU/KVM, so the Android emulator boots in it. Its data disk is /dev/vdb.
+It runs as the user service $VM_NAME and keeps host CPUs 12-15 busy until it's halted.
+USAGE
+  exit 2
+}
+
+die() {
+  echo "box/test/kvm: $*" >&2
+  exit 1
+}
+
+timed() {
+  local label=$1 start=$SECONDS
+  shift
+  "$@"
+  echo "== $label: $((SECONDS - start)) s"
+}
+
+# A child of a lock holder inherits fd 9, and flock on that same open file succeeds at once.
+take_lock() {
+  mkdir -p "$STATE"
+  if [[ /proc/self/fd/9 -ef $LOCK ]]; then
+    flock 9
+    return
+  fi
+  exec 9<>"$LOCK"
+  if ! flock -n 9; then
+    echo "box/test/kvm: waiting for the VM lock, held by: $(cat "$LOCK.holder" 2>/dev/null)" >&2
+    if ! flock -w 3600 9; then
+      echo "box/test/kvm: the VM lock is still held after 60 minutes" >&2
+      exit 1
+    fi
+  fi
+  echo "pid $$, $*, checkout $CHECKOUT, since $(date -u +%FT%TZ)" >"$LOCK.holder"
+}
+
+require_vm() {
+  [[ -e $SYSTEM ]] || die "no VM named $VM_NAME: run create first"
+}
+
+running() {
+  [[ $(systemctl --user is-active "$VM_NAME.service") != inactive ]]
+}
+
+# -F keeps ssh from reading /etc/ssh/ssh_config: its SendEnv LANG LC_* breaks checks in a guest without the host's locale.
+guest() {
+  ssh -F "$SSH_CONFIG" -T "$VM_NAME" "$@"
+}
+
+fetch_image() {
+  local sum
+  sum=$(curl -fsS "$IMAGE_URL/SHA256SUMS" | grep " \*$IMAGE\$")
+  if ! (cd "$STATE" && sha256sum --status -c <<<"$sum" 2>/dev/null); then
+    curl -fsSL -o "$STATE/$IMAGE" "$IMAGE_URL/$IMAGE"
+    (cd "$STATE" && sha256sum -c <<<"$sum")
+  fi
+}
+
+write_ssh_config() {
+  local port
+  port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  ssh-keygen -q -t ed25519 -N '' -C "$VM_NAME" -f "$KEY"
+  cat >"$SSH_CONFIG" <<CONFIG
+Host $VM_NAME
+  HostName 127.0.0.1
+  Port $port
+  User vagrant
+  IdentityFile $KEY
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ConnectTimeout 10
+  ServerAliveInterval 30
+  ServerAliveCountMax 4
+  LogLevel ERROR
+CONFIG
+}
+
+write_seed() {
+  mkdir -p "$STATE/seed"
+  cat >"$STATE/seed/meta-data" <<META
+instance-id: $VM_NAME
+local-hostname: $VM_NAME
+META
+  cat >"$STATE/seed/user-data" <<USER
+#cloud-config
+users:
+  - name: vagrant
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - $(cat "$KEY.pub")
+USER
+  genisoimage -quiet -output "$STATE/seed.iso" -volid cidata -joliet -rock "$STATE/seed/user-data" "$STATE/seed/meta-data"
+}
+
+# KVM kills the guest when a VirtualBox thread runs on a CPU between two runs of a QEMU thread ("kvm_intel: vmread
+# failed" in the host's dmesg). So CPUs 12-15 never look idle: cpu-pm=on spins the guest's idle CPUs, and a nice 19
+# loop runs on each, started first so that a VirtualBox thread already there moves away. The loops end with the service.
+start() {
+  local port
+  port=$(sed -n 's/^  Port //p' "$SSH_CONFIG")
+  systemd-run --user --quiet --collect --expand-environment=no --unit="$VM_NAME" bash -c '
+    for cpu in 12 13 14 15; do
+      taskset -c "$cpu" nice -n 19 bash -c "while :; do :; done" &
+    done
+    sleep 2
+    exec taskset -c 12-15 "$@"' qemu \
+    qemu-system-x86_64 -name "$VM_NAME" -enable-kvm -machine q35 -cpu host -smp 4 -m 10240 -overcommit cpu-pm=on \
+    -display none -monitor none -serial "file:$STATE/console.log" \
+    -drive "file=$SYSTEM,format=qcow2,if=virtio" -drive "file=$DATA,format=qcow2,if=virtio" \
+    -cdrom "$STATE/seed.iso" \
+    -netdev "user,id=net,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net \
+    -virtfs "local,path=$CHECKOUT,mount_tag=vagrant,security_model=none"
+}
+
+wait_for_ssh() {
+  local deadline=$((SECONDS + 300))
+  until guest true 2>/dev/null; do
+    running || die "QEMU exited during the boot: see journalctl --user -u $VM_NAME and $STATE/console.log"
+    [[ $SECONDS -lt $deadline ]] || die "no ssh after 300 s: see journalctl --user -u $VM_NAME and $STATE/console.log"
+    sleep 2
+  done
+}
+
+boot() {
+  running || start
+  wait_for_ssh
+  guest 'mountpoint -q /vagrant || { sudo mkdir -p /vagrant && sudo mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 vagrant /vagrant; }'
+}
+
+stop() {
+  running || return 0
+  systemctl --user stop "$VM_NAME.service"
+}
+
+halt() {
+  local deadline=$((SECONDS + 120))
+  running || return 0
+  # ssh ends with an error when the guest goes down under it.
+  guest 'sudo poweroff' || true
+  while running && [[ $SECONDS -lt $deadline ]]; do
+    sleep 1
+  done
+  stop
+}
+
+has_snapshot() {
+  qemu-img snapshot -U -l "$1" | awk -v name="$2" 'NR > 2 && $2 == name { found = 1 } END { exit !found }'
+}
+
+save() {
+  local name=$1 disk
+  timed "halt" halt
+  for disk in "$SYSTEM" "$DATA"; do
+    if has_snapshot "$disk" "$name"; then
+      qemu-img snapshot -d "$name" "$disk"
+    fi
+    qemu-img snapshot -c "$name" "$disk"
+  done
+}
+
+reset() {
+  local name=$1 disk
+  has_snapshot "$SYSTEM" "$name" || die "no snapshot named $name"
+  stop
+  for disk in "$SYSTEM" "$DATA"; do
+    qemu-img snapshot -a "$name" "$disk"
+  done
+  boot
+}
+
+create() {
+  [[ ! -e $SYSTEM ]] || die "a VM named $VM_NAME exists already. Use reset, or destroy it."
+  timed "image" fetch_image
+  qemu-img create -q -f qcow2 -b "$STATE/$IMAGE" -F qcow2 "$SYSTEM" 40G
+  qemu-img create -q -f qcow2 "$DATA" 20G
+  write_ssh_config
+  write_seed
+  timed "boot" boot
+  timed "cloud-init" guest 'cloud-init status --wait >/dev/null'
+  timed "provision" guest 'sudo bash /vagrant/box/test/provision.sh'
+  timed "save stock" save stock
+}
+
+status() {
+  if running; then
+    echo "$VM_NAME: running as $VM_NAME.service, ssh on 127.0.0.1 port $(sed -n 's/^  Port //p' "$SSH_CONFIG")"
+  else
+    echo "$VM_NAME: not running"
+  fi
+  qemu-img snapshot -U -l "$SYSTEM"
+}
+
+case ${1:-} in
+  create)
+    take_lock create
+    create
+    ;;
+  reset)
+    require_vm
+    take_lock reset "${2:-stock}"
+    timed "reset to ${2:-stock}" reset "${2:-stock}"
+    ;;
+  save)
+    [[ $# -eq 2 ]] || usage
+    require_vm
+    take_lock save "$2"
+    timed "save $2" save "$2"
+    ;;
+  boot)
+    require_vm
+    take_lock boot
+    timed "boot" boot
+    ;;
+  run)
+    [[ $# -ge 2 ]] || usage
+    require_vm
+    shift
+    take_lock run "$*"
+    guest "$*"
+    ;;
+  ssh-config)
+    require_vm
+    cat "$SSH_CONFIG"
+    ;;
+  halt)
+    require_vm
+    take_lock halt
+    timed "halt" halt
+    ;;
+  status)
+    require_vm
+    status
+    ;;
+  destroy)
+    require_vm
+    take_lock destroy
+    stop
+    find "$STATE" -mindepth 1 ! -name 'lock*' ! -name "$IMAGE" -delete
+    ;;
+  lock)
+    [[ $# -ge 2 ]] || usage
+    shift
+    take_lock lock "$*"
+    exec "$@"
+    ;;
+  *) usage ;;
+esac
