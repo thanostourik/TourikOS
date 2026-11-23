@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+COMMAND=/usr/local/bin/tourikos-secret
+GATE=/usr/local/bin/tourikos-gate
+OUTSIDE=$BOX_DIR/test/outside
+PUBLIC=/etc/tourikos/gate/secrets.d
+VALUES=/var/lib/tourikos-gate/secrets
+SKILL_FOLDERS=(/etc/claude-code/.claude/skills/secrets /etc/codex/skills/secrets)
+NAME=secrets-check
+TTY_NAME=secrets-check-tty
+CUSTOM=tks_check_custom_0001
+LONG_CUSTOM=tks_check_long_placeholder_0123456789012345678901234567890123456789
+bin=$TOURIKOS_HOME/.local/bin
+tmp=$(user_tmpdir)
+private=$(mktemp -d)
+VALUE="check $(openssl rand -hex 8)/+1"
+NEW_VALUE="check $(openssl rand -hex 8) again"
+TTY_VALUE="typed $(openssl rand -hex 8)"
+printf '%s\n' "$VALUE" >"$private/value"
+printf '%s\n' "$NEW_VALUE" >"$private/new-value"
+started=$(date +%s)
+
+allowed=()
+cleanup() {
+  local name rule
+  for name in "$NAME" "$TTY_NAME" "$NAME-copy"; do
+    rm -f "$PUBLIC/$name.json" "$VALUES/$name"
+  done
+  for rule in "${allowed[@]}"; do
+    "$GATE" forget "$rule" >/dev/null 2>&1 || true
+  done
+  "$GATE" reload >/dev/null 2>&1 || true
+  "$OUTSIDE" down >/dev/null 2>&1 || true
+  rm -rf "$private"
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+allow() {
+  "$GATE" allow "$1" >/dev/null
+  allowed+=("$1")
+}
+
+fails() {
+  ! "$@"
+}
+
+exits_with_one_line() {
+  local wanted=$1 output status=0
+  shift
+  output=$("$@" 2>&1 </dev/null) || status=$?
+  [[ $status -eq $wanted && -n $output && $(wc -l <<<"$output") -eq 1 ]] ||
+    { echo "$* exited $status, wanted $wanted with one line:"; printf '%s\n' "$output"; return 1; }
+}
+
+command_installed() {
+  cmp "$MODULE_DIR/tourikos-secret" "$COMMAND" && [[ $(stat -c '%a %U' "$COMMAND") == '755 root' ]] ||
+    { stat -c '%a %U %n' "$COMMAND"; return 1; }
+}
+
+skill_installed() {
+  local folder wrong name description
+  for folder in "${SKILL_FOLDERS[@]}"; do
+    prints_nothing diff -r "$MODULE_DIR/secrets" "$folder" || return 1
+    wrong=$(find "$folder" \( -type f ! -perm 644 \) -o \( -type d ! -perm 755 \) -o ! -user root -o ! -group root)
+    [[ -z $wrong ]] || { echo "not root-owned with mode 644 or 755: $wrong"; return 1; }
+  done
+  name=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" name)
+  description=$(_skill_field "${SKILL_FOLDERS[0]}/SKILL.md" description)
+  [[ $name == secrets && -n $description && $(printf %s "$description" | wc -c) -le 300 ]] ||
+    { echo "name: $name, description: $description"; return 1; }
+}
+
+usage_errors() {
+  local set=("$COMMAND" set)
+  exits_with_one_line 2 "$COMMAND" && exits_with_one_line 2 "$COMMAND" add "$NAME" &&
+    exits_with_one_line 2 "${set[@]}" && exits_with_one_line 2 "${set[@]}" Bad --host open.test &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" && exits_with_one_line 2 "${set[@]}" "$NAME-new" --host &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" --host 198.51.100.1 &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" --host open.test:8443 &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" --host 'tcp open.test:22' &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" --host open.test --placeholder short &&
+    exits_with_one_line 2 "${set[@]}" "$NAME-new" --host open.test --value x &&
+    exits_with_one_line 2 "$COMMAND" list extra && exits_with_one_line 2 "$COMMAND" rm &&
+    exits_with_one_line 2 "$COMMAND" rm "$NAME" "$NAME-new" && exits_with_one_line 2 "$COMMAND" rm Bad
+}
+
+refusals_without_root() {
+  exits_with_one_line 1 as_user "$COMMAND" set "$NAME-new" --host open.test &&
+    exits_with_one_line 1 as_user "$COMMAND" rm "$NAME-new"
+}
+
+without_the_gate() {
+  local output status=0
+  output=$(unshare -m bash -c 'mount -t tmpfs tmpfs /usr/local/lib/tourikos/gate && exec "$1" list' _ "$COMMAND" 2>&1) ||
+    status=$?
+  [[ $status -eq 1 && $output == *'apply the module 25-gate'* ]] || { echo "exit $status: $output"; return 1; }
+}
+
+gate_pid() {
+  systemctl show -p MainPID --value tourikos-gate.service
+}
+
+placeholder_shape() {
+  [[ $placeholder =~ ^tks_${NAME}_[0-9a-f]{16}$ ]] || { echo "stdout: $placeholder"; return 1; }
+}
+
+both_parts() {
+  local hosts=$1 public
+  public="{\"placeholder\": \"$placeholder\", \"hosts\": $hosts}"
+  [[ $(stat -c '%a %U %G' "$VALUES/$NAME") == '600 tourikos-gate tourikos-gate' &&
+    $(stat -c '%a %U %G' "$PUBLIC/$NAME.json") == '644 root root' &&
+    $(cat "$PUBLIC/$NAME.json") == "$public" ]] || {
+    stat -c '%a %U %G %n' "$VALUES/$NAME" "$PUBLIC/$NAME.json"
+    cat "$PUBLIC/$NAME.json"
+    return 1
+  }
+  prints_nothing find "$VALUES" "$PUBLIC" -name '*.staged'
+}
+
+prints_placeholder() {
+  local output
+  output=$("$@" 2>/dev/null) || return
+  [[ $output == "$placeholder" ]] || { echo "stdout: $output"; return 1; }
+}
+
+holds_exactly() {
+  cmp <(printf '%s' "$2") "$1"
+}
+
+no_value_in_arguments() {
+  [[ $(grep -c 'execve(' "$private/trace") -ge 3 ]] || { echo "the trace holds too few execve calls:"; cat "$private/trace"; return 1; }
+  grep -q '"sudo", "-n", "-k", "true"' "$private/trace" || { echo "the trace shows no sudo probe"; return 1; }
+  fails grep -F -- "$VALUE" "$private/trace"
+}
+
+no_value_in_logs() {
+  local found
+  found=$(journalctl --since "@$started" -o cat 2>/dev/null | grep -cF -- "$VALUE" || true)
+  [[ $found -eq 0 ]] || { echo "the journal holds the value $found times"; return 1; }
+  prints_nothing grep -rlsaF -D skip -- "$VALUE" /var/log /run/log
+}
+
+no_value_readable_by_box_user() {
+  local found
+  found=$(as_user grep -rlsF -D skip -f - /etc /var /tmp /run /usr/local "$TOURIKOS_HOME/.cache" \
+    "$TOURIKOS_HOME/.config" "$TOURIKOS_HOME/.local/state" <<<"$VALUE" || true)
+  [[ -z $found ]] || { echo "the box user reads the value in: $found"; return 1; }
+}
+
+listed() {
+  local output
+  output=$("$@" "$COMMAND" list) || return
+  grep -qxF "$NAME $placeholder secret.test" <<<"$output" && fails grep -qF -- "$VALUE" <<<"$output" ||
+    { printf '%s\n' "$output"; return 1; }
+}
+
+arrives() {
+  local wanted=$1 output
+  shift
+  output=$(in_world -C "$tmp" curl -sS -m 10 "$@" 2>&1) || { printf '%s\n' "$output"; return 1; }
+  [[ $output == *"$wanted"* ]] || { printf '%s\n' "$output"; echo "(wanted $wanted)"; return 1; }
+}
+
+same_gate() {
+  local now
+  now=$(gate_pid)
+  [[ $now == "$1" ]] || { echo "the gate was $1 and is $now"; return 1; }
+}
+
+typed_on_a_terminal() {
+  local output
+  output=$({ sleep 1; printf '%s\n' "$TTY_VALUE"; sleep 2; } |
+    timeout 20 script -qec "$COMMAND set $TTY_NAME --host open.test --placeholder $CUSTOM" /dev/null 2>&1 | tr -d '\r')
+  printf '%s\n' "$output"
+  [[ $output == *"value of $TTY_NAME (not shown): "* && $output == *"$CUSTOM"* && $output != *"$TTY_VALUE"* ]] &&
+    holds_exactly "$VALUES/$TTY_NAME" "$TTY_VALUE"
+}
+
+short_value_refused() {
+  local output status=0
+  echo 1234567 >"$private/short"
+  output=$("$COMMAND" set "$NAME-copy" --host open.test <"$private/short" 2>&1) || status=$?
+  printf '%s\n' "$output"
+  [[ $status -eq 1 && $(wc -l <<<"$output") -eq 1 && $output == *"fewer than 8 characters"* ]] &&
+    fails test -e "$VALUES/$NAME-copy" -o -e "$PUBLIC/$NAME-copy.json"
+}
+
+sudo_warning() {
+  grep -q 'has passwordless sudo' "$1"
+}
+
+without_vagrant_sudo() {
+  local empty status=0
+  empty=$(mktemp)
+  chmod 440 "$empty"
+  unshare -m bash -c '
+    for file in /etc/sudoers.d/vagrant /etc/sudoers.d/99_vagrant; do
+      if [[ -e $file ]]; then mount --bind "$1" "$file"; fi
+    done
+    if runuser -u "$2" -- sudo -n -k true 2>/dev/null; then echo "sudo -n still works"; exit 1; fi
+    "$3" set "$4" <"$5" >/dev/null' _ "$empty" "$TOURIKOS_USER" "$COMMAND" "$NAME" "$private/value" \
+    2>"$private/no-sudo.err" || status=$?
+  rm -f "$empty"
+  cat "$private/no-sudo.err"
+  [[ $status -eq 0 ]] && fails sudo_warning "$private/no-sudo.err"
+}
+
+set_with_failed_reload() {
+  local output status=0
+  printf '#!/bin/sh\nexit 1\n' >"$private/systemctl"
+  chmod 755 "$private/systemctl"
+  output=$(unshare -m bash -c 'mount --bind "$4" /usr/bin/systemctl && exec "$1" set "$2" <"$3"' \
+    _ "$COMMAND" "$NAME" "$private/value" "$private/systemctl" 2>"$private/reload.err") || status=$?
+  cat "$private/reload.err"
+  [[ $status -eq 1 && $output == "$placeholder" && $(wc -l <"$private/reload.err") -eq 1 ]] &&
+    grep -q "^tourikos-secret: $NAME is stored, but the gate did not take it" "$private/reload.err" ||
+    { echo "exit $status, stdout: $output"; return 1; }
+}
+
+rm_with_failed_reload() {
+  local output status=0
+  "$COMMAND" set "$NAME-copy" --host also-open.test <"$private/value" >/dev/null 2>&1 || return 1
+  output=$(unshare -m bash -c 'mount --bind "$3" /usr/bin/systemctl && exec "$1" rm "$2"' \
+    _ "$COMMAND" "$NAME-copy" "$private/systemctl" 2>&1) || status=$?
+  printf '%s\n' "$output"
+  [[ $status -eq 1 && $output == "tourikos-secret: $NAME-copy is removed, but the gate did not take it. "* &&
+    $(wc -l <<<"$output") -eq 1 ]] && fails test -e "$VALUES/$NAME-copy" -o -e "$PUBLIC/$NAME-copy.json"
+}
+
+set_without_table_unit() {
+  local output status=0
+  output=$(unshare -m bash -c 'mount -t tmpfs tmpfs /etc/systemd/system && exec "$1" set "$2" <"$3"' \
+    _ "$COMMAND" "$NAME" "$private/value" 2>"$private/unit.err") || status=$?
+  cat "$private/unit.err"
+  [[ $status -eq 0 && $output == "$placeholder" ]] && fails grep -q Traceback "$private/unit.err" ||
+    { echo "exit $status, stdout: $output"; return 1; }
+}
+
+warns_for_host_off_the_list() {
+  grep -qF 'also-open.test is not on the allowlist' "$private/hosts.err" &&
+    grep -qF 'sudo tourikos-gate allow also-open.test' "$private/hosts.err" &&
+    fails grep -qF 'secret.test is not' "$private/hosts.err" || { cat "$private/hosts.err"; return 1; }
+}
+
+warns_only_for() {
+  local wanted=$1 host=$2 output
+  allow "$3"
+  output=$("$COMMAND" set "$NAME" --host "$host" <"$private/new-value" 2>&1 >/dev/null) || return
+  if [[ $wanted == warn ]]; then
+    grep -qF "$host is not on the allowlist" <<<"$output" || { echo "no warning: $output"; return 1; }
+  else
+    [[ $output != *"not on the allowlist"* ]] || { echo "$output"; return 1; }
+  fi
+}
+
+value_holding_a_placeholder() {
+  local status=0
+  "$COMMAND" set "$NAME" --host secret.test <"$private/new-value" >/dev/null 2>&1 || return
+  printf 'wrapped %s wrapped' "$placeholder" | "$COMMAND" set "$NAME-copy" --host secret.test \
+    --placeholder "$LONG_CUSTOM" >/dev/null 2>&1 || return
+  arrives "\"x-both\": \"$NEW_VALUE wrapped $placeholder wrapped\"" \
+    -H "X-Both: $placeholder $LONG_CUSTOM" https://secret.test/echo || status=1
+  "$COMMAND" rm "$NAME-copy" >/dev/null 2>&1 || status=1
+  return $status
+}
+
+no_longer_listed() {
+  local output
+  output=$(as_user "$COMMAND" list) || return
+  fails grep -q "^$NAME " <<<"$output" || { printf '%s\n' "$output"; return 1; }
+}
+
+assert "tourikos-secret has the module's bytes, mode 755, root's" command_installed
+assert "both skill folders equal the module's secrets skill, and its description is at most 300 bytes" skill_installed
+if [[ -x $bin/claude && -x $bin/codex && -x $bin/t3 ]]; then
+  assert "the secrets skill reaches Claude Code's and Codex's prompts under T3" skill_in_t3_prompts secrets
+else
+  skip "the secrets skill reaches Claude Code's and Codex's prompts under T3" "needs 21-harnesses and 22-t3"
+fi
+assert "usage errors exit 2 with one line" usage_errors
+assert "set and rm without root exit 1 with one line" refusals_without_root
+assert "with the gate's library missing, list exits 1 and names 25-gate" without_the_gate
+
+"$OUTSIDE" up >/dev/null
+allow secret.test
+allow open.test
+gate_before=$(gate_pid)
+
+placeholder=$(strace -f -qq -s 65536 -e trace=execve -o "$private/trace" \
+  "$COMMAND" set "$NAME" --host secret.test <"$private/value" 2>"$private/set.err") || true
+assert "set prints one line, the placeholder tks_${NAME}_<16 hex digits>" placeholder_shape
+assert "set writes the value file (600, tourikos-gate's) and the public file (644, root's, the placeholder and the host)" \
+  both_parts '["secret.test"]'
+assert "the value file holds the value without the line break it came with" holds_exactly "$VALUES/$NAME" "$VALUE"
+assert "no process that set started has the value in its arguments (strace -f)" no_value_in_arguments
+assert "the journal, gate.log, and auth.log don't hold the value" no_value_in_logs
+assert "no file the box user can read holds the value" no_value_readable_by_box_user
+assert "list as the box user shows the name, placeholder, and host, and no value" listed as_user
+assert "list in a world shows the same" listed in_world -C "$tmp"
+assert "the placeholder sent from a world arrives at secret.test as the value" \
+  arrives "\"authorization\": \"Bearer $VALUE\"" -H "Authorization: Bearer $placeholder" https://secret.test/echo
+assert "the placeholder sent from a world arrives at open.test unchanged" \
+  arrives "\"authorization\": \"Bearer $placeholder\"" -H "Authorization: Bearer $placeholder" https://open.test/echo
+assert "the gate took the new secret without a restart" same_gate "$gate_before"
+if as_user sudo -n -k true 2>/dev/null; then
+  assert "set warns that the box user has passwordless sudo" sudo_warning "$private/set.err"
+else
+  assert "set gives no sudo warning: the box user has no passwordless sudo" fails sudo_warning "$private/set.err"
+fi
+if [[ -e /etc/sudoers.d/vagrant || -e /etc/sudoers.d/99_vagrant ]]; then
+  assert "with Vagrant's two sudoers files covered, sudo -n fails and set gives no sudo warning" without_vagrant_sudo
+else
+  skip "with Vagrant's two sudoers files covered, set gives no sudo warning" "no Vagrant sudoers files"
+fi
+
+assert "set whose reload of the gate fails prints the placeholder, then one line that the gate did not take it, and exits 1" \
+  set_with_failed_reload
+assert "rm whose reload of the gate fails removes both parts, prints one line that the gate did not take it, and exits 1" \
+  rm_with_failed_reload
+assert "set with the table's unit file missing ends without a traceback" set_without_table_unit
+assert "set again with a new value prints the same placeholder" prints_placeholder "$COMMAND" set "$NAME" <"$private/new-value"
+assert "the gate then swaps in the new value" \
+  arrives "\"authorization\": \"Bearer $NEW_VALUE\"" -H "Authorization: Bearer $placeholder" https://secret.test/echo
+"$COMMAND" set "$NAME" --host secret.test --host also-open.test <"$private/new-value" >/dev/null 2>"$private/hosts.err" || true
+assert "set with --host replaces the hosts and keeps the placeholder" both_parts '["secret.test", "also-open.test"]'
+assert "set warns for a host off the allowlist and names the allow command, and not for a host on it" \
+  warns_for_host_off_the_list
+assert "set does not warn for a host whose allow rule is on another port" \
+  warns_only_for none port-rule.test port-rule.test:8443
+assert "set does not warn for a wildcard host when the allowlist holds a name under it" \
+  warns_only_for none '*.under.test' api.under.test
+assert "set warns for a wildcard host when the allowlist holds only the bare name" \
+  warns_only_for warn '*.bare.test' bare.test
+assert "set refuses a placeholder another secret has, with exit 1" \
+  exits_with_one_line 1 "$COMMAND" set "$NAME-copy" --host open.test --placeholder "$placeholder"
+assert "set refuses a value of 7 characters with exit 1 and one line, and stores nothing" short_value_refused
+assert "a value typed on a terminal is stored under the given placeholder and never shown" typed_on_a_terminal
+assert "rm removes the second secret" "$COMMAND" rm "$TTY_NAME"
+
+assert "a value that holds another secret's placeholder arrives as it is, and not swapped again" \
+  value_holding_a_placeholder
+assert "rm exits 0" "$COMMAND" rm "$NAME"
+assert "rm removes both parts" fails test -e "$VALUES/$NAME" -o -e "$PUBLIC/$NAME.json"
+assert "list no longer shows the secret" no_longer_listed
+assert_match "the gate no longer decrypts secret.test" '^pass secret\.test:443 ' as_user "$GATE" check secret.test
+assert "the placeholder now arrives at secret.test unchanged" \
+  arrives "\"authorization\": \"Bearer $placeholder\"" -H "Authorization: Bearer $placeholder" https://secret.test/echo
+assert "rm of a missing name exits 1 with one line" exits_with_one_line 1 "$COMMAND" rm "$NAME"
+
+finish

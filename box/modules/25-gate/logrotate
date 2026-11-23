@@ -1,0 +1,10 @@
+/var/log/tourikos-gate/gate.log {
+  su tourikos-gate tourikos-gate
+  weekly
+  rotate 4
+  compress
+  delaycompress
+  missingok
+  notifempty
+  copytruncate
+}

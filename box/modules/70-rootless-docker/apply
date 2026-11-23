@@ -15,6 +15,9 @@ ensure_subids() {
   start=$(awk -F: 'BEGIN { end = 100000 } $2 + $3 > end { end = $2 + $3 } END { print end }' "$file")
   usermod "$flag" "$start-$((start + 65535))" "$TOURIKOS_USER"
   changed "$file ($TOURIKOS_USER)"
+  if [[ $file == /etc/subuid && -e /etc/systemd/system/tourikos-gate-table.service ]]; then
+    systemctl reload tourikos-gate-table.service
+  fi
 }
 
 ensure_packages docker.io docker-compose-v2 docker-buildx rootlesskit uidmap slirp4netns dbus-user-session

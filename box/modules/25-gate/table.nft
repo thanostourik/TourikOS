@@ -1,0 +1,55 @@
+table inet tourikos_gate
+delete table inet tourikos_gate
+table inet tourikos_gate {
+  set gated_uids {
+    type uid
+    flags interval
+    auto-merge
+    elements = { @UIDS@ }
+  }
+
+  set listen_ports {
+    type inet_service
+    @LISTEN@
+  }
+
+  chain nat_output {
+    type nat hook output priority dstnat; policy accept;
+    meta skuid @gated_uids jump gated_nat
+  }
+
+  chain gated_nat {
+    meta l4proto { tcp, udp } th dport 53 redirect to :15053
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    meta l4proto tcp redirect to :15001
+    meta l4proto udp redirect to :1
+  }
+
+  chain filter_output {
+    type filter hook output priority filter; policy accept;
+    meta skuid @gated_uids jump gated_filter
+  }
+
+  chain gated_filter {
+    meta l4proto { tcp, udp } th dport { 15001, 15053 } ct status dnat accept
+    tcp dport { 15001, 15053 } reject with tcp reset
+    udp dport 15053 reject
+    tcp dport 53 reject with tcp reset
+    udp dport 53 reject
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    ct direction reply tcp sport @listen_ports accept
+    reject with icmpx admin-prohibited
+  }
+
+  chain filter_input {
+    type filter hook input priority filter - 1; policy accept;
+    iif "lo" ct direction reply ct status dnat ct reply proto-src { 1, 15001, 15053 } jump redirected_answer
+  }
+
+  chain redirected_answer {
+    ip saddr set 127.0.0.1
+    ip6 saddr set ::1
+  }
+}

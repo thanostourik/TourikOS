@@ -35,6 +35,19 @@ EDIT_TIMES = (("edit_named_seconds", "Error named s"), ("edit_hook_seconds", "Ho
               ("edit_pass_seconds", "Checks' pass s"), ("edit_syntax_seconds", "Syntax error named s"))
 PREVIEW_TIMES = (("preview_command_seconds", "`tourikos-preview` ms"), ("preview_first_seconds", "First page through the URL ms"),
                  ("preview_inside_seconds", "The same page inside the world ms"))
+GATE_ROWS = (("A new connection, direct ms", "gate_direct_seconds", 1000),
+             ("A new connection, passed through ms", "gate_passed_seconds", 1000),
+             ("A new connection, decrypted ms", "gate_decrypted_seconds", 1000),
+             ("Download, direct MiB/s", "gate_direct_rate", 1 / MB),
+             ("Download, passed through MiB/s", "gate_passed_rate", 1 / MB),
+             ("Download, decrypted MiB/s", "gate_decrypted_rate", 1 / MB),
+             ("The gate's idle memory MB", "gate_memory", 1 / MB),
+             ("Install, table loaded s", "gate_install_seconds", 1),
+             ("Install, table unloaded s", "gate_install_unloaded_seconds", 1),
+             ("Clone, table loaded s", "gate_clone_seconds", 1),
+             ("Clone, table unloaded s", "gate_clone_unloaded_seconds", 1))
+GATE_PAIRS = (("install", "gate_install_seconds", "gate_install_unloaded_seconds"),
+              ("clone", "gate_clone_seconds", "gate_clone_unloaded_seconds"))
 TASK_ORDER = (*BASELINE_TASKS, "worktree")
 
 
@@ -259,6 +272,20 @@ def preview(rows):
                   for repo in REPO_ORDER for of_repo in [[row for row in found if row["repo"] == repo]] if of_repo])
 
 
+def scaled(found, scale):
+    return found and {name: value * scale for name, value in found.items()}
+
+
+def gate_rows(runs_rows):
+    return [[title, *[span_text(scaled(edit_times(rows, field), scale)) for rows in runs_rows]] for title, field, scale in GATE_ROWS]
+
+
+def gate(rows):
+    found = [row for row in rows if row["task"] == "gate"]
+    verdicts = ", ".join(dict.fromkeys(str(row.get("gate_clone_verdict")) for row in found if row.get("ok")))
+    return table(["Number", "Median (min to max)"], gate_rows([found])) + f"\n\nThe gate's verdict for `github.com`: {verdicts or 'no rep passed'}."
+
+
 def noisy_list(found):
     noisy = [(key, cell) for key, cell in sorted(found.items(), key=lambda item: str(item[0]))
              if cell.get("noisy")]
@@ -320,6 +347,11 @@ def report(rows, env):
            "A dev server in a new world: the time `tourikos-preview <port>` takes, the first page fetched through the URL "
            "from outside the world, and the same page fetched inside the world.",
            preview(rows)] if any(row["task"] == "preview" for row in rows) else []),
+        *(["## 9. Gate",
+           "Against the stand-in for the outside: a request on a new connection and a 512 MiB download, by root, whom the "
+           "gate doesn't catch (direct), and by the box user to a passed-through host and to a decrypted one. Then a real "
+           "install and a real clone with the gate's table loaded and unloaded.",
+           gate(rows)] if any(row["task"] == "gate" for row in rows) else []),
     ]) + "\n"
 
 
@@ -585,6 +617,11 @@ def choose_filesystem(runs, judged=None):
     return (passing[0] if passing else "ext4"), winners
 
 
+def round_down(value):
+    power = 10 ** math.floor(math.log10(value))
+    return next(step * power for step in (5, 2, 1, 0.5) if step * power < value)
+
+
 def round_up(value):
     power = 10 ** math.floor(math.log10(value))
     return next(step * power for step in (1, 2, 5, 10) if step * power > value)
@@ -784,7 +821,7 @@ def verdict_box(stock_runs, box_runs, fs):
                 tuned[(claim["repo"], claim["task"], claim["strategy"], claim["measure"])].append(name)
     keys = sorted({(key[0], key[2], key[3]) for run in stock_runs + box_runs for key in run["cells"]
                    if key[1] == fs and key[4] == "stock" and key[3] in (None, "plain")
-                   and key[2] not in ("edit-check", "preview")}
+                   and key[2] not in ("edit-check", "preview", "gate")}
                   | {key[:3] for key in tuned},
                   key=lambda key: (TASK_ORDER.index(key[1]), REPO_ORDER.index(key[0])))
     rows, problems = [], []
@@ -937,6 +974,35 @@ def verdict_preview(runs, fs):
         "\n".join(targets or ["- no target: `site` has no run where every rep passed."])]) + "\n"
 
 
+def verdict_gate(runs, fs):
+    fs = only_filesystem(runs, fs)
+    found = [cell["rows"] if passed(cell) else [] for cell in (run["cells"].get(("site", fs, "gate", None, "stock")) for run in runs)]
+    lines = ["- no target: `site` has no run where every rep passed."]
+    if all(found):
+        median = lambda field, pick: pick(edit_times(each, field)["median"] for each in found)
+        added = lambda field: max(edit_times(each, field)["median"] - edit_times(each, "gate_direct_seconds")["median"]
+                                  for each in found) * 1000
+        lines = [f"- {title} target < {round_up(value):g} ms added: the larger run's median over the direct one's, "
+                 f"{value:.2f} ms, rounded up." if value > 0 else
+                 f"- {title}: no added time, so no target. In no run is the median over the direct one's."
+                 for title, value in (("Passed-through connection", added("gate_passed_seconds")),
+                                      ("Decrypted connection", added("gate_decrypted_seconds")))]
+        lines += [f"- {title} target > {round_down(value):g} MiB/s: the smaller run's median, {value:.0f} MiB/s, rounded down."
+                  for title, value in (("Download through a passed-through connection", median("gate_passed_rate", min) / MB),
+                                       ("Download through a decrypted connection", median("gate_decrypted_rate", min) / MB))]
+        memory = median("gate_memory", max) / MB
+        lines.append(f"- The gate's idle memory target < {round_up(memory):g} MB: the larger run's median, {memory:.0f} MB, rounded up.")
+        for name, loaded, unloaded in GATE_PAIRS:
+            slower = all(beats(edit_times(each, unloaded), edit_times(each, loaded)) for each in found)
+            lines.append(f"- A real {name} with the gate's table loaded: "
+                         + ("slower: in every run each unloaded rep is faster than each loaded one."
+                            if slower else "within the spread of the same with the table unloaded."))
+    n = range(1, len(runs) + 1)
+    return "\n\n".join([f"# Verdict: the gate on {fs}", runs_text(runs),
+                         table(["Number, median (min to max)", *[f"Run {i}" for i in n]], gate_rows(found)),
+                         "\n".join(lines)]) + "\n"
+
+
 def verdict_main(argv):
     parser = argparse.ArgumentParser(prog="report.py verdict", description="Apply the speed-tuning plan's rules to two or "
                                      "three runs. A run is a folder, or folders joined by commas: a later folder's cells "
@@ -963,6 +1029,9 @@ def verdict_main(argv):
     preview_mode = modes.add_parser("preview", help="Phase 5: the time tourikos-preview takes, and the first page through its URL")
     preview_mode.add_argument("runs", nargs="+")
     preview_mode.add_argument("--fs")
+    gate_mode = modes.add_parser("gate", help="Phase 6: what the gate adds to a connection, a download, an install, and a clone")
+    gate_mode.add_argument("runs", nargs="+")
+    gate_mode.add_argument("--fs")
     args = parser.parse_args(argv)
     if args.mode == "filesystem":
         print(verdict_filesystem([load_run(spec) for spec in args.runs]), end="")
@@ -976,6 +1045,8 @@ def verdict_main(argv):
         print(verdict_edit_check([load_run(spec) for spec in args.runs], args.fs), end="")
     elif args.mode == "preview":
         print(verdict_preview([load_run(spec) for spec in args.runs], args.fs), end="")
+    elif args.mode == "gate":
+        print(verdict_gate([load_run(spec) for spec in args.runs], args.fs), end="")
     else:
         print(verdict_box([load_run(spec) for spec in args.stock], [load_run(spec) for spec in args.box], args.fs), end="")
 

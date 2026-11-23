@@ -1,0 +1,23 @@
+[Unit]
+Description=TourikOS egress gate
+Before=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify-reload
+User=tourikos-gate
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tourikos/gate/gate.py serve
+Restart=always
+RestartSec=1s
+RuntimeDirectory=tourikos-gate
+RuntimeDirectoryMode=0700
+LogsDirectory=tourikos-gate
+LimitNOFILE=65536
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

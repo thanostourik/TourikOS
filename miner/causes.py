@@ -62,6 +62,7 @@ QUICK = {
     "mv",
     "ln",
 }
+GATE_REFUSAL = re.compile(r"(?m)^(?:remote: )?tourikos-gate: [^\n]*so the request was not sent")
 TOOL_MESSAGE = re.compile(
     r"^(?:/\S*/)?(?:bash|sh|cd|cat|sed|head|tail|ls|grep|egrep|rg|ugrep|wc|nl|find|awk|jq|sort|cut|tr|stat|mkdir|rm|cp|mv"
     r"|ln|touch|chmod|xargs|tee|realpath|readlink|date|git|fatal|error)(?:: line \d+)?: .*$",
@@ -86,6 +87,7 @@ RULES = [
         "harness",
         r"<tool_use_error>|Rejected\(|blocked by policy|failed to parse function arguments|Blocked: |is not running|No task found|isolated in the worktree|was deleted; shell cwd|exceeds maximum allowed tokens|has no active turn",
     ),
+    ("refused by the gate", "environment", GATE_REFUSAL.pattern),
     (
         "authentication required",
         "environment",
@@ -290,6 +292,10 @@ SUBCAUSES = {
         ("git folder", "none", matching(r"\.git/[^\s']*'?:? Read-only file system")),
         ("package cache", "none", lambda call: bool(PACKAGE_CACHE.search(call.error))),
         ("temp folder", "none", matching(r"/tmp/[^\s']*'?:? ?\(?Read-only file system|/tmp/\S*: Read-only")),
+    ],
+    "refused by the gate": [
+        ("host not on the allowlist", "none", matching(r"is not on this box's allowlist")),
+        ("a credential that isn't the box's", "none", matching(r"takes only the box's own credentials")),
     ],
     "waiting for input": [
         ("ssh host key", "step 2", matching(r"Host key verification failed|ssh.askpass")),

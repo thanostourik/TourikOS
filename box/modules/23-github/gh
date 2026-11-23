@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
-token_dir=${XDG_CONFIG_HOME:-$HOME/.config}/tourikos/github-tokens
-
-use_token_file() {
-  local token=
-  [[ -f $1 && -r $1 ]] || return 1
-  IFS= read -r token <"$1" || [[ -n $token ]]
-  [[ -n $token ]] || return 1
-  export GH_TOKEN=$token
+use_secret() {
+  local secret=/etc/tourikos/gate/secrets.d/github-$1.json
+  [[ -f $secret && -r $secret ]] || return 1
+  [[ $(<"$secret") =~ \"placeholder\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._~-]{8,})\" ]] || return 1
+  export GH_TOKEN=${BASH_REMATCH[1]}
 }
 
 use_owner() {
   local owner=${1,,}
   [[ $owner =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
-  use_token_file "$token_dir/$owner"
+  use_secret "$owner"
 }
 
 use_repo_spec() {
@@ -62,7 +59,7 @@ choose_token() {
   for arg in "${args[@]}"; do
     use_argument "$arg" && return 0
   done
-  use_remotes || use_token_file "$token_dir/default"
+  use_remotes || use_secret default
 }
 
 if [[ -z ${GH_TOKEN:-}${GITHUB_TOKEN:-} ]]; then

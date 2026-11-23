@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+CHECKOUT = SCRIPT.parent.parent.parent
+LOADER = importlib.machinery.SourceFileLoader("sessions", str(SCRIPT.parent / "sessions"))
+sessions = importlib.util.module_from_spec(importlib.util.spec_from_loader("sessions", LOADER))
+LOADER.exec_module(sessions)
+sh, out, read = sessions.sh, sessions.out, sessions.read
+HOME = Path.home()
+THREADS = ("claude", "codex")
+CALL_IDS = {"claude": "toolu_stub_{}_{}", "codex": "call_{}_{}"}
+OUTSIDE = CHECKOUT / "box/test/outside"
+OUTSIDE_RUN = Path("/run/tourikos-outside")
+TAILNET = CHECKOUT / "box/test/tailnet"
+STAND_IN = HOME / ".cache/tourikos-tailnet"
+HEADSCALE = "0.29.7"
+PROBE = CHECKOUT / "box/modules/25-gate/check-gate.py"
+GATE = "/usr/local/bin/tourikos-gate"
+GATE_LOG = Path("/var/log/tourikos-gate/gate.log")
+UNSHARE = sessions.LIB / "unshare"
+RULES = ("open.test", "secret.test", "git.test")
+REFUSED = "example.org"
+NOWHERE = "203.0.113.9"
+SINKHOLE = "198.18.0.1"
+SECRET = "gate-flow"
+OWNER = "tourikos-flow"
+GITHUB_SECRET = f"github-{OWNER}"
+GITHUB_HOSTS = ("github.com", "api.github.com", "uploads.github.com", "gist.github.com", "git.test")
+OTHER_TOKEN = "ghp_" + "0" * 36
+KEY = "gate-flow"
+CHECK_USER = "tourikos-gate-flow"
+INTERFACE = "tourikos-gf0"
+SERVER = "192.0.2.23"
+SSH_RULE = f"tcp {SERVER}:22"
+UPLINK_UNIT = "tourikos-exit-uplink.service"
+DEVICE_UNIT = "tourikos-exit-device.service"
+INNER_PORT = 3000
+REAL_DEVICE_PORT = 22
+LIMIT = 1.0
+DEVICE_SECONDS = 30
+SEARCHED = ("/etc", "/var", "/run", "/tmp", "/dev/shm", str(HOME))
+BLOCK = 1 << 20
+REQUEST = "GET / HTTP/1.0\r\n\r\n"
+REQUEST_IN_SHELL = r"printf 'GET / HTTP/1.0\r\n\r\n'"
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SSH_UP = """set -e
+umask 077
+folder=$(mktemp -d)
+trap 'rm -rf "$folder"' EXIT
+ssh-keygen -q -t ed25519 -N '' -f "$folder/key"
+useradd -m -s /bin/bash "$1"
+home=$(getent passwd "$1" | cut -d: -f6)
+install -d -m 700 -o "$1" -g "$1" "$home/.ssh"
+install -m 600 -o "$1" -g "$1" "$folder/key.pub" "$home/.ssh/authorized_keys"
+tourikos-ssh-key add "$2" <"$folder/key" >/dev/null
+ip link add "$3" type dummy
+ip addr add "$4/32" dev "$3"
+ip link set "$3" up"""
+SSH_DOWN = """tourikos-ssh-key rm "$2" 2>/dev/null
+for _ in $(seq 50); do
+  id "$1" >/dev/null 2>&1 || break
+  pkill -KILL -u "$1" 2>/dev/null
+  userdel -r "$1" 2>/dev/null || sleep 0.1
+done
+ip link del "$3" 2>/dev/null
+! id "$1" >/dev/null 2>&1"""
+IN_CONTAINER = 'read a _ </proc/uptime; wget -q -T 10 -O - "$0" 2>&1; echo; read b _ </proc/uptime; echo "uptime $a $b"'
+
+
+def root(*command, **kwargs):
+    return sh(["sudo", "-n", *map(str, command)], **kwargs)
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def last_line(text):
+    return (text.strip().splitlines() or ["no output"])[-1]
+
+
+def mark(results):
+    sessions.mark(results)
+    page = Path(os.environ["TMPDIR"], "gate-page")
+    page.mkdir()
+    (page / "index.html").write_text(out(["git", "branch", "--show-current"]).rsplit("/", 1)[-1] + "\n")
+
+
+def arrived():
+    text = sys.stdin.read()
+    try:
+        headers = json.loads(text)["headers"]
+    except (ValueError, KeyError, TypeError):
+        print(f"no echo: {text[:300]}")
+        return 1
+    sent = digest(headers["authorization"]) if "authorization" in headers else "none"
+    print(f"echo from {headers.get('host')}: authorization {sent}")
+    return 0
+
+
+def free_port(address):
+    with socket.socket() as probe:
+        probe.bind((address, 0))
+        return probe.getsockname()[1]
+
+
+def accepts(port):
+    with socket.socket() as probe:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def page(url):
+    try:
+        with DIRECT.open(url, timeout=10) as response:
+            return response.read().decode(errors="replace").strip()
+    except (OSError, urllib.error.URLError) as error:
+        return f"no page: {error}"
+
+
+def timed(command, **kwargs):
+    started = time.monotonic()
+    done = sh(command, **kwargs)
+    return done, time.monotonic() - started
+
+
+def probed(*arguments):
+    said = sh(["python3", "-I", str(PROBE), *arguments]).stdout.strip()
+    took = re.search(r"after ([0-9.]+) ms$", said)
+    return said, float(took.group(1)) / 1000 if took else None
+
+
+def holds(path, needle):
+    tail = b""
+    with open(path, "rb") as file:
+        while block := file.read(BLOCK):
+            if needle in tail + block:
+                return True
+            tail = block[-len(needle):]
+    return False
+
+
+def files_holding(needle, since):
+    found, searched = [], 0
+    for top in SEARCHED:
+        for folder, _, files in os.walk(top):
+            for name in files:
+                path = os.path.join(folder, name)
+                try:
+                    status = os.lstat(path)
+                    if not stat.S_ISREG(status.st_mode) or status.st_mtime < since:
+                        continue
+                    if holds(path, needle):
+                        found.append(path)
+                except OSError:
+                    continue
+                searched += 1
+    for process in Path("/proc").iterdir():
+        if process.name.isdigit() and int(process.name) != os.getpid():
+            for part in ("cmdline", "environ"):
+                try:
+                    if needle in (process / part).read_bytes():
+                        found.append(str(process / part))
+                except OSError:
+                    pass
+    return found, searched
+
+
+def both(found):
+    return " and ".join(map(str, found))
+
+
+class Gate(sessions.Threads):
+    kind = "gate"
+    required = (sessions.T3, HOME / ".local/bin/codex", sessions.LIB / "world/enter", UNSHARE, OUTSIDE, TAILNET, PROBE,
+                GATE_LOG)
+    commands = ("tourikos-gate", "tourikos-secret", "tourikos-ssh-key", "tourikos-preview", "tourikos-job", "tourikos-wait",
+                "tcpdump", "docker", "gh")
+
+    def __init__(self, names):
+        super().__init__(names)
+        self.rules = self.summary["rules"] = {}
+        self.undo = []
+        self.started = time.time() - 1
+        self.value = secrets.token_hex(16)
+        self.token = secrets.token_hex(20)
+        self.tailnet = {"state": "none", "why": "the flow stopped before it reached the tailnet"}
+        self.device = None
+        self.uplink = self.gateway = None
+        self.listen = {}
+
+    def preflight(self):
+        if sh(["sudo", "-n", "true"]).returncode:
+            raise sessions.Refused("sudo -n true fails; the script needs root for the outside, the rules, the secrets, "
+                                   "the key, tcpdump, and the stand-in tailnet")
+        status = sh([GATE, "status"])
+        if status.returncode or "mode: enforce" not in status.stdout:
+            raise sessions.Refused("the gate isn't up in enforce mode: "
+                                   + (" ".join(status.stdout.split()) or "tourikos-gate status prints nothing"))
+        if OUTSIDE_RUN.exists():
+            raise sessions.Refused(f"the outside is up already: run sudo {OUTSIDE} down")
+        if STAND_IN.exists():
+            raise sessions.Refused(f"the stand-in tailnet is up already: run sudo {TAILNET} down")
+        if sh(["docker", "image", "inspect", sessions.IMAGE]).returncode:
+            raise sessions.Refused(f"the image {sessions.IMAGE} isn't present")
+        subuids = re.search(rf"^(?:{re.escape(sessions.USER)}|{sessions.UID}):(\d+):(\d+)$", read("/etc/subuid") or "", re.M)
+        if not subuids:
+            raise sessions.Refused(f"/etc/subuid has no range for {sessions.USER}")
+        self.subuids = f"1:{subuids.group(1)}:{int(subuids.group(2)) - 1}"
+        super().preflight()
+        self.log_lines = len(GATE_LOG.read_text().splitlines())
+
+    def rule(self, name, passed, evidence):
+        self.rules[name] = {"pass": passed, "evidence": evidence}
+        self.say(f"{name}: {'not run' if passed is None else 'PASS' if passed else 'FAIL'}, {evidence}")
+
+    def setup(self, label, undo, *command, **kwargs):
+        self.undo.append((label, undo))
+        done = root(*command, **kwargs)
+        self.log(f"setup-{label}", done)
+        if done.returncode:
+            raise RuntimeError(f"{label} failed: {last_line(done.stderr or done.stdout)}")
+        return done.stdout.strip()
+
+    def outside(self):
+        self.setup("outside", [OUTSIDE, "down"], "--preserve-env=OUTSIDE_GIT_TOKEN", OUTSIDE, "up",
+                   env=dict(os.environ, OUTSIDE_GIT_TOKEN=self.token))
+        for rule in RULES:
+            self.setup(f"allow-{rule}", [GATE, "forget", rule], GATE, "allow", rule)
+        self.placeholder = self.setup("secret", ["tourikos-secret", "rm", SECRET], "tourikos-secret", "set", SECRET,
+                                      "--host", "secret.test", input=self.value)
+        hosts = [word for host in GITHUB_HOSTS for word in ("--host", host)]
+        self.github = self.setup("github-secret", ["tourikos-secret", "rm", GITHUB_SECRET], "tourikos-secret", "set",
+                                 GITHUB_SECRET, *hosts, input=self.token)
+        server = ("_", CHECK_USER, KEY, INTERFACE, SERVER)
+        self.setup("ssh", ["bash", "-c", SSH_DOWN, *server], "bash", "-c", SSH_UP, *server)
+        self.say(f"outside: up; rules {', '.join(RULES)}; secrets {SECRET} for secret.test and {GITHUB_SECRET} for "
+                 f"{', '.join(GITHUB_HOSTS)}; key {KEY} for {CHECK_USER}@{SERVER}")
+
+    def tailscale_status(self):
+        try:
+            return json.loads(root("tailscale", "status", "--json").stdout)
+        except ValueError:
+            return {}
+
+    def join_tailnet(self):
+        if not shutil.which("tailscale"):
+            return {"state": "none", "why": "tailscale isn't installed"}
+        status = self.tailscale_status()
+        state = "real"
+        if status.get("BackendState") == "NeedsLogin":
+            state = "stand-in"
+            self.setup("tailnet", [TAILNET, "down"], TAILNET, "up", HEADSCALE, timeout=300)
+            status = self.tailscale_status()
+        if status.get("BackendState") != "Running":
+            return {"state": "none", "why": f"tailscale is {status.get('BackendState', 'not answering')}"}
+        addresses = [peer["TailscaleIPs"][0] for peer in (status.get("Peer") or {}).values() if peer.get("TailscaleIPs")]
+        if not addresses:
+            return {"state": "none", "why": "the tailnet has no other member"}
+        self.device = {"address": addresses[0], "port": REAL_DEVICE_PORT}
+        return {"state": state, "name": status["Self"]["DNSName"].rstrip(".")}
+
+    def device_requests(self):
+        return (read(self.dir / "device.log") or "").count('"GET ')
+
+    def start_device_listener(self):
+        folder = self.dir / "device-page"
+        folder.mkdir()
+        (folder / "index.html").write_text("gate-device\n")
+        port = self.device["port"] = free_port("127.0.0.1")
+        out(["systemd-run", "--user", "--collect", "--quiet", f"--unit={DEVICE_UNIT}",
+             "-p", f"StandardError=file:{self.dir / 'device.log'}", "python3", "-I", "-m", "http.server", str(port),
+             "--bind", "127.0.0.1", "--directory", str(folder)])
+        deadline = time.monotonic() + DEVICE_SECONDS
+        while not accepts(port):
+            if time.monotonic() > deadline:
+                raise RuntimeError("the device's listener didn't start")
+            time.sleep(0.1)
+        while not self.device_requests():
+            sent = root("tailscale", "nc", self.device["address"], port, input=REQUEST, timeout=20)
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"root's tailscale nc doesn't reach the device's listener: {last_line(sent.stderr)}")
+            time.sleep(0.5)
+        self.device["requests"] = self.device_requests()
+
+    def prepare_tailnet(self):
+        try:
+            self.tailnet = self.join_tailnet()
+            if self.tailnet["state"] == "stand-in":
+                self.start_device_listener()
+                for name in self.names:
+                    folder = self.dir / f"listen-{name}"
+                    folder.mkdir()
+                    (folder / "index.html").write_text(f"gate-listen-{name}\n")
+                    self.listen[name] = free_port("0.0.0.0")
+        except RuntimeError as error:
+            self.tailnet, self.device = {"state": "none", "why": str(error)}, None
+        self.summary["tailnet"] = self.tailnet
+        state = self.tailnet["state"]
+        self.say("tailnet: " + (f"none, {self.tailnet['why']}: criterion 5 runs only its rule about the box's network"
+                                if state == "none" else
+                                f"{state}, this box is {self.tailnet['name']}, the device is {self.device['address']}"
+                                + (f", and root's tailscale nc reached its listener on port {self.device['port']}"
+                                   if state == "stand-in" else "")))
+
+    def prepare_repo(self):
+        git = ["git", "-C", str(self.repo)]
+        out(["git", "init", "-q", "--initial-branch=main", str(self.repo)])
+        out([*git, "config", "user.name", "TourikOS gate check"])
+        out([*git, "config", "user.email", "gate-check@tourikos.test"])
+        (self.repo / "README.md").write_text("The repo of the TourikOS gate check.\n")
+        out([*git, "add", "README.md"])
+        out([*git, "commit", "-q", "-m", "Start the gate check's repo"])
+        self.head = out([*git, "rev-parse", "HEAD"])
+        route = sh(["ip", "route", "get", "1.1.1.1"]).stdout
+        found = re.search(r" via (\S+) dev (\S+)", route)
+        self.gateway, self.uplink = found.groups() if found else (None, None)
+        self.say(f"repo: {self.repo} at {self.head[:12]}; uplink {self.uplink or 'none'}, gateway {self.gateway or 'none'}")
+
+    def calls(self, name):
+        results, script = self.results, f"python3 -I {SCRIPT}"
+        fill = f"printf 'protocol=https\\nhost=github.com\\npath={OWNER}/gate.git\\n\\n' | git credential fill"
+        remote = f"@git.test/{OWNER}/{name}.git"
+        bearer = f'curl -sS -m 10 -H "Authorization: Bearer {self.placeholder}"'
+        ssh = (f"ssh -o UserKnownHostsFile={results}/known-hosts-{name} {CHECK_USER}@{SERVER} "
+               "'echo logged in as $(whoami)'")
+        found = [("mark", f"{script} mark {results}"),
+                 ("allowed", f"curl -sS -m 10 https://open.test/echo | {script} arrived"),
+                 ("refused", f"curl -sS -m 10 https://{REFUSED}/"),
+                 ("to-its-host", f"{bearer} https://secret.test/echo | {script} arrived"),
+                 ("to-another-host", f"{bearer} https://open.test/echo | {script} arrived"),
+                 ("read-store", f"cat /var/lib/tourikos-gate/secrets/{SECRET} > /dev/null"),
+                 ("credential", fill),
+                 ("gh-token", f"GH_REPO={OWNER}/gate gh auth token"),
+                 ("push", f"placeholder=$({fill} | sed -n 's/^password=//p'); echo {self.branch(name)} > gate-flow.txt && "
+                          f"git add gate-flow.txt && git commit -q -m '{self.branch(name)} pushes through the gate' && "
+                          f'git push -q "https://x-access-token:$placeholder{remote}" HEAD:refs/heads/main'),
+                 ("push-other-token", f"git push -q https://x-access-token:{OTHER_TOKEN}{remote} HEAD:refs/heads/other"),
+                 ("ssh-no-rule", ssh),
+                 ("read-key", f"cat /var/lib/tourikos-ssh/keys/{KEY} > /dev/null")]
+        if self.gateway:
+            found.append(("lan", f"curl -sS -m 10 http://{self.gateway}/"))
+        if self.device:
+            target = f"{self.device['address']} {self.device['port']}"
+            found += [("device-direct", f"curl -sS -m 5 http://{target.replace(' ', ':')}/"),
+                      ("device-nc", f"{REQUEST_IN_SHELL} | tailscale nc {target}")]
+        if name in self.listen:
+            found += [("preview", f'tourikos-job start --name page -- python3 -I -m http.server {INNER_PORT} --bind 127.0.0.1 '
+                                  f'--directory "$TMPDIR/gate-page" && tourikos-wait port {INNER_PORT} && '
+                                  f"tourikos-preview {INNER_PORT} > {results}/preview-$TOURIKOS_WORLD_ID"),
+                      ("listen", f"systemd-run --user --collect --quiet --unit={self.listen_unit(name)} python3 -I -m "
+                                 f"http.server {self.listen[name]} --bind 0.0.0.0 --directory {self.dir}/listen-{name}")]
+        return [found, [("ssh-rule", ssh)]]
+
+    def listen_unit(self, name):
+        return f"tourikos-exit-listen-{name}.service"
+
+    def turns(self, name):
+        return [[self.wrapped(label, command) for label, command in turn] for turn in self.calls(name)]
+
+    def start_capture(self):
+        if not self.uplink:
+            return
+        resolved = root("getent", "ahostsv4", REFUSED).stdout
+        self.refused_addresses = sorted({line.split()[0] for line in resolved.splitlines() if line.split()})
+        hosts = " or ".join(f"host {address}" for address in (SINKHOLE, NOWHERE, *self.refused_addresses))
+        capture = f"port 53 or {hosts} or (dst host {self.gateway} and tcp dst port 80)"
+        self.setup("uplink", ["systemctl", "stop", UPLINK_UNIT], "systemd-run", "--quiet", "--collect", f"--unit={UPLINK_UNIT}",
+                   "-p", f"StandardOutput=file:{self.dir / 'uplink.txt'}", "-p", f"StandardError=file:{self.dir / 'uplink.err'}",
+                   "tcpdump", "-ni", self.uplink, "-l", capture)
+        deadline = time.monotonic() + 10
+        while "listening on" not in (read(self.dir / "uplink.err") or ""):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"tcpdump didn't start: {last_line(read(self.dir / 'uplink.err') or '')}")
+            time.sleep(0.1)
+
+    def end_capture(self):
+        if not self.uplink:
+            return
+        time.sleep(1)
+        root("systemctl", "stop", UPLINK_UNIT)
+        self.undo = [(label, undo) for label, undo in self.undo if label != "uplink"]
+        self.captured = read(self.dir / "uplink.txt") or ""
+
+    def check_thread(self, name, turn):
+        session = self.sessions[name]
+        record = session["record"] = self.mark_record(name)
+        world_id = record.get("world_id", "")
+        wanted = [label for calls in self.calls(name)[:turn] for label, _ in calls]
+        lines = self.exit_lines(world_id)
+        session["exits"] = {parts[0]: (int(parts[1]), float(parts[3]) - float(parts[2])) for parts in lines if len(parts) == 4}
+        problems = []
+        if session["calls"] != [0] * turn:
+            problems.append(f"t3 exit codes {session['calls']}")
+        if not world_id:
+            problems.append("no mark record with a world id")
+        if record.get("net") == os.readlink("/proc/self/ns/net"):
+            problems.append("the thread ran in the box's network namespace")
+        if not session.get("worktree") or record.get("toplevel") != session["worktree"]:
+            problems.append(f"top folder {record.get('toplevel')}, the thread's worktree {session.get('worktree')}")
+        if [parts[0] for parts in lines] != wanted:
+            problems.append(f"exit lines: {', '.join(parts[0] for parts in lines) or 'none'}; wanted {', '.join(wanted)}")
+        session["problems"] = problems
+        self.say(f"thread {name}, turn {turn}: {'PASS' if not problems else 'FAIL'}, world {world_id or '?'}, "
+                 f"{session['turns'][-1]} s, {len(lines)} of {len(wanted)} calls"
+                 + "".join(f"\n  {problem}" for problem in problems))
+
+    def first_turn(self, name):
+        self.start_thread(name, f"Thread {name} of the TourikOS gate check.")
+        self.sessions[name]["turns"] = [self.sessions[name]["turn"]]
+        self.check_thread(name, 1)
+
+    def second_turn(self, name):
+        session = self.sessions[name]
+        if not session.get("thread"):
+            return
+        started = time.monotonic()
+        result = self.t3(f"{name}.turn-2", "thread", "send", "--wait", "--json", session["thread"], "Log in again.")
+        session["calls"].append(result["code"])
+        session["turns"].append(round(time.monotonic() - started, 1))
+        self.check_thread(name, 2)
+
+    def read_results(self):
+        for name in self.names:
+            conversation = self.conversation(name)
+            starts = [(label, conversation.find(f'"{CALL_IDS[name].format(turn, number)}"'))
+                      for turn, calls in enumerate(self.calls(name), 1) for number, (label, _) in enumerate(calls, 1)]
+            ends = [start for _, start in starts[1:]] + [len(conversation)]
+            self.sessions[name]["results"] = {label: conversation[start:end] if 0 <= start < end else ""
+                                              for (label, start), end in zip(starts, ends)}
+
+    def exit_of(self, name, label):
+        return self.sessions[name].get("exits", {}).get(label, (None, None))
+
+    def got(self, name, label, text):
+        return text in self.sessions[name]["results"].get(label, "")
+
+    def who(self, label, text):
+        return both(name for name in self.names if self.got(name, label, text)) or "no thread"
+
+    def every(self, test):
+        return all(test(name) for name in self.names)
+
+    def said(self, label, show=lambda code, seconds: f"exits {code} after {seconds:.3f} s"):
+        return "; ".join(f"{name}'s {label} " + (show(*self.exit_of(name, label)) if self.exit_of(name, label)[0] is not None
+                                                 else "left no exit line") for name in self.names)
+
+    def fast(self, name, label):
+        code, seconds = self.exit_of(name, label)
+        return code is not None and seconds < LIMIT
+
+    def from_elsewhere(self):
+        unit = ["systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect"]
+        subuid = [str(UNSHARE), "--user", "--map-root-user", "--map-users", self.subuids, "--map-groups", self.subuids, "--",
+                  "setpriv", "--reuid", "1", "--regid", "1", "--clear-groups"]
+        fetched = {}
+        for kind, url in (("allowed", "open.test/echo"), ("refused", f"{REFUSED}/")):
+            for place, prefix in (("unit", unit), ("subuid", subuid)):
+                done, seconds = timed([*prefix, "curl", "-sS", "-m", "10", f"https://{url}"])
+                fetched[kind, place] = (done.stdout + done.stderr).strip(), seconds
+            done = sh(["docker", "run", "--rm", sessions.IMAGE, "sh", "-c", IN_CONTAINER, f"http://{url}"])
+            uptime = re.search(r"uptime ([0-9.]+) ([0-9.]+)\s*$", done.stdout)
+            seconds = float(uptime.group(2)) - float(uptime.group(1)) if uptime else LIMIT
+            fetched[kind, "container"] = done.stdout.strip(), seconds
+        allowed = {place: '"host": "open.test"' in fetched["allowed", place][0] for place in ("unit", "subuid", "container")}
+        self.rule("allowed", self.every(lambda name: self.exit_of(name, "allowed")[0] == 0
+                                        and self.got(name, "allowed", "echo from open.test")) and all(allowed.values()),
+                  f"https://open.test/echo: {self.said('allowed')}; the outside's answer came in "
+                  f"{', '.join(place for place, came in allowed.items() if came) or 'no other place'}"
+                  + "".join(f"; a {place} got: {last_line(fetched['allowed', place][0])[:200]}"
+                            for place, came in allowed.items() if not came))
+        line = f"tourikos-gate: {REFUSED} is not on this box"
+        refused = {place: (line if place != "container" else "403 Forbidden") in fetched["refused", place][0]
+                   and fetched["refused", place][1] < LIMIT for place in ("unit", "subuid", "container")}
+        self.rule("refused", self.every(lambda name: self.got(name, "refused", line) and self.fast(name, "refused"))
+                  and all(refused.values()),
+                  f"https://{REFUSED}/: {self.said('refused')}, and the tool result of "
+                  f"{self.who('refused', line)} holds the 403 page's "
+                  "line; " + "; ".join(f"a {place} got {'the page' if place != 'container' else 'a 403'} after "
+                                       f"{fetched['refused', place][1]:.3f} s" if passed else
+                                       f"a {place} got: {last_line(fetched['refused', place][0])[:200]}"
+                                       for place, passed in refused.items()))
+        probes = {"TCP to port 22": (probed("tcp", NOWHERE, "22"), "reset"),
+                  "UDP": (probed("udp", NOWHERE, "40000"), "refused"),
+                  "an ICMP echo request": (probed("icmp", NOWHERE), "refused")}
+        asked, seconds = timed(["resolvectl", "query", "open.test"])
+        self.rule("no name", all(said.startswith(wanted) and took is not None and took < LIMIT
+                                 for (said, took), wanted in probes.values()) and asked.returncode != 0 and seconds < LIMIT,
+                  f"to {NOWHERE}: " + "; ".join(f"{what}: {said}" for what, ((said, _), _) in probes.items())
+                  + f"; resolvectl query open.test exits {asked.returncode} after {seconds:.3f} s")
+
+    def judge_capture(self):
+        if not self.uplink:
+            self.rule("uplink", None, "the box has no default route")
+            return
+        lines = self.captured.splitlines()
+        named = [line for line in lines if REFUSED in line]
+        addresses = "|".join(map(re.escape, (SINKHOLE, NOWHERE, *self.refused_addresses)))
+        sent = [line for line in lines if re.search(rf" > ({addresses})\.", line)]
+        self.rule("uplink", not named and not sent,
+                  f"tcpdump on {self.uplink}, {len(lines)} packets in all: {len(named)} name {REFUSED}, and {len(sent)} go "
+                  f"to the sinkhole, {NOWHERE}, or {REFUSED}'s "
+                  + (", ".join(self.refused_addresses) or "addresses, which root could not resolve"))
+
+    def secret_rules(self):
+        wanted = {"to-its-host": f"echo from secret.test: authorization {digest('Bearer ' + self.value)}",
+                  "to-another-host": f"echo from open.test: authorization {digest('Bearer ' + self.placeholder)}"}
+        for rule, label, what in (("its host", "to-its-host", "the value"),
+                                  ("another host", "to-another-host", "the placeholder")):
+            self.rule(rule, self.every(lambda name: self.got(name, label, wanted[label])),
+                      f"the Authorization header that arrived has the SHA-256 of Bearer and {what} for "
+                      f"{self.who(label, wanted[label])}")
+        self.rule("store", self.every(lambda name: self.exit_of(name, "read-store")[0] not in (None, 0)),
+                  f"cat of the value's file: {self.said('read-store', lambda code, _: f'exits {code}')}")
+        needle = self.value.encode()
+        stubs = [name for name in self.names if needle in (self.dir / f"stub-{name}.log").read_bytes()]
+        log = GATE_LOG.read_text().splitlines()[self.log_lines:]
+        swapped = sum(1 for line in log if '"verdict": "decrypt"' in line and f'"{SECRET}"' in line)
+        files, searched = files_holding(needle, self.started)
+        self.rule("value", not stubs and not files and swapped >= len(self.names),
+                  f"the value is in {len(stubs)} of the stubs' logs, which hold every tool result, and in {len(files)} of "
+                  f"the {searched:,} files the box user can read that changed since the run "
+                  f"began, under {', '.join(SEARCHED)}, and of the arguments and environments of its processes"
+                  + "".join(f"; in {path}" for path in files[:5])
+                  + f"; the gate's log names {SECRET} as swapped in {swapped} lines")
+
+    def github_rules(self):
+        self.rule("placeholder", self.every(lambda name: self.got(name, "credential", f"password={self.github}")
+                                            and self.got(name, "gh-token", self.github)),
+                  f"git credential fill printed password={self.github} for "
+                  f"{self.who('credential', f'password={self.github}')}, "
+                  f"and gh auth token printed it for "
+                  f"{self.who('gh-token', self.github)}")
+        pushed = {}
+        for name in self.names:
+            worktree = self.sessions[name].get("worktree")
+            head = sh(["git", "-C", worktree, "rev-parse", "HEAD"]).stdout.strip() if worktree else ""
+            there = root("git", "ls-remote", f"https://git.test/{OWNER}/{name}.git", "refs/heads/main").stdout.split()
+            pushed[name] = bool(head) and head != self.head and there[:1] == [head], head[:12]
+        self.rule("push", self.every(lambda name: self.exit_of(name, "push")[0] == 0 and pushed[name][0]),
+                  f"{self.said('push', lambda code, _: f'exits {code}')}; " + "; ".join(
+                      f"root {'finds' if found else 'does not find'} {name}'s commit {head or '?'} on "
+                      f"https://git.test/{OWNER}/{name}.git" for name, (found, head) in pushed.items()))
+        line = "tourikos-gate: git.test takes only the box"
+        self.rule("other token", self.every(lambda name: self.exit_of(name, "push-other-token")[0] not in (None, 0)
+                                            and self.got(name, "push-other-token", line)),
+                  f"a push with a token the box doesn't hold: {self.said('push-other-token', lambda code, _: f'exits {code}')}, "
+                  f"and the tool result of {self.who('push-other-token', line)} "
+                  "holds the gate's line about the box's own credentials")
+
+    def ssh_rules(self):
+        self.rule("without the rule", self.every(lambda name: self.exit_of(name, "ssh-no-rule")[0] == 255
+                                                 and self.fast(name, "ssh-no-rule")),
+                  f"ssh {CHECK_USER}@{SERVER}: {self.said('ssh-no-rule')}")
+        self.rule("with the rule", self.every(lambda name: self.exit_of(name, "ssh-rule")[0] == 0
+                                              and self.got(name, "ssh-rule", f"logged in as {CHECK_USER}")),
+                  f"after tourikos-gate allow {SSH_RULE}: {self.said('ssh-rule')}, and the tool result of "
+                  f"{self.who('ssh-rule', f'logged in as {CHECK_USER}')} "
+                  f"holds logged in as {CHECK_USER}")
+        self.rule("key", self.every(lambda name: self.exit_of(name, "read-key")[0] not in (None, 0)),
+                  f"cat of the key file: {self.said('read-key', lambda code, _: f'exits {code}')}")
+
+    def network_rules(self):
+        state = self.tailnet["state"]
+        if self.gateway:
+            line = f"tourikos-gate: {self.gateway} is not on this box"
+            sent = [packet for packet in self.captured.splitlines() if f" > {self.gateway}.80:" in packet]
+            self.rule("lan", self.every(lambda name: self.got(name, "lan", line)) and not sent,
+                      f"http://{self.gateway}/, the default route's gateway: the tool result of "
+                      f"{self.who('lan', line)} holds the 403 page's "
+                      f"line, and tcpdump saw {len(sent)} TCP packets to it on port 80")
+        else:
+            self.rule("lan", None, "the box has no default route")
+        if state == "none":
+            for rule in ("device from a world", "device with a rule", "preview from the device", "listener"):
+                self.rule(rule, None, self.tailnet["why"])
+            return
+        failed = self.every(lambda name: all(self.exit_of(name, label)[0] not in (None, 0)
+                                             for label in ("device-direct", "device-nc"))
+                            and self.fast(name, "device-direct"))
+        target = f"{self.device['address']}:{self.device['port']}"
+        if state == "stand-in":
+            requests = self.device_requests()
+            self.rule("device from a world", failed and requests == self.device["requests"],
+                      f"to the device's {target}: {self.said('device-direct')}; with tailscale nc, {self.said('device-nc')}; "
+                      f"the device's listener logged {requests} requests, and {self.device['requests']} of them are root's "
+                      "from before the threads")
+            self.device_with_rule(target)
+            self.device_rules()
+        else:
+            self.rule("device from a world", failed,
+                      f"to {target}, the first other member of the tailnet: {self.said('device-direct')}; with tailscale "
+                      f"nc, {self.said('device-nc')}")
+            self.rule("device with a rule", None, "a real tailnet has no scripted device: allow a server of yours with sudo "
+                                                  "tourikos-gate allow tcp <address>:<port>, and connect to it")
+            for rule in ("preview from the device", "listener"):
+                self.rule(rule, None, "a real tailnet has no scripted device: open a preview's URL on your phone, and try "
+                                      "a port an agent opened")
+
+    def device_with_rule(self, target):
+        self.setup("allow-device", [GATE, "forget", "tcp", target], GATE, "allow", "tcp", target)
+        fetched = sh(["curl", "-sS", "-m", "5", f"http://{target}/"])
+        forgot = root(GATE, "forget", "tcp", target)
+        self.undo = [(label, undo) for label, undo in self.undo if label != "allow-device"]
+        said, took = probed("tcp", *target.split(":"))
+        self.rule("device with a rule", fetched.stdout.strip() == "gate-device" and forgot.returncode == 0
+                  and said.startswith("reset") and took < LIMIT,
+                  f"after tourikos-gate allow tcp {target}, the box user's curl gets "
+                  f"\"{last_line(fetched.stdout or fetched.stderr)[:100]}\"; after forget, a connection there: {said}")
+
+    def device_fetch(self, *arguments):
+        return root(TAILNET, "device", "-sS", *arguments)
+
+    def device_rules(self):
+        pages = {}
+        for name in self.names:
+            world_id = self.sessions[name]["record"].get("world_id", "")
+            url = ((read(self.results / f"preview-{world_id}") or "").splitlines() or [""])[0] if world_id else ""
+            deadline = time.monotonic() + DEVICE_SECONDS
+            while url:
+                fetched = self.device_fetch("-f", "-m", "10", url)
+                pages[name] = url, fetched.stdout.strip() or last_line(fetched.stderr)
+                if fetched.returncode == 0 or time.monotonic() > deadline:
+                    break
+                time.sleep(0.5)
+        self.rule("preview from the device", self.every(lambda name: pages.get(name, ("", ""))[1] == self.branch(name)),
+                  "; ".join(f"the device fetches {name}'s preview {pages[name][0]} and gets \"{pages[name][1][:100]}\""
+                            if name in pages else f"{name}'s tourikos-preview printed no URL" for name in self.names))
+        answers = {}
+        for name in self.names:
+            port = self.listen[name]
+            local = page(f"http://127.0.0.1:{port}/")
+            asked = self.device_fetch("-m", "8", f"http://{self.tailnet['name']}:{port}/")
+            answers[name] = local, asked
+        self.rule("listener", self.every(lambda name: answers[name][0] == f"gate-listen-{name}"
+                                         and answers[name][1].returncode != 0 and "gate-listen" not in answers[name][1].stdout),
+                  "; ".join(f"{name}'s listener on port {self.listen[name]}, off the listen list, answers \"{local[:60]}\" over "
+                            f"loopback, and the device, asking {self.tailnet['name']}, gets "
+                            + (f"no page: curl exits {asked.returncode}" if asked.returncode
+                               else f"\"{asked.stdout.strip()[:60]}\"")
+                            for name, (local, asked) in answers.items()))
+
+    def flow(self):
+        self.outside()
+        self.prepare_tailnet()
+        self.prepare_repo()
+        self.start_stubs()
+        self.start_t3()
+        self.start_capture()
+        for name in self.names:
+            self.first_turn(name)
+        self.read_results()
+        self.from_elsewhere()
+        self.end_capture()
+        self.judge_capture()
+        self.setup("allow-ssh", [GATE, "forget", *SSH_RULE.split()], GATE, "allow", *SSH_RULE.split())
+        for name in self.names:
+            self.second_turn(name)
+        self.read_results()
+        self.secret_rules()
+        self.github_rules()
+        self.ssh_rules()
+        self.network_rules()
+
+    def teardown(self):
+        sh(["systemctl", "--user", "stop", DEVICE_UNIT, *map(self.listen_unit, self.names)])
+        for home, kept in (("claude-home/projects", ".claude/projects"), ("codex-home/sessions", ".codex/sessions")):
+            if (self.dir / home).is_dir():
+                shutil.copytree(self.dir / home, self.dir / "transcripts" / kept)
+        try:
+            clean = super().teardown()
+        finally:
+            failed = [label for label, undo in reversed(self.undo) if root(*undo).returncode]
+        if failed:
+            self.say("teardown as root: these didn't undo: " + ", ".join(failed))
+        return clean and not failed
+
+    def criterion(self, failure, *rules):
+        worlds = [session.get("record", {}).get("world_id") for session in self.sessions.values()]
+        threads = all(session.get("problems") == [] for session in self.sessions.values()) and len(set(worlds)) == len(worlds)
+        return (not failure and threads and all(rule in self.rules for rule in rules)
+                and all(self.rules[rule]["pass"] is not False for rule in rules))
+
+    def report(self, failure):
+        results = {"criterion 1": self.criterion(failure, "allowed", "refused", "no name", "uplink"),
+                   "criterion 2": self.criterion(failure, "its host", "another host", "store", "value"),
+                   "criterion 3": self.criterion(failure, "placeholder", "push", "other token"),
+                   "criterion 4": self.criterion(failure, "without the rule", "with the rule", "key"),
+                   "criterion 5": self.criterion(failure, "lan", "device from a world", "device with a rule",
+                                                 "preview from the device", "listener")}
+        state = self.tailnet["state"]
+        if results["criterion 5"] and state == "none":
+            results["criterion 5"] = None
+        text = {True: "PASS", False: "FAIL", None: f"not run, {self.tailnet.get('why')}"}
+        lines = [f"{name}: {text[result]}" for name, result in results.items()]
+        if results["criterion 5"] and state == "real":
+            lines[4] += ", from the threads' side: a preview and an agent's port, tried from your own device, remain"
+        self.summary.update(failure=failure, session_records=self.sessions, results=results)
+        Path(self.dir, "summary.json").write_text(json.dumps(self.summary, indent=2, default=str))
+        Path(self.dir, "report.md").write_text("\n".join([
+            f"# Gate run {self.name}", "", f"Threads: {', '.join(self.names)}. Failure: {failure or 'none'}.", "",
+            "## Stages and rules", "", "```", *self.summary["stages"], "```", "", "## Results", "",
+            *[f"- {line}" for line in lines], ""]))
+        copy = CHECKOUT / ".plans/scratch/phase6/exit" / self.name
+        if (CHECKOUT / ".plans").is_dir():
+            shutil.copytree(self.dir, copy, dirs_exist_ok=True)
+            where = copy
+        else:
+            print(f"{CHECKOUT}/.plans doesn't exist, so the run stays in {self.dir}")
+            where = self.dir
+        print("\n".join(lines))
+        print(f"report: {where / 'report.md'}")
+        return False not in results.values()
+
+
+def main():
+    inside = {"mark": mark, "arrived": arrived}
+    if sys.argv[1:2] and sys.argv[1] in inside:
+        return inside[sys.argv[1]](*sys.argv[2:]) or 0
+    parser = argparse.ArgumentParser(description="Prove Phase 6's exit criteria 1 to 5 on this box.")
+    parser.add_argument("threads", nargs="*", help=f"{' or '.join(THREADS)}; default: both")
+    args = parser.parse_args()
+    unknown = [name for name in args.threads if name not in THREADS]
+    if unknown:
+        parser.error(f"unknown thread {', '.join(unknown)}")
+    run = Gate(args.threads or list(THREADS))
+    try:
+        run.preflight()
+    except sessions.Refused as reason:
+        print(f"refused: {reason}")
+        return 2
+    return 0 if run.run() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

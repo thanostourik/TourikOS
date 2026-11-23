@@ -21,14 +21,29 @@ Signed-By: $keyring
 SOURCES
 ensure_packages --latest tailscale
 
+ensure_dir /etc/systemd/system/tailscaled.service.d 755 root
+ensure_file /etc/systemd/system/tailscaled.service.d/tourikos.conf 644 root <<UNIT
+[Service]
+RuntimeDirectoryMode=0700
+UNIT
+if [[ $CHANGED == yes ]]; then systemctl daemon-reload; fi
+
 if [[ $(systemctl is-enabled tailscaled.service 2>/dev/null || true) != enabled ]] ||
   ! systemctl is-active --quiet tailscaled.service; then
   systemctl enable --now --quiet tailscaled.service
   changed "tailscaled.service is enabled and runs"
 fi
 
+ensure_dir /run/tailscale 700 root
+
 ensure_dir /usr/local/lib/tourikos 755 root
+ensure_file /usr/local/lib/tourikos/preview-tunnel-root 700 root <"$MODULE_DIR/preview-tunnel-root"
 ensure_file /usr/local/lib/tourikos/preview-tunnel 755 root <"$MODULE_DIR/preview-tunnel"
+sudoers=$(mktemp)
+echo "$TOURIKOS_USER ALL=(root) NOPASSWD: /usr/local/lib/tourikos/preview-tunnel-root" >"$sudoers"
+visudo -cf "$sudoers" >/dev/null
+ensure_file /etc/sudoers.d/tourikos-preview-tunnel 440 root <"$sudoers"
+rm -f "$sudoers"
 
 backend_state() {
   tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["BackendState"])'
@@ -42,13 +57,13 @@ until state=$(backend_state 2>/dev/null) && [[ $state != NoState && $state != St
 done
 if [[ $state == NeedsLogin ]]; then
   if [[ -z ${TOURIKOS_TAILSCALE_AUTHKEY:-} ]]; then
-    note "tailscale is logged out: run sudo tailscale login --operator=$TOURIKOS_USER"
+    note "tailscale is logged out: run sudo tailscale login"
     exit 0
   fi
   key_file=$(mktemp)
   trap 'rm -f "$key_file"' EXIT
   printf '%s\n' "$TOURIKOS_TAILSCALE_AUTHKEY" >"$key_file"
-  login=(--auth-key="file:$key_file" --operator="$TOURIKOS_USER" --accept-routes=false --timeout=60s)
+  login=(--auth-key="file:$key_file" --accept-routes=false --timeout=60s)
   if [[ -n ${TOURIKOS_TAILSCALE_LOGIN_SERVER:-} ]]; then login+=(--login-server="$TOURIKOS_TAILSCALE_LOGIN_SERVER"); fi
   if [[ -n ${TOURIKOS_TAILSCALE_HOSTNAME:-} ]]; then login+=(--hostname="$TOURIKOS_TAILSCALE_HOSTNAME"); fi
   tailscale login "${login[@]}"
@@ -57,8 +72,8 @@ fi
 
 # after the login, never before: a login resets both settings, and so does a restart while logged out
 settings=$(tailscale debug prefs |
-  python3 -I -c 'import json, sys; prefs = json.load(sys.stdin); print(prefs.get("OperatorUser"), prefs["RouteAll"])')
-if [[ $settings != "$TOURIKOS_USER False" ]]; then
-  tailscale set --operator="$TOURIKOS_USER" --accept-routes=false
-  changed "tailscale: $TOURIKOS_USER is the operator, and no routes are accepted"
+  python3 -I -c 'import json, sys; prefs = json.load(sys.stdin); print(prefs.get("OperatorUser") or None, prefs["RouteAll"])')
+if [[ $settings != "None False" ]]; then
+  tailscale set --operator= --accept-routes=false
+  changed "tailscale: no operator, and no routes are accepted"
 fi

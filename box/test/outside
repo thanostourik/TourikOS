@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+import base64
+import filecmp
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+ADDRESSES = ("198.51.100.1", "2001:db8::1")
+NAMES = ("open.test", "also-open.test", "closed.test", "secret.test", "git.test")
+INTERFACE = "tourikos-out"
+RUN = "/run/tourikos-outside"
+REPOS = f"{RUN}/git"
+CA = "/usr/local/share/ca-certificates/tourikos-outside.crt"
+HOSTS = "/etc/hosts"
+HOSTS_MARK = "# tourikos-outside"
+UNIT = "tourikos-outside.service"
+GIT_TOKEN = os.environ.get("OUTSIDE_GIT_TOKEN", "outside-git-token")
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+REPO_PATH = re.compile(r"/([\w.-]+/[\w.-]+\.git)(/.*)?")
+BLOCK = bytes(1 << 18)
+USAGE = """usage: sudo box/test/outside up     start the stand-in for the outside
+       sudo box/test/outside down   remove it
+up adds 198.51.100.1 and 2001:db8::1 to a dummy interface, the names open.test, also-open.test,
+closed.test, secret.test, and git.test to /etc/hosts, a test CA to the system store, and one server:
+  ports 80 and 443   GET /echo, GET /redirect, GET /bytes/<n>, POST /sink, GET /upgrade, GET /reset, for every name
+  port 8443          the same over a certificate no CA signed
+  port 2525          a line protocol whose server speaks first
+  git.test           a Git server; a push needs the token in OUTSIDE_GIT_TOKEN (default outside-git-token)"""
+
+
+def run(*command, **options):
+    return subprocess.run(command, check=True, stdout=subprocess.DEVNULL, **options)
+
+
+def write_hosts(lines):
+    with open(HOSTS + ".tourikos-outside", "w", encoding="utf-8") as file:
+        file.writelines(lines)
+    shutil.copymode(HOSTS, HOSTS + ".tourikos-outside")
+    os.replace(HOSTS + ".tourikos-outside", HOSTS)
+
+
+def hosts_without_names():
+    with open(HOSTS, encoding="utf-8") as file:
+        return [line for line in file if not line.rstrip("\n").endswith(HOSTS_MARK)]
+
+
+def certificates():
+    ec = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc")
+    names = ",".join(["DNS:*.test", *(f"DNS:{name}" for name in NAMES), *(f"IP:{address}" for address in ADDRESSES)])
+    quiet = {"stderr": subprocess.DEVNULL}
+    run("openssl", "req", "-x509", *ec, "-keyout", f"{RUN}/ca.key", "-out", f"{RUN}/ca.crt", "-days", "30",
+        "-subj", f"/CN=TourikOS test outside CA {os.urandom(4).hex()}", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign", **quiet)
+    run("openssl", "req", *ec, "-keyout", f"{RUN}/server.key", "-out", f"{RUN}/server.csr",
+        "-subj", "/CN=open.test", **quiet)
+    with open(f"{RUN}/names.cnf", "w", encoding="utf-8") as file:
+        file.write(f"subjectAltName={names}\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+    run("openssl", "x509", "-req", "-in", f"{RUN}/server.csr", "-CA", f"{RUN}/ca.crt", "-CAkey", f"{RUN}/ca.key",
+        "-CAcreateserial", "-out", f"{RUN}/server.crt", "-days", "30", "-extfile", f"{RUN}/names.cnf", **quiet)
+    run("openssl", "req", "-x509", *ec, "-keyout", f"{RUN}/unsigned.key", "-out", f"{RUN}/unsigned.crt",
+        "-days", "30", "-subj", "/CN=secret.test", "-addext", f"subjectAltName={names}", **quiet)
+
+
+def answers():
+    try:
+        socket.create_connection((ADDRESSES[0], 443), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+def up():
+    if subprocess.run(["ip", "link", "show", INTERFACE], capture_output=True).returncode:
+        run("ip", "link", "add", INTERFACE, "type", "dummy")
+        run("ip", "addr", "add", f"{ADDRESSES[0]}/32", "dev", INTERFACE)
+        run("ip", "-6", "addr", "add", f"{ADDRESSES[1]}/128", "dev", INTERFACE, "nodad")
+        run("ip", "link", "set", INTERFACE, "up")
+    write_hosts(hosts_without_names() + [f"{address} {' '.join(NAMES)} {HOSTS_MARK}\n" for address in ADDRESSES])
+    os.makedirs(REPOS, mode=0o700, exist_ok=True)
+    if not os.path.exists(f"{RUN}/unsigned.crt"):
+        certificates()
+    if os.path.exists(CA) and not filecmp.cmp(f"{RUN}/ca.crt", CA, shallow=False):
+        os.remove(CA)
+        run("update-ca-certificates", stderr=subprocess.DEVNULL)
+    if not os.path.exists(CA):
+        shutil.copyfile(f"{RUN}/ca.crt", CA)
+        run("update-ca-certificates", stderr=subprocess.DEVNULL)
+    environment = subprocess.run(["systemctl", "show", "-p", "Environment", "--value", UNIT], capture_output=True,
+                                 text=True).stdout.split()
+    if f"OUTSIDE_GIT_TOKEN={GIT_TOKEN}" not in environment:
+        subprocess.run(["systemctl", "stop", UNIT], stderr=subprocess.DEVNULL)
+    if subprocess.run(["systemctl", "is-active", "--quiet", UNIT]).returncode:
+        subprocess.run(["systemctl", "reset-failed", UNIT], stderr=subprocess.DEVNULL)
+        run("systemd-run", "--quiet", "--collect", f"--unit={UNIT}", "-p", "LimitNOFILE=65536",
+            f"--setenv=OUTSIDE_GIT_TOKEN={GIT_TOKEN}", sys.executable, "-I", os.path.realpath(__file__), "serve")
+    for _ in range(100):
+        if answers():
+            return
+        time.sleep(0.1)
+    sys.exit(f"outside: the server didn't start; see journalctl -u {UNIT}")
+
+
+def down():
+    subprocess.run(["systemctl", "stop", UNIT], stderr=subprocess.DEVNULL)
+    lines = hosts_without_names()
+    with open(HOSTS, encoding="utf-8") as file:
+        if file.readlines() != lines:
+            write_hosts(lines)
+    if os.path.exists(CA):
+        os.remove(CA)
+        run("update-ca-certificates", stderr=subprocess.DEVNULL)
+    if not subprocess.run(["ip", "link", "show", INTERFACE], capture_output=True).returncode:
+        run("ip", "link", "del", INTERFACE)
+    shutil.rmtree(RUN, ignore_errors=True)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def body(self):
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            while size := int(self.rfile.readline().split(b";")[0], 16):
+                while size:
+                    data = self.rfile.read(min(size, len(BLOCK)))
+                    size -= len(data)
+                    yield data
+                self.rfile.readline()
+            while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                pass
+            return
+        left = int(self.headers.get("Content-Length", 0))
+        while left:
+            data = self.rfile.read(min(left, len(BLOCK)))
+            if not data:
+                return
+            left -= len(data)
+            yield data
+
+    def reply(self, status, value):
+        body = json.dumps(value).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def route(self):
+        path = self.path.partition("?")[0]
+        if self.headers.get("Host", "").partition(":")[0].lower() == "git.test":
+            self.git(path)
+        elif path == "/echo":
+            for _ in self.body():
+                pass
+            headers = {}
+            for name, text in self.headers.items():
+                headers[name.lower()] = f"{headers[name.lower()]}, {text}" if name.lower() in headers else text
+            self.reply(200, {"method": self.command, "address": self.path, "headers": headers})
+        elif path == "/redirect":
+            for _ in self.body():
+                pass
+            self.send_response(302)
+            self.send_header("Location", f"/echo?{self.path.partition('?')[2]}")
+            self.send_header("X-Authorization", self.headers.get("Authorization", ""))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/reset":
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            os.close(self.connection.detach())
+            self.close_connection = True
+        elif path.startswith("/bytes/") and path[7:].isdigit():
+            left = int(path[7:])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(left))
+            self.end_headers()
+            while left:
+                self.wfile.write(BLOCK[:left])
+                left -= len(BLOCK[:left])
+        elif path == "/sink":
+            digest, size = hashlib.sha256(), 0
+            for data in self.body():
+                digest.update(data)
+                size += len(data)
+            self.reply(200, {"bytes": size, "sha256": digest.hexdigest()})
+        elif path == "/upgrade" and self.headers.get("Upgrade", "").lower() == "websocket":
+            accept = hashlib.sha1((self.headers.get("Sec-WebSocket-Key", "") + WEBSOCKET_GUID).encode()).digest()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept).decode())
+            self.end_headers()
+            self.close_connection = True
+            while data := self.connection.recv(65536):
+                self.wfile.write(data)
+        else:
+            for _ in self.body():
+                pass
+            self.reply(404, {"error": f"the stand-in has no {path}"})
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = route
+
+    def pushes_with_token(self):
+        kind, _, encoded = self.headers.get("Authorization", "").partition(" ")
+        try:
+            password = base64.b64decode(encoded).decode().partition(":")[2]
+        except ValueError:
+            return False
+        return kind.lower() == "basic" and password == GIT_TOKEN
+
+    def git(self, path):
+        match = REPO_PATH.fullmatch(path)
+        if not match or ".." in path:
+            self.reply(404, {"error": "the Git host serves /<owner>/<repo>.git"})
+            return
+        if "git-receive-pack" in self.path and not self.pushes_with_token():
+            for _ in self.body():
+                pass
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="outside"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        repo = f"{REPOS}/{match.group(1)}"
+        if not os.path.exists(repo):
+            run("git", "init", "-q", "--bare", "--initial-branch=main", repo)
+            run("git", "-C", repo, "config", "http.receivepack", "true")
+        environment = {
+            "PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": REPOS, "GIT_HTTP_EXPORT_ALL": "1",
+            "REQUEST_METHOD": self.command, "PATH_INFO": path, "QUERY_STRING": self.path.partition("?")[2],
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""), "REMOTE_USER": "outside",
+            "REMOTE_ADDR": self.client_address[0],
+            "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
+            "GIT_PROTOCOL": self.headers.get("Git-Protocol", "")}
+        backend = subprocess.Popen(["git", "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   env=environment)
+        for data in self.body():
+            backend.stdin.write(data)
+        backend.stdin.close()
+        status = "200 OK"
+        headers = []
+        while (line := backend.stdout.readline().decode().rstrip("\r\n")):
+            name, _, text = line.partition(": ")
+            if name == "Status":
+                status = text
+            else:
+                headers.append((name, text))
+        self.send_response(int(status.split()[0]))
+        for name, text in headers:
+            self.send_header(name, text)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        while data := backend.stdout.read(len(BLOCK)):
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.write(b"0\r\n\r\n")
+        backend.wait()
+
+
+class Lines(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.wfile.write(b"220 outside ready\r\n")
+        for line in self.rfile:
+            if line.strip().upper() == b"QUIT":
+                self.wfile.write(b"221 bye\r\n")
+                return
+            self.wfile.write(b"250 " + line.strip() + b"\r\n")
+
+
+def server(kind, handler, address, port, certificate=None):
+    class Server(kind):
+        address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        allow_reuse_address = True
+        daemon_threads = True
+        request_queue_size = 1024
+
+    listening = Server((address, port), handler)
+    if certificate:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(f"{RUN}/{certificate}.crt", f"{RUN}/{certificate}.key")
+        # the handshake runs in the connection's own thread, so a client that never finishes it blocks no other
+        listening.socket = context.wrap_socket(listening.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=listening.serve_forever, daemon=True).start()
+
+
+def serve():
+    for address in ADDRESSES:
+        server(http.server.ThreadingHTTPServer, Handler, address, 80)
+        server(http.server.ThreadingHTTPServer, Handler, address, 443, "server")
+        server(http.server.ThreadingHTTPServer, Handler, address, 8443, "unsigned")
+        server(socketserver.ThreadingTCPServer, Lines, address, 2525)
+    threading.Event().wait()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        serve()
+    elif sys.argv[1:] in (["up"], ["down"]):
+        if os.geteuid():
+            sys.exit("outside: run with sudo")
+        if sys.argv[1] == "up":
+            up()
+        else:
+            down()
+    else:
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)

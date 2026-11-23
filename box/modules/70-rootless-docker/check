@@ -118,4 +118,31 @@ container_dies_in_cap() {
 assert "a container past the cap is killed inside that slice, and the daemon runs on" container_dies_in_cap
 docker_user rm -f tourikos-check-oom >/dev/null 2>&1 || true
 
+SUBUID_ASIDE=/etc/subuid.tourikos-docker-check
+cleanup() {
+  if [[ -e $SUBUID_ASIDE ]]; then
+    mv -f "$SUBUID_ASIDE" /etc/subuid
+    systemctl reload tourikos-gate-table.service 2>/dev/null || true
+  fi
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+gate_gains_new_subuids() {
+  local status=0 table
+  cp -p /etc/subuid "$SUBUID_ASIDE"
+  sed -i -E "/^($TOURIKOS_USER|$TOURIKOS_UID):/d" /etc/subuid
+  systemctl reload tourikos-gate-table.service
+  "$MODULE_DIR/apply" >/dev/null 2>&1 || status=$?
+  table=$(nft list set inet tourikos_gate gated_uids)
+  mv -f "$SUBUID_ASIDE" /etc/subuid
+  systemctl reload tourikos-gate-table.service
+  [[ $status -eq 0 && $table == *"$TOURIKOS_UID,"* && $table == *-* ]] || { echo "apply exit $status"; echo "$table"; return 1; }
+}
+if [[ -e /etc/systemd/system/tourikos-gate-table.service ]]; then
+  assert "a subuid range added for the box user is in the gate's table at once" gate_gains_new_subuids
+else
+  skip "a subuid range added for the box user is in the gate's table at once" "needs 25-gate"
+fi
+
 finish

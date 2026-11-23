@@ -158,6 +158,8 @@ boot() {
   running || start
   wait_for_ssh
   guest 'mountpoint -q /vagrant || { sudo mkdir -p /vagrant && sudo mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 vagrant /vagrant; }'
+  # 25-gate's check takes passwordless sudo as the test driver's only when Vagrant's sudoers files grant it.
+  guest 'sudo sh -c "[ ! -e /etc/sudoers.d/90-cloud-init-users ] || mv /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/vagrant"'
 }
 
 stop() {

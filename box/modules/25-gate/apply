@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos/gate
+CONFIG=/etc/tourikos/gate
+STATE=/var/lib/tourikos-gate
+CA_KEY=$STATE/ca/key.pem
+CA_CERTIFICATE=/usr/local/share/ca-certificates/tourikos-gate.crt
+UNITS=/etc/systemd/system
+RESOLVED_SOCKET=/run/systemd/resolve/io.systemd.Resolve
+
+ensure_packages python3-cryptography nftables openssl ca-certificates logrotate
+
+if ! id tourikos-gate >/dev/null 2>&1; then
+  useradd --system --shell /usr/sbin/nologin --home-dir "$STATE" tourikos-gate
+  changed "user tourikos-gate"
+fi
+for dir in "$STATE" "$STATE/ca" "$STATE/secrets"; do
+  ensure_dir "$dir" 700 tourikos-gate
+done
+
+ca_made=no
+if [[ ! -s $CA_KEY || ! -s $CA_CERTIFICATE ]]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -keyout "$CA_KEY" \
+    -out "$CA_CERTIFICATE" -days 3650 -subj "/CN=TourikOS gate CA of $(hostname)" \
+    -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign 2>/dev/null
+  chown tourikos-gate:tourikos-gate "$CA_KEY"
+  chmod 600 "$CA_KEY"
+  chmod 644 "$CA_CERTIFICATE"
+  ca_made=yes
+  changed "the box CA"
+fi
+if [[ $ca_made == yes || ! -L /etc/ssl/certs/tourikos-gate.pem ]]; then
+  update-ca-certificates >/dev/null 2>&1
+  changed "the system store trusts the box CA"
+  if systemctl is-active --quiet "user@$TOURIKOS_UID.service" && user_systemctl is-active --quiet docker.service; then
+    user_systemctl restart docker.service
+    note "restarted the rootless Docker daemon"
+  fi
+fi
+ensure_environment "NODE_EXTRA_CA_CERTS=$CA_CERTIFICATE" REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+for dir in /etc/opt/chrome /etc/opt/chrome/policies /etc/opt/chrome/policies/managed; do
+  ensure_dir "$dir" 755 root
+done
+ensure_file /etc/opt/chrome/policies/managed/tourikos-gate.json 644 root <<JSON
+{"CACertificates": ["$(openssl x509 -in "$CA_CERTIFICATE" -outform DER | base64 -w0)"]}
+JSON
+
+ensure_dir /usr/local/lib/tourikos 755 root
+ensure_dir "$LIB" 755 root
+ensure_file "$LIB/gate.py" 644 root <"$MODULE_DIR/gate.py"
+program_changed=$CHANGED
+ensure_file "$LIB/table.nft" 644 root <"$MODULE_DIR/table.nft"
+table_changed=$CHANGED
+ensure_file /usr/local/bin/tourikos-gate 755 root <"$MODULE_DIR/tourikos-gate"
+
+for dir in /etc/tourikos "$CONFIG" "$CONFIG/allow.d" "$CONFIG/secrets.d"; do
+  ensure_dir "$dir" 755 root
+done
+ensure_file "$CONFIG/allow.d/00-tourikos.conf" 644 root <"$MODULE_DIR/allow.conf"
+rules_changed=$CHANGED
+if [[ ! -e $CONFIG/allow.d/50-local.conf ]]; then
+  ensure_file "$CONFIG/allow.d/50-local.conf" 644 root </dev/null
+fi
+if [[ ! -e $CONFIG/mode ]]; then
+  ensure_file "$CONFIG/mode" 644 root <<<enforce
+fi
+ensure_file /etc/logrotate.d/tourikos-gate 644 root <"$MODULE_DIR/logrotate"
+
+ensure_file /etc/dbus-1/system.d/tourikos-gate.conf 644 root < <(sed "s/@USER@/$TOURIKOS_USER/" "$MODULE_DIR/dbus.conf")
+if [[ $CHANGED == yes ]]; then
+  systemctl reload dbus.service
+fi
+reload=no
+ensure_dir "$UNITS/systemd-resolved.service.d" 755 root
+ensure_file "$UNITS/systemd-resolved.service.d/tourikos-gate.conf" 644 root <"$MODULE_DIR/resolved.conf"
+if [[ $CHANGED == yes ]]; then reload=yes; fi
+if [[ -S $RESOLVED_SOCKET && $(stat -c %a "$RESOLVED_SOCKET") != 660 ]]; then
+  chmod 660 "$RESOLVED_SOCKET"
+  changed "$RESOLVED_SOCKET is mode 660"
+fi
+
+ensure_file "$UNITS/tourikos-gate.service" 644 root <"$MODULE_DIR/tourikos-gate.service"
+service_changed=$CHANGED
+ensure_file "$UNITS/tourikos-gate-table.service" 644 root \
+  < <(sed "s/@USER@/$TOURIKOS_USER/" "$MODULE_DIR/tourikos-gate-table.service")
+loader_changed=$CHANGED
+if [[ $reload == yes || $service_changed == yes || $loader_changed == yes ]]; then
+  systemctl daemon-reload
+fi
+for unit in tourikos-gate.service tourikos-gate-table.service; do
+  if ! systemctl is-enabled --quiet "$unit"; then
+    systemctl enable --quiet "$unit"
+    changed "enabled $unit"
+  fi
+done
+
+if ! systemctl is-active --quiet tourikos-gate.service; then
+  systemctl start tourikos-gate.service
+  changed "started tourikos-gate.service"
+elif [[ $program_changed == yes || $service_changed == yes || $ca_made == yes ]]; then
+  systemctl restart tourikos-gate.service
+  note "restarted the gate"
+elif [[ $rules_changed == yes ]]; then
+  systemctl reload tourikos-gate.service
+  note "reloaded the gate"
+fi
+if ! systemctl is-active --quiet tourikos-gate-table.service || ! nft list table inet tourikos_gate >/dev/null 2>&1; then
+  systemctl restart tourikos-gate-table.service
+  changed "loaded the table inet tourikos_gate"
+elif [[ $program_changed == yes || $table_changed == yes || $loader_changed == yes || $rules_changed == yes ]]; then
+  systemctl reload tourikos-gate-table.service
+  note "reloaded the table"
+fi

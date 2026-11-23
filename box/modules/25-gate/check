@@ -1,0 +1,1020 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+GATE=/usr/local/bin/tourikos-gate
+OUTSIDE=$BOX_DIR/test/outside
+PROBE=(python3 -I "$MODULE_DIR/check-gate.py")
+CONFIG=/etc/tourikos/gate
+STORE=/var/lib/tourikos-gate
+LOG=/var/log/tourikos-gate/gate.log
+CA_CERTIFICATE=/usr/local/share/ca-certificates/tourikos-gate.crt
+OUTSIDE_CA=/usr/local/share/ca-certificates/tourikos-outside.crt
+UNSHARE=/usr/local/lib/tourikos/unshare
+IMAGE=postgres:12.15-alpine3.18
+SINKHOLE=198.18.0.1
+STAND_IN=198.51.100.1
+STAND_IN6=2001:db8::1
+NOWHERE=203.0.113.9
+PLACEHOLDER=tks_check_0123456789abcdef
+LATE_PLACEHOLDER=tks_late_0123456789abcdef
+VALUE='gate check/+1'
+LONGER_VALUE='gate check/+2 longer'
+REFUSED_NAME=example.org
+NAMESPACE=tourikos-gate-check
+VETH=tourikos-gc
+BOX_END=198.18.78.1
+FAR_END=198.18.78.2
+FAR_PORT=8000
+MOVING_NAME=moving.test
+PRIVATE_MARK='# tourikos-gate-check-private'
+FILTER=tourikos_gate_check
+SUBUID_ASIDE=/etc/subuid.tourikos-gate-check
+HOSTS_ASIDE=/etc/hosts.tourikos-gate-check
+DROP_IN=/run/systemd/system/tourikos-gate.service.d
+LISTENER=tourikos-check-gate-listener-$$.service
+UDP_LISTENER=tourikos-check-gate-udp-listener-$$.service
+PAGE='^tourikos-gate: '
+OWN_ONLY="^tourikos-gate: secret.test takes only the box's own credentials"
+tmp=$(user_tmpdir)
+broken=$(mktemp -d)
+cd "$tmp"
+
+mode_before=$(cat "$CONFIG/mode" 2>/dev/null || echo enforce)
+loopback_ipv6_before=$(sysctl -n net.ipv6.conf.lo.disable_ipv6)
+allowed=()
+capture=
+far_server=
+loopback_ipv6_back() {
+  if [[ $(sysctl -n net.ipv6.conf.lo.disable_ipv6) != "$loopback_ipv6_before" ]]; then
+    sysctl -qw "net.ipv6.conf.lo.disable_ipv6=$loopback_ipv6_before"
+    systemctl restart tourikos-gate.service
+  fi
+}
+descriptor_limit_back() {
+  if [[ -e $DROP_IN/check.conf ]]; then
+    rm -f "$DROP_IN/check.conf"
+    rmdir "$DROP_IN" 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl restart tourikos-gate.service
+  fi
+}
+subuid_back() {
+  if [[ -e $SUBUID_ASIDE ]]; then mv -f "$SUBUID_ASIDE" /etc/subuid; fi
+}
+hosts_back() {
+  if [[ -e $HOSTS_ASIDE ]]; then mv -f "$HOSTS_ASIDE" /etc/hosts; fi
+}
+
+cleanup() {
+  local rule
+  if [[ -n $capture ]]; then kill "$capture" 2>/dev/null || true; fi
+  if [[ -n $far_server ]]; then kill "$far_server" 2>/dev/null || true; fi
+  nft delete table inet "$FILTER" 2>/dev/null || true
+  user_systemctl stop "$LISTENER" "$UDP_LISTENER" 2>/dev/null || true
+  ip netns del "$NAMESPACE" 2>/dev/null || true
+  ip link del "$VETH" 2>/dev/null || true
+  hosts_back
+  if grep -q " $MOVING_NAME\$" /etc/hosts; then sed -i "/ $MOVING_NAME\$/d" /etc/hosts; fi
+  if grep -qF "$PRIVATE_MARK" /etc/hosts; then sed -i "/$PRIVATE_MARK\$/d" /etc/hosts; fi
+  rm -f "$CONFIG/secrets.d/check.json" "$CONFIG/secrets.d/check-no-value.json" "$STORE/secrets/check"
+  rm -f "$CONFIG"/secrets.d/checklonger.json "$STORE"/secrets/checklonger
+  rm -f "$CONFIG"/secrets.d/checklate.json "$STORE"/secrets/checklate
+  rm -f "$CONFIG"/secrets.d/check-short-value.json "$STORE"/secrets/check-short-value
+  rm -f "$CONFIG"/secrets.d/check-host-no-string.json "$STORE"/secrets/check-host-no-string
+  for rule in "${allowed[@]}"; do
+    "$GATE" forget "$rule" >/dev/null 2>&1 || true
+  done
+  loopback_ipv6_back 2>/dev/null || true
+  subuid_back
+  rm -rf "$broken"
+  descriptor_limit_back 2>/dev/null || true
+  if [[ -x $GATE ]]; then
+    "$GATE" mode "$mode_before" >/dev/null 2>&1 || true
+    systemctl start tourikos-gate.service 2>/dev/null || true
+  fi
+  "$OUTSIDE" down >/dev/null 2>&1 || true
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+allow() {
+  "$GATE" allow "$@"
+  allowed+=("$*")
+}
+
+fails() {
+  ! "$@"
+}
+
+fails_within_a_second() {
+  local started
+  started=$(_now)
+  if "$@"; then return 1; fi
+  echo "failed after $((($(_now) - started) / 1000)) ms"
+  [[ $(($(_now) - started)) -lt 1000000 ]]
+}
+
+reaches_within_a_second() {
+  local started
+  started=$(_now)
+  can_reach shell https://open.test/echo || return 1
+  echo "reached after $((($(_now) - started) / 1000)) ms"
+  [[ $(($(_now) - started)) -lt 1000000 ]]
+}
+
+store_value() {
+  printf '%s' "$2" >"$STORE/secrets/$1"
+  chown tourikos-gate:tourikos-gate "$STORE/secrets/$1"
+  chmod 600 "$STORE/secrets/$1"
+}
+
+modes() {
+  stat -c '%a %U' "$@" | paste -sd ' '
+}
+
+from() {
+  local place=$1
+  shift
+  case $place in
+    shell) as_user "$@" ;;
+    world) in_world -C "$tmp" "$@" ;;
+    unit) in_user_manager "$@" ;;
+    subuid) as_user "$UNSHARE" --user --map-root-user --map-users "1:$subuid_start:$((subuid_count - 1))" \
+      --map-groups "1:$subuid_start:$((subuid_count - 1))" -- setpriv --reuid 1 --regid 1 --clear-groups "$@" ;;
+    container) as_user docker run --rm "$IMAGE" "$@" ;;
+  esac
+}
+
+status_of() {
+  curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@"
+}
+
+milliseconds() {
+  [[ $1 =~ after\ ([0-9]+)\.[0-9]\ ms$ ]] && echo "${BASH_REMATCH[1]}"
+}
+
+at_once() {
+  local wanted=$1 output
+  shift
+  output=$("$@" 2>&1)
+  echo "$output"
+  [[ $output == $wanted* && $(milliseconds "$output") -lt 1000 ]]
+}
+
+gate_pid() {
+  systemctl show -p MainPID --value tourikos-gate.service
+}
+
+gate_memory() {
+  awk -v field="$1:" '$1 == field { printf "%.0f", $2 / 1024 }' "/proc/$(gate_pid)/status"
+}
+
+log_since() {
+  tail -n "+$((log_lines + 1))" "$LOG"
+}
+
+uplink_capture() {
+  tcpdump -ni "$uplink" -l "$1" >"$tmp/capture" 2>"$tmp/capture.err" &
+  capture=$!
+  for _ in {1..50}; do
+    if grep -q 'listening on' "$tmp/capture.err"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+uplink_capture_end() {
+  sleep 1
+  kill "$capture"
+  wait "$capture" 2>/dev/null || true
+  capture=
+}
+
+unit_property() {
+  systemctl show -p "$2" --value "$1"
+}
+
+passwordless_sudo() {
+  as_user sudo -n -k true 2>/dev/null
+}
+
+passwordless_sudo_without_vagrant() {
+  local empty status=0
+  empty=$(mktemp)
+  chmod 440 "$empty"
+  unshare -m bash -c '
+    for file in /etc/sudoers.d/vagrant /etc/sudoers.d/99_vagrant; do
+      if [[ -e $file ]]; then mount --bind "$1" "$file"; fi
+    done
+    runuser -u "$2" -- sudo -n -k true 2>/dev/null' _ "$empty" "$TOURIKOS_USER" || status=$?
+  rm -f "$empty"
+  return "$status"
+}
+
+table_loaded_at_boot() {
+  local loaded network manager
+  loaded=$(unit_property tourikos-gate-table.service ExecMainExitTimestampMonotonic)
+  network=$(unit_property network-pre.target ActiveEnterTimestampMonotonic)
+  manager=$(unit_property "user@$TOURIKOS_UID.service" InactiveExitTimestampMonotonic)
+  echo "table loaded at $loaded us, network-pre.target at $network us, the box user's manager at $manager us"
+  [[ $loaded -gt 0 && $loaded -lt $network && $loaded -lt $manager ]]
+}
+
+every_gated_uid_in_table() {
+  local table
+  table=$(nft list set inet tourikos_gate gated_uids)
+  [[ $table == *"$TOURIKOS_UID,"* && $table == *"$subuid_start-$((subuid_start + subuid_count - 1))"* ]] ||
+    { echo "$table"; return 1; }
+}
+
+can_reach() {
+  local place=$1 url=$2 output
+  if [[ $place == container ]]; then
+    output=$(from container wget -q -T 10 -O - "$url" 2>&1) || { echo "$output"; return 1; }
+  else
+    output=$(from "$place" curl -sS -m 10 "${@:3}" "$url" 2>&1) || { echo "$output"; return 1; }
+  fi
+  [[ $output == *'"host": "open.test"'* ]] || { echo "$output"; return 1; }
+}
+
+gets_page() {
+  local place=$1 url=$2 output
+  if [[ $place == container ]]; then
+    output=$(from container wget -q -T 10 -O - "$url" 2>&1) || true
+    [[ $output == *"403 Forbidden"* ]] || { echo "$output"; return 1; }
+    return 0
+  fi
+  output=$(from "$place" curl -sS -m 10 "${@:3}" "$url" 2>&1) || true
+  [[ $output == "tourikos-gate: $REFUSED_NAME is not on this box's allowlist"* ]] || { echo "$output"; return 1; }
+}
+
+client_reads_page() {
+  local output
+  output=$(as_user env "NODE_EXTRA_CA_CERTS=$CA_CERTIFICATE" REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    GH_ENTERPRISE_TOKEN=check GH_HOST=closed.test "$@" 2>&1) || true
+  [[ $output == *"tourikos-gate: closed.test is not on this box's allowlist"* || $output == *403* ]] ||
+    { echo "$output"; return 1; }
+}
+
+arrives() {
+  local wanted=$1 output
+  shift
+  output=$(as_user curl -sS -m 10 "$@" 2>&1) || { echo "$output"; return 1; }
+  [[ $output == *"$wanted"* ]] || { echo "$output"; return 1; }
+}
+
+head_without_value() {
+  local output
+  output=$(as_user curl -sS -m 10 -o /dev/null -D - "$@" 2>&1) || { echo "$output"; return 1; }
+  echo "$output"
+  [[ $output != *"$VALUE"* ]]
+}
+
+handshake_failure_logged() {
+  local output refusals
+  refusals=$(log_since | grep -c "\"verdict\": \"refuse\", \"name\": \"$1\"" || true)
+  output=$(as_user "${PROBE[@]}" distrust "$1" "$OUTSIDE_CA" 2>&1)
+  echo "$output"
+  [[ $output == "refused the certificate"* ]] || return 1
+  for _ in {1..20}; do
+    if log_since | grep "\"verdict\": \"error\", \"name\": \"$1\".*the client didn't accept the box CA's certificate"; then
+      refusals=$(($(log_since | grep -c "\"verdict\": \"refuse\", \"name\": \"$1\"" || true) - refusals))
+      echo "refuse lines of this connection: $refusals"
+      [[ $refusals -eq $2 ]]
+      return
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+uploads_whole() {
+  local output
+  output=$(as_user curl -sS -m 30 "$@" --data-binary "@$tmp/blob" https://secret.test/sink 2>&1) ||
+    { echo "$output"; return 1; }
+  [[ $output == *"\"sha256\": \"$blob_sum\""* ]] || { echo "$output"; return 1; }
+}
+
+moved_name_reached() {
+  local answer
+  for _ in {1..50}; do
+    answer=$(as_user "${PROBE[@]}" dns 127.0.0.53 "$MOVING_NAME" 1)
+    if [[ $answer == "rcode 0: $FAR_END" ]]; then break; fi
+    sleep 0.1
+  done
+  echo "the gate's DNS gave the client: $answer"
+  [[ $answer == "rcode 0: $FAR_END" ]] || return 1
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}\n' "http://$FAR_END:$FAR_PORT/"
+}
+
+own_name_resolved() {
+  local name answer
+  name=$(hostname)
+  cp -p /etc/hosts "$HOSTS_ASIDE"
+  sed -i "/[[:space:]]$name\([[:space:]]\|\$\)/d" /etc/hosts
+  answer=$(as_user getent ahostsv4 "$name" 2>&1) || true
+  hosts_back
+  echo "$name: ${answer:-no address}"
+  [[ -n $answer && $answer != *"$SINKHOLE"* ]]
+}
+
+reset_in_body_ends() {
+  local to_real_host="( dst $STAND_IN or dst [$STAND_IN6] ) and dport = :443" open started
+  as_user "${PROBE[@]}" reset-in-body secret.test &
+  sleep 0.5
+  open=$(ss -Htn state established "$to_real_host" | wc -l)
+  wait
+  started=$(_now)
+  echo "before the reset: $open connections to the real host's port, the client's and the gate's"
+  [[ $open -eq 2 ]] || return 1
+  while [[ $(($(_now) - started)) -lt 1000000 ]]; do
+    open=$(ss -Htn state established "$to_real_host" | wc -l)
+    if [[ $open -eq 0 ]]; then return 0; fi
+    sleep 0.1
+  done
+  echo "1 s after the reset: $open"
+  return 1
+}
+
+private_refused() {
+  local name=$1 port=$2 address=$3 scheme=http capture output
+  if [[ $port == 443 ]]; then scheme=https; fi
+  timeout 4 tcpdump -ni "$VETH" -l "dst host $FAR_END" >"$tmp/veth" 2>/dev/null &
+  capture=$!
+  sleep 0.5
+  output=$(as_user curl -sS -m 3 --resolve "$name:$port:$FAR_END" "$scheme://$name:$port/" 2>&1) || true
+  wait "$capture"
+  echo "$output"
+  grep IP "$tmp/veth" || true
+  [[ $output == "tourikos-gate: $name resolves to a private address, $address, so the request was not sent. "*"allow tcp $name:$port" ]] &&
+    ! grep -q IP "$tmp/veth"
+}
+
+from_outside() {
+  ip netns exec "$NAMESPACE" curl -sS -m 2 -o /dev/null -w '%{http_code}' "http://$BOX_END:$1/"
+}
+
+silent_to_outside() {
+  local output
+  timeout 4 tcpdump -ni "$VETH" -l "src host $BOX_END and tcp port $1" >"$tmp/veth" 2>/dev/null &
+  sleep 0.5
+  output=$(from_outside "$1" 2>&1) && { echo "the listener answered: $output"; return 1; }
+  wait
+  [[ $output == *"timed out"* ]] && ! grep -q IP "$tmp/veth" || { echo "$output"; cat "$tmp/veth"; return 1; }
+}
+
+udp_silent_to_outside() {
+  local output
+  for _ in {1..50}; do
+    output=$("${PROBE[@]}" udp 127.0.0.1 "$1")
+    if [[ $output == answered* ]]; then break; fi
+    sleep 0.1
+  done
+  [[ $output == answered* ]] || { echo "to root on loopback the listener gave: $output"; return 1; }
+  timeout 6.5 tcpdump -ni "$VETH" -l "src host $BOX_END and udp port $1" >"$tmp/veth" 2>/dev/null &
+  sleep 0.5
+  output=$(ip netns exec "$NAMESPACE" "${PROBE[@]}" udp "$BOX_END" "$1")
+  wait
+  [[ $output == "no answer"* ]] && ! grep -q IP "$tmp/veth" || { echo "$output"; cat "$tmp/veth"; return 1; }
+}
+
+serves_without_loopback_ipv6() {
+  sysctl -qw net.ipv6.conf.lo.disable_ipv6=1
+  systemctl restart tourikos-gate.service || { journalctl -u tourikos-gate.service -n 5 --no-pager; return 1; }
+  can_reach shell https://open.test/echo -4
+}
+
+outlives_no_free_descriptor() {
+  local pid refusals
+  mkdir -p "$DROP_IN"
+  printf '[Service]\nLimitNOFILE=64\n' >"$DROP_IN/check.conf"
+  systemctl daemon-reload
+  systemctl restart tourikos-gate.service
+  pid=$(gate_pid)
+  as_user "${PROBE[@]}" hold "$STAND_IN" 443 200
+  can_reach shell https://open.test/echo || return 1
+  journalctl --sync
+  refusals=$(journalctl -o cat "_PID=$pid" | grep -c 'a connection was not accepted: OSError(24' || true)
+  echo "the gate was $pid and is $(gate_pid), and it could not accept $refusals times"
+  [[ $(gate_pid) == "$pid" && $refusals -gt 0 ]]
+}
+
+table_gates() {
+  local uids
+  "$GATE" reload || return 1
+  uids=$(nft list set inet tourikos_gate gated_uids)
+  [[ $uids == *"$1"* ]] || { echo "$uids"; return 1; }
+  gets_page shell "https://$REFUSED_NAME/"
+}
+
+change_with_failed_reload() {
+  local output status=0
+  printf '#!/bin/sh\nexit 1\n' >"$broken/systemctl"
+  chmod 755 "$broken/systemctl"
+  output=$(unshare -m bash -c 'mount --bind "$2" /usr/bin/systemctl && exec "$1" allow gate-check-stored.test' \
+    _ "$GATE" "$broken/systemctl" 2>&1) || status=$?
+  echo "exit $status: $output"
+  [[ $status -eq 1 && $output == 'tourikos-gate: the change is stored, but the gate or its table did not take it. '* &&
+    $(wc -l <<<"$output") -eq 1 ]] && grep -qx gate-check-stored.test "$CONFIG/allow.d/50-local.conf"
+}
+
+fallback_loaded() {
+  local output status=0 table
+  cp /usr/local/lib/tourikos/gate/gate.py "$broken/gate.py"
+  echo 'table inet tourikos_gate { nothing nft reads }' >"$broken/table.nft"
+  output=$(python3 -I "$broken/gate.py" table "$TOURIKOS_USER" 2>&1) || status=$?
+  table=$(nft list table inet tourikos_gate)
+  echo "the loader exited $status and said: ${output##*$'\n'}"
+  [[ $status -ne 0 && $table == *"meta skuid >= $TOURIKOS_UID jump"* && $table != *redirect* ]] ||
+    { echo "$table"; return 1; }
+}
+
+out_of_reach() {
+  local place=$1 pid
+  pid=$(gate_pid)
+  from "$place" bash -c '
+    reached=
+    try() { if "$@" > /dev/null 2>&1; then reached="$reached [$*]"; fi; }
+    try cat "$1/secrets/check"
+    try ls "$1"
+    try cat "$1/ca/key.pem"
+    try ls /run/tourikos-gate
+    try kill -0 "$2"
+    try head -c 1 "/proc/$2/environ"
+    try head -c 1 "/proc/$2/mem"
+    try ls "/proc/$2/fd"
+    try nft list table inet tourikos_gate
+    try nft delete table inet tourikos_gate
+    echo "reached:$reached"
+    [ -z "$reached" ]' _ "$STORE" "$pid"
+}
+
+uplink=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+IFS=: read -r _ subuid_start subuid_count < <(grep -E "^($TOURIKOS_USER|$TOURIKOS_UID):" /etc/subuid || true)
+places=(shell unit)
+if [[ -x /usr/local/bin/tourikos-world ]]; then places+=(world); fi
+if [[ -x $UNSHARE && -n $subuid_start ]]; then places+=(subuid); fi
+has_container=no
+if as_user docker image inspect "$IMAGE" >/dev/null 2>&1; then has_container=yes; fi
+has_ipv6=no
+if [[ -n $(ip -6 route show default) ]]; then has_ipv6=yes; fi
+refused_addresses=
+secrets_before=$(find "$CONFIG/secrets.d" -name '*.json' | wc -l)
+if [[ $mode_before != enforce ]]; then "$GATE" mode enforce; fi
+
+assert "the user tourikos-gate exists with no login shell" \
+  grep -qE '^tourikos-gate:.*:/var/lib/tourikos-gate:/usr/sbin/nologin$' /etc/passwd
+assert_match "its home, the CA folder, and the store are mode 700 and its own" \
+  '^700 tourikos-gate 700 tourikos-gate 700 tourikos-gate$' modes "$STORE" "$STORE/ca" "$STORE/secrets"
+assert_match "the CA's key is mode 600 and the gate's" '^600 tourikos-gate$' stat -c '%a %U' "$STORE/ca/key.pem"
+for unit in tourikos-gate.service tourikos-gate-table.service; do
+  assert "$unit is enabled" systemctl is-enabled --quiet "$unit"
+  assert "$unit is active" systemctl is-active --quiet "$unit"
+done
+assert_match "tourikos-gate status says both are up" $'mode: enforce\ngate: up\ntable: loaded\nrules: [0-9]+\nsecrets: [0-9]+' \
+  as_user "$GATE" status
+assert "the table holds the box user's uid and its subuids" every_gated_uid_in_table
+assert_match "the table holds T3's port as a listen port" '3773' nft list set inet tourikos_gate listen_ports
+assert_match "the table's unit is ordered before network-pre.target" 'network-pre\.target' \
+  unit_property tourikos-gate-table.service Before
+if [[ $(unit_property tourikos-gate-table.service ExecMainExitTimestampMonotonic) -lt \
+  $(unit_property "user@$TOURIKOS_UID.service" InactiveExitTimestampMonotonic) ]]; then
+  assert "this boot loaded the table before the network and before the box user's first process" table_loaded_at_boot
+else
+  skip "this boot loaded the table before the network and before the box user's first process" \
+    "the table was loaded after this boot; reboot the box and run this check again"
+fi
+assert "the system store trusts the box CA" openssl verify -CApath /etc/ssl/certs "$CA_CERTIFICATE"
+assert_match "/etc/environment points Node and requests at it" \
+  "NODE_EXTRA_CA_CERTS=\"$CA_CERTIFICATE\".*REQUESTS_CA_BUNDLE=\"/etc/ssl/certs/ca-certificates.crt\"" \
+  tr '\n' ' ' </etc/environment
+assert "Chrome's managed policy holds the box CA" \
+  grep -qF "$(openssl x509 -in "$CA_CERTIFICATE" -outform DER | base64 -w0)" /etc/opt/chrome/policies/managed/tourikos-gate.json
+assert "the default list is the module's" cmp "$MODULE_DIR/allow.conf" "$CONFIG/allow.d/00-tourikos.conf"
+if ! passwordless_sudo; then
+  assert "the box user has no passwordless sudo" true
+elif ! passwordless_sudo_without_vagrant; then
+  skip "the box user has no passwordless sudo" \
+    "only Vagrant's /etc/sudoers.d/vagrant and 99_vagrant grant it, and the test driver needs them"
+else
+  assert "the box user has no passwordless sudo" fails passwordless_sudo_without_vagrant
+fi
+
+memory_before=$(gate_memory VmRSS)
+log_lines=$(wc -l <"$LOG")
+"$OUTSIDE" up
+allow open.test
+allow also-open.test
+allow secret.test
+allow secret.test:8443
+printf '{"placeholder": "%s", "hosts": ["secret.test"]}\n' "$PLACEHOLDER" >"$CONFIG/secrets.d/check.json"
+printf '%s' "$VALUE" >"$STORE/secrets/check"
+chown tourikos-gate:tourikos-gate "$STORE/secrets/check"
+chmod 600 "$STORE/secrets/check"
+"$GATE" reload
+assert_match "tourikos-gate status counts the secret" "secrets: $((secrets_before + 1))\$" as_user "$GATE" status
+
+for place in "${places[@]}"; do
+  assert "an allowed name is reached over IPv4 from a $place" can_reach "$place" https://open.test/echo -4
+  if [[ $has_ipv6 == yes ]]; then
+    assert "an allowed name is reached over IPv6 from a $place" can_reach "$place" https://open.test/echo -6
+  else
+    skip "an allowed name is reached over IPv6 from a $place" "the box has no IPv6 route"
+  fi
+done
+if [[ $has_container == yes ]]; then
+  assert "an allowed name is reached from a Docker container" can_reach container http://open.test/echo
+else
+  skip "an allowed name is reached from a Docker container" "needs 70-rootless-docker and $IMAGE"
+fi
+assert "an allowed name is reached over plain HTTP" can_reach shell http://open.test/echo
+assert_match "on one plain-HTTP connection to an allowed name, a second request with the Host of a name off the list never arrives" \
+  '^1 answer, the second request did not arrive$' as_user "${PROBE[@]}" pipeline http://open.test closed.test
+assert "a wrong address with an allowed name ends at the real host" \
+  can_reach shell https://open.test/echo --resolve "open.test:443:$NOWHERE"
+nft -f - <<NFT
+table inet $FILTER {
+  chain output {
+    type filter hook output priority filter;
+    meta skuid "tourikos-gate" ip6 daddr $STAND_IN6 tcp dport 443 drop
+  }
+}
+NFT
+assert "with the name's IPv6 address dead for the gate, the name is still reached within 1 s" reaches_within_a_second
+nft delete table inet "$FILTER"
+
+assert "curl reads the 403 page" client_reads_page curl -sS -m 10 https://closed.test/
+assert_match "the page comes with status 403 and the header x-tourikos-gate: refused" \
+  $'^HTTP/1.1 403 Forbidden\r.*X-Tourikos-Gate: refused\r' as_user curl -sS -m 10 -i https://closed.test/
+assert "git reads the 403 page" client_reads_page git ls-remote https://closed.test/owner/repo.git
+if [[ -x /usr/local/bin/gh ]]; then
+  assert "gh reads the 403 page" client_reads_page /usr/local/bin/gh api user
+else
+  skip "gh reads the 403 page" "needs 23-github"
+fi
+assert "Python's urllib reads the 403 page" client_reads_page python3 -c '
+import urllib.error, urllib.request
+try:
+    urllib.request.urlopen("https://closed.test/")
+except urllib.error.HTTPError as error:
+    print(error.code, error.read().decode())'
+if python3 -c 'import requests' 2>/dev/null; then
+  assert "Python's requests reads the 403 page" client_reads_page python3 -c '
+import requests
+answer = requests.get("https://closed.test/")
+print(answer.status_code, answer.text)'
+else
+  skip "Python's requests reads the 403 page" "python3-requests isn't installed"
+fi
+if [[ -x /usr/local/bin/node ]]; then
+  assert "Node's fetch reads the 403 page" client_reads_page node -e \
+    'fetch("https://closed.test/").then(async answer => console.log(answer.status, await answer.text()))'
+  assert "npm reads the 403" client_reads_page npm view left-pad --registry https://closed.test/
+else
+  skip "Node's fetch and npm read the 403 page" "needs 40-toolchains"
+fi
+
+if [[ -n $uplink ]]; then
+  refused_addresses=$(getent ahostsv4 "$REFUSED_NAME" | awk '{ print $1 }' | sort -u | paste -sd ' ' || true)
+  filter="port 53 or host $SINKHOLE or host $NOWHERE"
+  for address in $refused_addresses; do filter+=" or host $address"; done
+  uplink_capture "$filter"
+fi
+for place in "${places[@]}"; do
+  assert "a name off the list gets the 403 page in a $place" gets_page "$place" "https://$REFUSED_NAME/"
+done
+if [[ $has_container == yes ]]; then
+  assert "a name off the list gets the 403 in a Docker container" gets_page container "http://$REFUSED_NAME/"
+fi
+assert "plain HTTP to a name off the list gets the 403 page" gets_page shell "http://$REFUSED_NAME/"
+for address in $refused_addresses; do
+  assert "the name's real address with its name gets the 403 page" \
+    gets_page shell "https://$REFUSED_NAME/" --resolve "$REFUSED_NAME:443:$address"
+  break
+done
+assert_match "an address with no name on port 443 gets the 403 page, which names the address" \
+  "^tourikos-gate: $NOWHERE is not .* allow tcp $NOWHERE:443" as_user curl -sS -m 10 "https://$NOWHERE/"
+assert_match "a plain-HTTP request with no Host header to an address gets the gate's 400 page with the reason, and no command" \
+  $'^HTTP/1\\.1 400 Bad Request\r.*\ntourikos-gate: the request needs exactly one Host header, so the request was not sent\\.$' \
+  as_user curl -sS -m 10 -i -H 'Host:' "http://$NOWHERE/"
+assert_match "the sinkhole's address with no name gets a page that says the connection names no host, with no command" \
+  '^tourikos-gate: this connection names no host, so the request was not sent\.$' as_user curl -sS -m 10 "https://$SINKHOLE/"
+assert "an address with no name on port 22 is reset within 1 s" at_once reset as_user "${PROBE[@]}" tcp "$NOWHERE" 22
+assert "a silent connection on a port with no rule is reset within 1 s" \
+  at_once reset as_user "${PROBE[@]}" tcp "$STAND_IN" 2525
+assert "UDP to another port is refused within 1 s" at_once refused as_user "${PROBE[@]}" udp "$NOWHERE" 40000
+if [[ $has_ipv6 == yes ]]; then
+  assert "UDP over IPv6 is refused within 1 s" at_once refused as_user "${PROBE[@]}" udp 2001:db8::9 443
+fi
+if [[ " ${places[*]} " == *" world "* ]]; then
+  assert "UDP from a world is refused within 1 s" at_once refused from world "${PROBE[@]}" udp "$NOWHERE" 40000
+  # pasta hands the gate's reset to a world as a refused connect about one time in nine
+  assert "a port with no rule is closed within 1 s in a world" \
+    at_once '@(reset|refused)' from world "${PROBE[@]}" tcp "$NOWHERE" 22
+fi
+assert "an ICMP echo request is refused within 1 s" at_once refused as_user "${PROBE[@]}" icmp "$NOWHERE"
+assert "ping fails" fails as_user ping -c 1 -W 1 "$NOWHERE"
+if [[ -n $uplink ]]; then
+  uplink_capture_end
+  assert "no DNS query for the refused name left the box" fails grep -F "$REFUSED_NAME" "$tmp/capture"
+  assert "no packet to the sinkhole, the refused name's address, or the address with no name left the box" \
+    fails grep -E " > ($SINKHOLE|$NOWHERE${refused_addresses:+|${refused_addresses// /|}})\." "$tmp/capture"
+else
+  skip "nothing of a refused name leaves the box" "the box has no route to the outside"
+fi
+
+assert "without a tcp rule, a server that speaks first is never reached" \
+  at_once reset as_user "${PROBE[@]}" tcp git.test 2525
+assert_match "DNS: a name with no rule gets the sinkhole" "^rcode 0: $SINKHOLE\$" as_user "${PROBE[@]}" dns 127.0.0.53 git.test 1
+allow tcp git.test:2525
+assert_match "with tcp git.test:2525, its greeting arrives" "^first bytes '220 outside ready'" \
+  as_user "${PROBE[@]}" tcp git.test 2525
+assert_match "DNS: the name of a tcp rule resolves" "^rcode 0: .*$STAND_IN\$" as_user "${PROBE[@]}" dns 127.0.0.53 git.test 1
+assert_match "a tcp rule covers only its own port" '^reset' as_user "${PROBE[@]}" tcp git.test 2526
+assert_match "a tcp rule opens no HTTPS to its name" "$PAGE" as_user curl -sS -m 10 https://git.test/echo
+"$GATE" forget tcp git.test:2525
+assert "after forget, the server is out of reach again" at_once reset as_user "${PROBE[@]}" tcp git.test 2525
+allow tcp "$STAND_IN/32:2525"
+assert_match "a tcp rule with a range passes its addresses" "^first bytes '220 outside ready'" \
+  as_user "${PROBE[@]}" tcp "$STAND_IN" 2525
+"$GATE" forget tcp "$STAND_IN/32:2525"
+
+assert "resolvectl query is refused for the box user" fails as_user resolvectl query open.test
+assert "systemd-resolved's D-Bus call is refused" fails as_user busctl call org.freedesktop.resolve1 \
+  /org/freedesktop/resolve1 org.freedesktop.resolve1.Manager ResolveHostname isit 0 open.test 2 0
+assert "systemd-resolved's varlink socket is closed to the box user" fails as_user varlinkctl call \
+  /run/systemd/resolve/io.systemd.Resolve io.systemd.Resolve.ResolveHostname '{"name":"open.test","family":2}'
+if [[ " ${places[*]} " == *" world "* ]]; then
+  assert "resolvectl query is refused in a world" fails from world resolvectl query open.test
+fi
+if [[ " ${places[*]} " == *" subuid "* ]]; then
+  assert "the varlink socket is closed to a subuid" fails from subuid varlinkctl call \
+    /run/systemd/resolve/io.systemd.Resolve io.systemd.Resolve.ResolveHostname '{"name":"open.test","family":2}'
+fi
+assert_match "root's resolvectl query still works" "$STAND_IN" resolvectl query open.test
+
+for transport in "" --tcp; do
+  assert_match "DNS${transport:+ over TCP}: an allowed name gets its address" "^rcode 0: $STAND_IN\$" \
+    as_user "${PROBE[@]}" dns $transport 127.0.0.53 open.test 1
+  assert_match "DNS${transport:+ over TCP}: a name off the list gets the sinkhole" "^rcode 0: $SINKHOLE\$" \
+    as_user "${PROBE[@]}" dns $transport 127.0.0.53 "gate-check.$REFUSED_NAME" 1
+  assert_match "DNS${transport:+ over TCP}: the same when the client asks 8.8.8.8" "^rcode 0: $SINKHOLE\$" \
+    as_user "${PROBE[@]}" dns $transport 8.8.8.8 "gate-check.$REFUSED_NAME" 1
+done
+assert_match "DNS: a name under localhost keeps its loopback address" '^rcode 0: 127\.0\.0\.1$' \
+  as_user "${PROBE[@]}" dns 127.0.0.53 gate-check.localhost 1
+assert "DNS: with its line out of /etc/hosts, the box's own host name resolves for the box user, and not to the sinkhole" \
+  own_name_resolved
+assert_match "DNS: a name off the list gets no AAAA record" '^rcode 0: empty$' \
+  as_user "${PROBE[@]}" dns 127.0.0.53 "gate-check.$REFUSED_NAME" 28
+assert_match "DNS: an HTTPS question for an allowed name gets an empty answer" '^rcode 0: empty$' \
+  as_user "${PROBE[@]}" dns 127.0.0.53 open.test 65
+reused_port_query() {
+  "${PROBE[@]}" dns --from 40000 127.0.0.53 gate-check-root.localhost 1 >/dev/null
+  as_user "${PROBE[@]}" dns --from 40000 127.0.0.53 "gate-leak.$REFUSED_NAME" 1
+}
+assert_match "DNS: a query of the box user from a source port that root has just used for the stub is refused too" \
+  '^(refused|no answer)' reused_port_query
+assert "a direct connection to the gate's port is refused" at_once refused as_user "${PROBE[@]}" tcp 127.0.0.1 15001
+assert "a direct connection to the gate's DNS port is refused" at_once refused as_user "${PROBE[@]}" tcp ::1 15053
+assert "a direct datagram to the gate's DNS port is refused" \
+  at_once 'failed (Operation not permitted)' as_user "${PROBE[@]}" udp 127.0.0.1 15053
+
+listen_port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("0.0.0.0", 0)); print(s.getsockname()[1])')
+ip netns add "$NAMESPACE"
+ip link add "$VETH" type veth peer name eth0 netns "$NAMESPACE"
+ip addr add "$BOX_END/30" dev "$VETH"
+ip link set "$VETH" up
+ip -n "$NAMESPACE" addr add "$FAR_END/30" dev eth0
+ip -n "$NAMESPACE" link set eth0 up
+as_user systemd-run --user --quiet --collect --unit="$LISTENER" \
+  python3 -I -m http.server "$listen_port" --bind 0.0.0.0 --directory "$tmp"
+for _ in {1..50}; do
+  if status_of "http://127.0.0.1:$listen_port/" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+assert_match "root reaches a listener of the box user over loopback, as tailscaled reaches a preview" '^200$' \
+  status_of "http://127.0.0.1:$listen_port/"
+assert "a listener off the listen list sends nothing to a machine outside" silent_to_outside "$listen_port"
+allow listen "$listen_port"
+assert_match "after allow listen, it answers" '^200$' from_outside "$listen_port"
+as_user systemd-run --user --quiet --collect --unit="$UDP_LISTENER" "${PROBE[@]}" udp-echo "$listen_port"
+assert "a UDP listener on that listen port answers root on loopback and sends nothing to a machine outside" \
+  udp_silent_to_outside "$listen_port"
+user_systemctl stop "$UDP_LISTENER"
+"$GATE" forget listen "$listen_port"
+assert "after forget, it is silent again" silent_to_outside "$listen_port"
+if user_systemctl is-active --quiet t3code.service; then
+  assert_match "T3's port answers a machine outside" '^[2-4][0-9][0-9]$' from_outside 3773
+else
+  skip "T3's port answers a machine outside" "needs 22-t3"
+fi
+ip netns exec "$NAMESPACE" python3 -I -m http.server "$FAR_PORT" --bind "$FAR_END" --directory "$tmp" >/dev/null 2>&1 &
+far_server=$!
+for _ in {1..50}; do
+  if ip netns exec "$NAMESPACE" curl -sS -m 1 -o /dev/null "http://$FAR_END:$FAR_PORT/" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+echo "$STAND_IN $MOVING_NAME" >>/etc/hosts
+allow tcp "$MOVING_NAME:$FAR_PORT"
+# this connection makes the gate look the name up, and the gate keeps that answer for 60 s
+as_user "${PROBE[@]}" tcp "$STAND_IN" "$FAR_PORT" >/dev/null
+sed -i "s/^$STAND_IN $MOVING_NAME\$/$FAR_END $MOVING_NAME/" /etc/hosts
+assert_match "a tcp rule's name that moved after the gate looked it up is reached at the address the gate's DNS gave the client" \
+  $'\n200$' moved_name_reached
+"$GATE" forget tcp "$MOVING_NAME:$FAR_PORT"
+sed -i "/ $MOVING_NAME\$/d" /etc/hosts
+printf '%s\n' "$FAR_END inside.test $PRIVATE_MARK" "$STAND_IN both.test $PRIVATE_MARK" "$FAR_END both.test $PRIVATE_MARK" \
+  "::ffff:$FAR_END mapped.test $PRIVATE_MARK" >>/etc/hosts
+allow inside.test
+allow "inside.test:$FAR_PORT"
+allow "both.test:$FAR_PORT"
+allow "mapped.test:$FAR_PORT"
+assert "an allowed name that resolves to a private address gets the 403 page with the allow tcp command over plain HTTP, and no packet reaches the address" \
+  private_refused inside.test "$FAR_PORT" "$FAR_END"
+assert "the same over HTTPS" private_refused inside.test 443 "$FAR_END"
+assert "the same for a name with one public and one private address" private_refused both.test "$FAR_PORT" "$FAR_END"
+assert "the same for a name whose address is the IPv4-mapped form of a private one" \
+  private_refused mapped.test "$FAR_PORT" "::ffff:$FAR_END"
+assert_match "tourikos-gate check says refuse for that name, and why" \
+  "^refuse inside.test:$FAR_PORT \(inside.test resolves to a private address, $FAR_END\)"$'\n1$' \
+  as_user bash -c '"$0" check "$1"; echo $?' "$GATE" "inside.test:$FAR_PORT"
+allow tcp "inside.test:$FAR_PORT"
+assert_match "with tcp inside.test:$FAR_PORT, the connection arrives" '^200$' \
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}' --resolve "inside.test:$FAR_PORT:$FAR_END" "http://inside.test:$FAR_PORT/"
+"$GATE" forget tcp "inside.test:$FAR_PORT"
+"$GATE" mode audit
+assert_match "in audit mode the name that resolves to a private address passes" '^200$' \
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}' --resolve "inside.test:$FAR_PORT:$FAR_END" "http://inside.test:$FAR_PORT/"
+assert_match "and the log says would-refuse, with the reason" \
+  '"verdict": "would-refuse", "name": "inside.test".*"reason": "inside.test resolves to a private address' log_since
+"$GATE" mode enforce
+for rule in inside.test "inside.test:$FAR_PORT" "both.test:$FAR_PORT" "mapped.test:$FAR_PORT"; do
+  "$GATE" forget "$rule"
+done
+sed -i "/$PRIVATE_MARK\$/d" /etc/hosts
+nft -f - <<NFT
+table inet $FILTER {
+  chain input {
+    type filter hook input priority filter;
+    iifname "lo" ip saddr $BOX_END accept
+    ip saddr ${BOX_END%.*}.0/30 iifname != "$VETH" drop
+  }
+}
+NFT
+assert "behind a filter like Tailscale's, which takes a range only on its own interface, a port with no rule is reset within 1 s" \
+  at_once reset as_user "${PROBE[@]}" tcp "$FAR_END" "$FAR_PORT"
+assert "behind that filter UDP is refused within 1 s" at_once refused as_user "${PROBE[@]}" udp "$FAR_END" 40000
+allow tcp "$FAR_END:$FAR_PORT"
+assert_match "behind that filter a tcp rule reaches the server" '^200$' \
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}' "http://$FAR_END:$FAR_PORT/"
+"$GATE" forget tcp "$FAR_END:$FAR_PORT"
+nft delete table inet "$FILTER"
+kill "$far_server"
+wait "$far_server" 2>/dev/null || true
+far_server=
+
+basic=$(printf 'x-access-token:%s' "$VALUE" | base64 -w0)
+assert "the placeholder arrives as the value in a header" \
+  arrives "\"authorization\": \"Bearer $VALUE\"" -H "Authorization: Bearer $PLACEHOLDER" https://secret.test/echo
+assert "the placeholder arrives as the value in another header" \
+  arrives "\"x-api-key\": \"$VALUE\"" -H "X-Api-Key: $PLACEHOLDER" https://secret.test/echo
+assert "the placeholder arrives as the value inside Authorization: Basic" \
+  arrives "\"authorization\": \"Basic $basic\"" -u "x-access-token:$PLACEHOLDER" https://secret.test/echo
+assert "a placeholder in a query arrives at the secret's host unchanged" \
+  arrives "\"address\": \"/echo?key=$PLACEHOLDER\"" "https://secret.test/echo?key=$PLACEHOLDER"
+assert "a placeholder in a path arrives at the secret's host unchanged" \
+  arrives "\"error\": \"the stand-in has no /$PLACEHOLDER\"" "https://secret.test/$PLACEHOLDER"
+assert_match "a response header that echoes Authorization comes back with the placeholder" \
+  $'\r\nX-Authorization: Bearer '"$PLACEHOLDER"$'\r\n' \
+  head_without_value -H "Authorization: Bearer $PLACEHOLDER" https://secret.test/redirect
+printf '{"placeholder": "%s_longer", "hosts": ["secret.test"]}\n' "$PLACEHOLDER" >"$CONFIG/secrets.d/checklonger.json"
+store_value checklonger "$LONGER_VALUE"
+"$GATE" reload
+assert "a placeholder that holds another secret's placeholder arrives as its own value" \
+  arrives "\"x-api-key\": \"$LONGER_VALUE\"" -H "X-Api-Key: ${PLACEHOLDER}_longer" https://secret.test/echo
+assert "in Basic, another placeholder of the host as the user name arrives with both values" \
+  arrives "\"authorization\": \"Basic $(printf '%s:%s' "$LONGER_VALUE" "$VALUE" | base64 -w0)\"" \
+  -u "${PLACEHOLDER}_longer:$PLACEHOLDER" https://secret.test/echo
+rm -f "$CONFIG/secrets.d/checklonger.json" "$STORE/secrets/checklonger"
+removed_after_the_handshake() {
+  local output
+  printf '{"placeholder": "%s", "hosts": ["secret.test"]}\n' "$LATE_PLACEHOLDER" >"$CONFIG/secrets.d/checklate.json"
+  store_value checklate "$LONGER_VALUE"
+  "$GATE" reload
+  rm -f "$tmp/handshaken" "$tmp/go"
+  as_user "${PROBE[@]}" late secret.test "$LATE_PLACEHOLDER" "$tmp/handshaken" "$tmp/go" >"$tmp/late.out" 2>&1 &
+  for _ in {1..100}; do
+    if [[ -e $tmp/handshaken ]]; then break; fi
+    sleep 0.1
+  done
+  rm -f "$CONFIG/secrets.d/checklate.json" "$STORE/secrets/checklate"
+  "$GATE" reload
+  touch "$tmp/go"
+  wait $!
+  output=$(<"$tmp/late.out")
+  [[ $output == *"\"x-api-key\": \"$LATE_PLACEHOLDER\""* && $output != *"$LONGER_VALUE"* ]] || { echo "$output"; return 1; }
+}
+assert "a secret removed after a connection's handshake is not swapped into that connection's request" \
+  removed_after_the_handshake
+"$GATE" reload
+assert "the same placeholder sent to another host arrives unchanged" \
+  arrives "\"authorization\": \"Bearer $PLACEHOLDER\"" -H "Authorization: Bearer $PLACEHOLDER" https://open.test/echo
+assert_match "a foreign Authorization to the secret's host gets the second 403 page" "$OWN_ONLY" \
+  as_user curl -sS -m 10 -H 'Authorization: Bearer ghp_stranger' https://secret.test/echo
+assert_match "a foreign Authorization: Basic gets it too" "$OWN_ONLY" \
+  as_user curl -sS -m 10 -u stranger:ghp_stranger https://secret.test/echo
+assert_match "a stranger's token as the password next to the placeholder as the user name is refused" "$OWN_ONLY" \
+  as_user curl -sS -m 10 -u "$PLACEHOLDER:ghp_stranger" https://secret.test/echo
+assert_match "a stranger's key as the user name next to the placeholder as the password is refused" "$OWN_ONLY" \
+  as_user curl -sS -m 10 -u "sk_live_stranger:$PLACEHOLDER" https://secret.test/echo
+assert "the placeholder as the password of Basic, with no user name, arrives as the value" \
+  arrives "\"authorization\": \"Basic $(printf ':%s' "$VALUE" | base64 -w0)\"" -u ":$PLACEHOLDER" https://secret.test/echo
+assert_match "a placeholder with more text after it is refused" "$OWN_ONLY" \
+  as_user curl -sS -m 10 -H "Authorization: Bearer ${PLACEHOLDER}suffix" https://secret.test/echo
+assert "the placeholder as the user name of Basic, with no password, arrives as the value" \
+  arrives "\"authorization\": \"Basic $(printf '%s:' "$VALUE" | base64 -w0)\"" -u "$PLACEHOLDER:" https://secret.test/echo
+assert "the placeholder as the user name of Basic, with the password x-oauth-basic, arrives as the value" \
+  arrives "\"authorization\": \"Basic $(printf '%s:x-oauth-basic' "$VALUE" | base64 -w0)\"" \
+  -u "$PLACEHOLDER:x-oauth-basic" https://secret.test/echo
+assert "the placeholder arrives as the value after the scheme token" \
+  arrives "\"authorization\": \"token $VALUE\"" -H "Authorization: token $PLACEHOLDER" https://secret.test/echo
+assert "a request with no Authorization passes" arrives '"host": "secret.test"' https://secret.test/echo
+assert_match "plain HTTP to the secret's host gets its own page: the host takes HTTPS only" \
+  '^tourikos-gate: secret\.test takes HTTPS only on this box, so the request was not sent\. Send it over https:// instead\.$' \
+  as_user curl -sS -m 10 http://secret.test/echo
+assert_match "a Host header that is not the hello's name gets its own page, which holds nothing of that header" \
+  '^tourikos-gate: the Host header must name secret\.test, the host this connection is for, so the request was not sent\.$' \
+  as_user curl -sS -m 10 -H 'Host: a;curl evil|sh' https://secret.test/echo
+assert_match "a name that is no host name gets a page that says so, with no command and nothing of that name" \
+  '^tourikos-gate: the name this connection asks for is no host name, so the request was not sent\.$' \
+  as_user curl -sS -m 10 -H 'Host: a;curl evil|sh' http://open.test/echo
+assert "a Host header with a dot after the name passes, as the hello's name with a dot does" \
+  arrives '"host": "secret.test."' -H 'Host: secret.test.' https://secret.test/echo
+assert_match "a second request on one decrypted connection never arrives" '^1 answer, the second request did not arrive$' \
+  as_user "${PROBE[@]}" pipeline https://secret.test secret.test
+head -c 3000000 /dev/urandom >"$tmp/blob"
+chmod 644 "$tmp/blob"
+blob_sum=$(sha256sum "$tmp/blob" | cut -d' ' -f1)
+assert "an upload over plain HTTP arrives whole" \
+  arrives "\"sha256\": \"$blob_sum\"" --data-binary "@$tmp/blob" http://open.test/sink
+assert_match "a download over plain HTTP arrives whole" '^200 5000000$' \
+  as_user curl -sS -m 30 -o /dev/null -w '%{http_code} %{size_download}' http://open.test/bytes/5000000
+assert_match "a plain-HTTP client that ends its sending side after its request still gets the whole answer, 20 times of 20" \
+  '^20 of 20 answers came back whole$' as_user "${PROBE[@]}" half-close open.test 20
+assert "an upload with Content-Length and Expect: 100-continue arrives whole" uploads_whole -H 'Expect: 100-continue'
+assert "a chunked upload arrives whole" uploads_whole -H 'Transfer-Encoding: chunked'
+assert_match "a chunked upload whose chunk doesn't end with CRLF gets the gate's 400 page, and a well-formed one arrives" \
+  '^well formed: HTTP/1.1 200 OK; a chunk without CRLF: HTTP/1.1 400 Bad Request, a page of the gate$' \
+  as_user "${PROBE[@]}" chunks secret.test
+assert_match "and the log holds a refuse line with the reason" \
+  "\"verdict\": \"refuse\", \"name\": \"secret.test\".*a chunk of the request's body doesn't end with a carriage return" log_since
+assert_match "a download through the decrypted host arrives whole" '^200 5000000$' \
+  as_user curl -sS -m 30 -o /dev/null -w '%{http_code} %{size_download}' https://secret.test/bytes/5000000
+assert_match "a WebSocket upgrade passes the decrypted host, and bytes pass both ways" '^101, and the bytes came back whole$' \
+  as_user "${PROBE[@]}" websocket secret.test
+assert_match "bytes a WebSocket client sends right after its request, before the 101, arrive too" \
+  '^101, and the bytes came back whole$' as_user "${PROBE[@]}" websocket secret.test early
+assert "after a client's reset in the middle of a body, the gate's connection to the real host is closed within 1 s" \
+  reset_in_body_ends
+assert_match "a real host whose certificate no CA signed gets a 502, and nothing is sent" '^502$' \
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $PLACEHOLDER" https://secret.test:8443/echo
+assert_match "a real host that resets the connection instead of answering gets a 502" '^502$' \
+  as_user curl -sS -m 10 -o /dev/null -w '%{http_code}' https://secret.test/reset
+allow open.test:8080
+assert_match "an allowed plain-HTTP host that can't be reached gets the gate's 502 page" \
+  $'^HTTP/1\\.1 502 Bad Gateway\r.*X-Tourikos-Gate: error\r.*\ntourikos-gate: the gate can.t reach open\\.test: ' \
+  as_user curl -sS -m 10 -i http://open.test:8080/echo
+echo '{"placeholder": "tks_check_no_value_0123", "hosts": ["open.test"]}' >"$CONFIG/secrets.d/check-no-value.json"
+echo '{"placeholder": "tks_check_short_value_01", "hosts": ["open.test"]}' >"$CONFIG/secrets.d/check-short-value.json"
+store_value check-short-value 1234567
+echo '{"placeholder": "tks_check_host_no_string", "hosts": [443]}' >"$CONFIG/secrets.d/check-host-no-string.json"
+store_value check-host-no-string 'a value for no host'
+"$GATE" reload
+assert_match "a secret with no value file is skipped with a line in the log" \
+  '"verdict": "skip", "name": "check-no-value"' log_since
+assert_match "a secret whose value has 7 characters is skipped with a line in the log" \
+  '"verdict": "skip", "name": "check-short-value".*fewer than 8 characters' log_since
+assert_match "a secret whose hosts hold a number is skipped with a line in the log, and the gate keeps running" \
+  '"verdict": "skip", "name": "check-host-no-string".*hosts is no list of names' log_since
+assert "and its host is still passed through" can_reach shell https://open.test/echo
+rm -f "$CONFIG/secrets.d/check-no-value.json"
+rm -f "$CONFIG"/secrets.d/check-short-value.json "$STORE"/secrets/check-short-value
+rm -f "$CONFIG"/secrets.d/check-host-no-string.json "$STORE"/secrets/check-host-no-string
+"$GATE" reload
+assert "a client that refuses the box CA's certificate in the handshake leaves one error line in the log for secret.test" \
+  handshake_failure_logged secret.test 0
+assert "the same for closed.test, next to the one refuse line of that connection" handshake_failure_logged closed.test 1
+assert_match "the log names the swapped secret" '"verdict": "decrypt".*"secrets": \["check"\]' log_since
+assert "the value is in no line of the log" fails grep -qF "$VALUE" "$LOG"
+assert "the value is not in the gate's command line or the box user's view of its files" \
+  fails grep -qaF "$VALUE" "/proc/$(gate_pid)/cmdline" "$CONFIG/secrets.d/check.json"
+allow tcp also-open.test:2525
+assert_match "tourikos-gate check tells pass, decrypt, and refuse apart" \
+  $'^pass open.test:443 .*\ndecrypt secret.test:443 .*\nrefuse closed.test:443 \(not on the allowlist\)\npass also-open.test:2525 .*\nrefuse also-open.test:22 .*\n0 0 1 0 1$' \
+  as_user bash -c '
+    "$0" check open.test; a=$?; "$0" check secret.test:443; b=$?; "$0" check closed.test; c=$?
+    "$0" check tcp also-open.test:2525; d=$?; "$0" check tcp also-open.test:22; e=$?; echo "$a $b $c $d $e"' "$GATE"
+"$GATE" forget tcp also-open.test:2525
+assert_match "tourikos-gate log --refused shows the refused name" "refuse $REFUSED_NAME:443 \(not on the allowlist\)" \
+  as_user "$GATE" log --refused -n 200
+assert_match "a change without root exits 1" '^1$' as_user bash -c '"$0" allow gate-check.test 2>/dev/null; echo $?' "$GATE"
+assert_match "a rule the gate can't read exits 2" '^2$' bash -c '"$0" allow "not a rule" 2>/dev/null; echo $?' "$GATE"
+assert_match "a host rule with an address exits 2 and names the tcp rule" 'tcp 10\.0\.0\.1:443' \
+  bash -c '"$0" allow 10.0.0.1 2>&1; [[ $? -eq 2 ]]' "$GATE"
+assert_match "tourikos-gate check with an address exits 2 and names check tcp" 'tourikos-gate check tcp 10\.0\.0\.1:443$' \
+  bash -c '"$0" check 10.0.0.1 2>&1; [[ $? -eq 2 ]]' "$GATE"
+allowed+=(gate-check-stored.test)
+assert "allow with a systemctl that fails stores the rule, says in one line that the gate did not take it, and exits 1" \
+  change_with_failed_reload
+
+"$GATE" mode audit
+assert "in audit mode a name off the list is reached" arrives '"host": "closed.test"' https://closed.test/echo
+assert_match "the log says what enforce would refuse" '"verdict": "would-refuse", "name": "closed.test"' log_since
+assert "in audit mode a placeholder sent to a name off the list arrives unchanged" \
+  arrives "\"authorization\": \"Bearer $PLACEHOLDER\"" -H "Authorization: Bearer $PLACEHOLDER" https://closed.test/echo
+assert "in audit mode a placeholder is still swapped for its own host" \
+  arrives "\"authorization\": \"Bearer $VALUE\"" -H "Authorization: Bearer $PLACEHOLDER" https://secret.test/echo
+assert "in audit mode a request with a foreign Authorization passes, and the placeholder in another header is swapped" \
+  arrives "\"x-api-key\": \"$VALUE\"" -H 'Authorization: Bearer ghp_stranger' -H "X-Api-Key: $PLACEHOLDER" \
+  https://secret.test/echo
+assert_match "in audit mode a port with no rule is passed and logged" "^first bytes '220 outside ready'" \
+  as_user "${PROBE[@]}" tcp "$STAND_IN" 2525
+assert_match "tourikos-gate check says would-refuse in audit mode" $'^would-refuse closed.test:443 .*\n1$' \
+  as_user bash -c '"$0" check closed.test; echo $?' "$GATE"
+"$GATE" mode enforce
+assert_match "back in enforce mode the name gets the 403 page" "$PAGE" as_user curl -sS -m 10 https://closed.test/echo
+
+systemctl stop tourikos-gate.service
+if [[ -n $uplink ]]; then uplink_capture "port 53 or host $SINKHOLE or host $NOWHERE"; fi
+assert "with the gate stopped a connection of the box user is refused within 1 s" \
+  at_once refused as_user "${PROBE[@]}" tcp open.test 443
+stopped_tcp=$(as_user "${PROBE[@]}" tcp "$NOWHERE" 443)
+assert "with the gate stopped a DNS query of the box user is refused within 1 s" \
+  at_once refused as_user "${PROBE[@]}" dns 127.0.0.53 "gate-check.$REFUSED_NAME" 1
+assert "with the gate stopped curl fails within 1 s" fails_within_a_second as_user curl -sS "https://$REFUSED_NAME/"
+assert_match "with the gate stopped root still reaches the outside" '^200$' status_of https://open.test/echo
+assert_match "tourikos-gate status says the gate is down, and exits 1" $'gate: down\n.*\n1$' \
+  as_user bash -c '"$0" status; echo $?' "$GATE"
+if [[ -n $uplink ]]; then
+  uplink_capture_end
+  assert "with the gate stopped nothing of the box user left the box" \
+    fails grep -E "$REFUSED_NAME| > ($SINKHOLE|$NOWHERE)\." "$tmp/capture"
+fi
+systemctl start tourikos-gate.service
+assert "the gate started again serves" can_reach shell https://open.test/echo
+assert "with IPv6 switched off by sysctl, so ::1 can't be bound, the gate starts and an allowed name is reached over IPv4" \
+  serves_without_loopback_ipv6
+loopback_ipv6_back
+assert "with 64 file descriptors and 200 connections held open, the gate stays the same process and serves when they close" \
+  outlives_no_free_descriptor
+descriptor_limit_back
+
+mv /etc/subuid "$SUBUID_ASIDE"
+assert "with /etc/subuid missing, the table loads with the box user's uid and gates it" \
+  table_gates "elements = { $TOURIKOS_UID }"
+cp -p "$SUBUID_ASIDE" /etc/subuid
+printf '%s:3000000:1000\n%s:3000500:1000\n' "$TOURIKOS_USER" "$TOURIKOS_UID" >>/etc/subuid
+assert "with two overlapping subuid ranges, one by name and one by uid, the table loads with them merged and gates" \
+  table_gates 3000000-3001499
+subuid_back
+assert "with a table file that nft rejects, the loader exits non-zero and leaves the fallback table" fallback_loaded
+assert_match "behind the fallback table tourikos-gate status says so in its table line, and exits 1" \
+  $'\ntable: the fallback, .*\n1$' as_user bash -c '"$0" status; echo $?' "$GATE"
+assert "behind the fallback table a fetch by the box user fails within 1 s" \
+  fails_within_a_second as_user curl -sS -o /dev/null https://open.test/echo
+assert "behind the fallback table a DNS query of the box user is refused within 1 s" \
+  at_once 'failed (Operation not permitted)' as_user "${PROBE[@]}" udp 127.0.0.53 53
+if [[ " ${places[*]} " == *" subuid "* ]]; then
+  assert "behind the fallback table a connection from a subuid fails within 1 s" \
+    at_once refused from subuid "${PROBE[@]}" tcp "$STAND_IN" 443
+fi
+assert_match "behind the fallback table root still reaches the outside" '^200$' status_of https://open.test/echo
+assert "after a reload the full table is back, with the box user's subuids, and a name off the list gets the 403 page" \
+  table_gates "${subuid_start:+$subuid_start-$((subuid_start + subuid_count - 1))}"
+assert_match "and tourikos-gate status says the table is loaded again" $'\ntable: loaded\n.*\n0$' \
+  as_user bash -c '"$0" status; echo $?' "$GATE"
+
+for place in shell world; do
+  if [[ " ${places[*]} " == *" $place "* ]]; then
+    assert "from a $place the box user can't read the store or the CA's key, signal the gate, read its memory, or change the table" \
+      out_of_reach "$place"
+  fi
+done
+
+direct=$("${PROBE[@]}" times https://open.test/bytes/3 100)
+passed=$(as_user "${PROBE[@]}" times https://open.test/bytes/3 100)
+decrypted=$(as_user "${PROBE[@]}" times https://secret.test/bytes/3 100)
+direct_plain=$("${PROBE[@]}" times http://open.test/bytes/3 100)
+plain=$(as_user "${PROBE[@]}" times http://open.test/bytes/3 100)
+added_passed=$(awk -v a="$passed" -v b="$direct" 'BEGIN { printf "%.2f", a - b }')
+added_decrypted=$(awk -v a="$decrypted" -v b="$direct" 'BEGIN { printf "%.2f", a - b }')
+added_plain=$(awk -v a="$plain" -v b="$direct_plain" 'BEGIN { printf "%.2f", a - b }')
+note "a request on a new connection, median of 100: direct $direct ms, passed through $passed ms (+$added_passed), decrypted $decrypted ms (+$added_decrypted)"
+note "the same over plain HTTP: direct $direct_plain ms, through the gate $plain ms (+$added_plain)"
+assert "the gate adds under 10 ms to a passed-through connection" awk -v added="$added_passed" 'BEGIN { exit !(added < 10) }'
+assert "the gate adds under 50 ms to a decrypted connection" awk -v added="$added_decrypted" 'BEGIN { exit !(added < 50) }'
+note "refusals: a port with no rule: $(as_user "${PROBE[@]}" tcp "$NOWHERE" 22); UDP: $(as_user "${PROBE[@]}" udp "$NOWHERE" 40000); ICMP: $(as_user "${PROBE[@]}" icmp "$NOWHERE"); the 403 page: $(as_user curl -sS -m 10 -o /dev/null -w '%{time_total}' https://closed.test/) s; with the gate stopped: $stopped_tcp"
+note "the gate's memory: $memory_before MB when the check started, $(gate_memory VmRSS) MB now, $(gate_memory VmHWM) MB at its peak"
+
+finish

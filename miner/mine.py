@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from causes import QUICK, claim_of, classify, subcause
+from causes import GATE_REFUSAL, QUICK, claim_of, classify, subcause
 
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude" / "projects"
@@ -27,6 +27,7 @@ FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch
 CUT = re.compile(r"\d+ tokens truncated|\[\d+ characters truncated\]|Warning: truncated output \(")
 OUTPUT_FILTER = re.compile(r"\s*(?:2>&1\s*)?(?:\|\s*(?:tail|head|grep|rg|sed|awk|wc|cut|tee)\b|>\s*[^&\s])")
 RERUN_WINDOW = 4
+THREAD_WORLD = re.compile(r"""exec /usr/local/lib/tourikos/world/thread \S+ "\$0" 3<<'(\w+)'\n(.*)\n\1\s*""", re.S)
 EXEC_COMMAND = re.compile(r"""exec_command\(\s*\{\s*["']?cmd["']?\s*:\s*("(?:[^"\\]|\\.)*"|`[^`]*`)""")
 
 
@@ -76,7 +77,12 @@ def excerpt(text: str):
         return text
     middle = text[ERROR_LIMIT // 2 : -ERROR_LIMIT // 2]
     error_lines = [line[:200] for line in middle.splitlines() if ERROR_WORDS.search(line)][:20]
-    return "\n[...]\n".join([text[: ERROR_LIMIT // 2], *error_lines, text[-ERROR_LIMIT // 2 :]])
+    refusals = [
+        match.group()
+        for match in GATE_REFUSAL.finditer(text)
+        if match.end() > ERROR_LIMIT // 2 and match.start() < len(text) - ERROR_LIMIT // 2
+    ][:20]
+    return "\n[...]\n".join([text[: ERROR_LIMIT // 2], *refusals, *error_lines, text[-ERROR_LIMIT // 2 :]])
 
 
 def long_output(output: str):
@@ -136,7 +142,7 @@ def claude_call(session, use_record, use, result_record, result):
         duration=max(0.0, epoch(result_record["timestamp"]) - start),
         exit_code=int(exit_match.group(1)) if exit_match else (0 if tool == "Bash" and not failed else None),
         failed=failed,
-        error=excerpt(output) if failed else "",
+        error=excerpt(output) if failed or GATE_REFUSAL.search(output) else "",
         long_output=long_output(output) if tool == "Bash" else "",
     )
 
@@ -289,7 +295,8 @@ def codex_item_call(session, project, payload, item):
         exit_code = item.get("exit_code")
         exit_code = int(exit_code) if exit_code is not None else None
         failed = item.get("status") == "failed" or bool(exit_code)
-        error = excerpt(item.get("aggregated_output", "")) if failed else ""
+        output = item.get("aggregated_output", "")
+        error = excerpt(output) if failed or GATE_REFUSAL.search(output) else ""
         call = Call("codex", session, project, start, "shell", command, duration, exit_code, failed, error)
         call.long_output = long_output(item.get("aggregated_output", ""))
         return call
@@ -324,7 +331,7 @@ def decode_js_string(literal):
 def set_exit(call, exit_code, output):
     call.exit_code = exit_code
     call.failed = bool(exit_code)
-    call.error = excerpt(output) if exit_code else ""
+    call.error = excerpt(output) if exit_code or GATE_REFUSAL.search(output) else ""
 
 
 def finish_script(call, output):
@@ -457,6 +464,8 @@ OPTIONS_WITH_VALUE = {
     "--repo",
     "-R",
 }
+GATE_COMMANDS = {"tourikos-gate", "tourikos-secret", "tourikos-ssh-key"}
+GATE_FAMILY = "gate commands"
 WAITING = re.compile(
     r"AskUserQuestion|request_user_input|^Agent$|^Task$|wait_agent|t3_thread_wait|t3_background_wait|TaskOutput|ExitPlanMode"
 )
@@ -473,7 +482,8 @@ def family(call: Call):
         return call.tool
     if "sleep" in call.steps and re.search(r"\b(?:for|while|until)\b", call.command):
         return "wait loop"
-    return next((step for step in call.steps if step not in QUICK), call.steps[0] if call.steps else "shell: other")
+    first = next((step for step in call.steps if step not in QUICK), call.steps[0] if call.steps else "shell: other")
+    return GATE_FAMILY if first in GATE_COMMANDS else first
 
 
 def segments(command: str, variables=None):
@@ -625,8 +635,14 @@ def collect(harness, since, until):
             if call.start > 0 and (since is None or call.start >= since) and (until is None or call.start < until)
         ]
     for call in calls:
+        if wrapped := THREAD_WORLD.fullmatch(call.command):
+            call.command = wrapped.group(2)
         call.steps = step_names(call)
         call.family = family(call)
+        # only the gate's 403 page puts an error on a call that didn't fail: curl exits 0 on it, a file read quotes it
+        if call.failed is False and call.error:
+            call.failed = any(step not in QUICK for step in call.steps)
+            call.error = call.error if call.failed else ""
         if call.failed:
             call.cause, call.kind = classify(call)
             call.subcause = subcause(call)

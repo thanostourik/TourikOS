@@ -26,6 +26,7 @@ if [[ ${1:-} == --inside ]]; then
   ip link set lo up
   mount --bind "$dir/resolv.conf" /etc/resolv.conf
   mount --bind "$dir/hosts" /etc/hosts
+  if [[ -d $dir/ssh_config.d ]]; then mount --bind "$dir/ssh_config.d" /etc/ssh/ssh_config.d; fi
   mount -t tmpfs -o mode=1777 tmpfs /tmp/.X11-unix
   # Xvfb compiles its keymap to server-<display>.xkm here, or else in the shared /tmp, and every world is :0
   mount -t tmpfs -o mode=1777 tmpfs /var/lib/xkb
@@ -96,6 +97,8 @@ dns=169.254.1.1
 host_loopback=169.254.1.2
 { echo "nameserver $dns"; grep -E '^(search|options)' /etc/resolv.conf || true; } > "$dir/resolv.conf"
 { echo "$host_loopback host.docker.internal"; cat /etc/hosts; } > "$dir/hosts"
+# an entry that can't be copied, such as a dangling link, is left out
+if [[ -d /etc/ssh/ssh_config.d ]]; then cp -RL /etc/ssh/ssh_config.d "$dir/ssh_config.d" 2> /dev/null || true; fi
 
 port=none
 runtime=$(cat "${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json" 2> /dev/null || true)

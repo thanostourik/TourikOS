@@ -29,13 +29,13 @@ FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check", "preview")
-EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check", "preview"}
+         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check", "preview", "gate")
+EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check", "preview", "gate"}
 SINGLE_ELSEWHERE = {"install-cold", "build"}
 COLD = {"clone", "install-cold"}
 PROVIDES = {"install-cold": "installed", "install-warm": "installed", "build": "built"}
 NEEDS = {"clone": (), "install-cold": (), "merge": (), "install-warm": ("installed",), "build": ("installed",),
-         "edit-check": ("installed",), "preview": ("installed",)}
+         "edit-check": ("installed",), "preview": ("installed",), "gate": ()}
 REPS = 3
 FAST_SECONDS = 2.0
 FAST_REPS = 10
@@ -71,6 +71,10 @@ EDIT_DRIVE = Path(__file__).resolve().parent / "edit.py"
 WORLD = Path("/usr/local/bin/tourikos-world")
 PREVIEW = Path("/usr/local/bin/tourikos-preview")
 PREVIEW_DRIVE = Path(__file__).resolve().parent / "preview.py"
+GATE_DRIVE = Path(__file__).resolve().parent / "gate.py"
+GATE_NUMBERS = ("gate_memory", "gate_direct_seconds", "gate_passed_seconds", "gate_decrypted_seconds", "gate_direct_rate",
+                "gate_passed_rate", "gate_decrypted_rate", "gate_install_seconds", "gate_install_unloaded_seconds",
+                "gate_clone_seconds", "gate_clone_unloaded_seconds")
 
 
 def sh(command, check=True, **kwargs):
@@ -127,6 +131,8 @@ def steps(repo, fs, everywhere=False, box=False):
         found.append(("edit-check", None, "stock"))
     if box and "preview" in profile:
         found.append(("preview", None, "stock"))
+    if box and "gate" in profile:
+        found.append(("gate", None, "stock"))
     if postgres and "start" in tasks:
         found.append(("start", None, "pg-nosync"))
     found.append(("build", None, "tmpfs-out"))
@@ -612,6 +618,8 @@ class Bench:
             return self.edit_check(variant)
         if task == "preview":
             return self.preview(variant)
+        if task == "gate":
+            return self.gate(variant)
         spec = self.spec(task)
         fact = PROVIDES.get(task)
         self.state.discard(fact)
@@ -800,6 +808,27 @@ class Bench:
             result["seconds"] = times["command"] + times["first"]
         return {**context, **result}
 
+    def gate(self, variant):
+        tmp = self.root / "tmp" / "gate"
+        sudo("rm", "-rf", str(tmp))
+        tmp.mkdir(parents=True)
+        spec = {"install": self.profile["install"], "deps": self.profile["deps"], "clone": self.profile["gate"], "tmp": str(tmp)}
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(GATE_DRIVE))} {shlex.quote(json.dumps(spec))}"
+        self.state.discard("installed")
+        sh("sync")
+        context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
+        try:
+            result = self.run.measure(command, self.base, self.env(variant=variant))
+        finally:
+            sh([sys.executable, str(GATE_DRIVE), "down"], check=False)
+        found = dict(re.findall(r"^rig-gate (\S+) (\S+)$", (self.run.dir / result["log"]).read_text(errors="replace"), re.M))
+        result.update({name: float(found[name]) for name in GATE_NUMBERS if name in found},
+                      gate_clone_verdict=found.get("gate_clone_verdict"))
+        result["ok"] = result["exit_code"] == 0 and all(name in found for name in GATE_NUMBERS)
+        if "gate_install_seconds" in found and "gate_install_unloaded_seconds" in found:
+            self.state.add("installed")
+        return {**context, **result}
+
     def hook_outcome(self, wt, log):
         lines = [line for line in (self.run.dir / log).read_text(errors="replace").splitlines()
                  if line.startswith("tourikos: ")]
@@ -882,6 +911,8 @@ def prerequisites(args, items):
         missing.append("86-checks for the edit-check task")
     if any(item["task"] == "preview" for item in items) and not (os.access(WORLD, os.X_OK) and os.access(PREVIEW, os.X_OK)):
         missing.append("80-worlds and 87-previews for the preview task")
+    if any(item["task"] == "gate" for item in items) and not (shutil.which("tourikos-gate") and shutil.which("tourikos-secret")):
+        missing.append("25-gate and 26-secrets for the gate task")
     if any(item["task"] == "browser" for item in items):
         if not os.access(CHROME, os.X_OK):
             missing.append("Google Chrome for the browser task (rig/setup.sh, or 91-browser on a box)")

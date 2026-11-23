@@ -27,7 +27,7 @@ USAGE
 start_unit() {
   local unit=tourikos-tailnet-$1.service
   shift
-  as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$unit" "$@"
+  systemd-run --quiet --collect --expand-environment=no --unit="$unit" "$@"
 }
 
 answers() {
@@ -112,8 +112,8 @@ logtail:
 CONFIG
   start_unit headscale "$binary" serve -c "$state/headscale.yaml"
   answers curl -fsS "http://127.0.0.1:$control/health"
-  as_user "$binary" -c "$state/headscale.yaml" users create check >/dev/null
-  as_user "$binary" -c "$state/headscale.yaml" preauthkeys create --user 1 --reusable -o json |
+  "$binary" -c "$state/headscale.yaml" users create check >/dev/null
+  "$binary" -c "$state/headscale.yaml" preauthkeys create --user 1 --reusable -o json |
     python3 -I -c 'import json, sys; print(json.load(sys.stdin)["key"])' |
     as_user env -C "$state" bash -c 'umask 077 && cat >key'
 }
@@ -123,8 +123,8 @@ start_device() {
   as_user mkdir "$state/device"
   start_unit device tailscaled --tun=userspace-networking --socket="$socket" --statedir="$state/device" \
     --socks5-server="127.0.0.1:$socks"
-  answers as_user tailscale --socket="$socket" status --json
-  as_user tailscale --socket="$socket" up --login-server="http://127.0.0.1:$control" --auth-key="file:$state/key" \
+  answers tailscale --socket="$socket" status --json
+  tailscale --socket="$socket" up --login-server="http://127.0.0.1:$control" --auth-key="file:$state/key" \
     --hostname=device --timeout=60s
 }
 
@@ -193,7 +193,7 @@ down() {
     read -r control socks page <"$state/ports"
     if logged_in_by_up "$control"; then tailscale logout || true; fi
   fi
-  user_systemctl stop "${units[@]}" 2>/dev/null || true
+  systemctl stop "${units[@]}" 2>/dev/null || true
   ip link del "$veth" 2>/dev/null || true
   ip netns del "$namespace" 2>/dev/null || true
   rm -rf "$state"

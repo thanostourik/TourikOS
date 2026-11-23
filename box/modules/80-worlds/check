@@ -5,6 +5,7 @@ LIB=/usr/local/lib/tourikos
 IMAGE=postgres:12.15-alpine3.18
 EVIDENCE=$TOURIKOS_HOME/.local/state/tourikos/evidence
 PLAYWRIGHT_CACHE=$TOURIKOS_HOME/.cache/ms-playwright
+DANGLING_SSH_CONFIG=/etc/ssh/ssh_config.d/tourikos-check-dangling
 bin=$TOURIKOS_HOME/.local/bin
 tmp=$(user_tmpdir)
 cd "$tmp"
@@ -23,6 +24,7 @@ cleanup() {
   done
   if [[ -n $container ]]; then as_user docker rm -f "$container" >/dev/null 2>&1 || true; fi
   if [[ -n $start_program ]]; then rm -f "$start_program"; fi
+  rm -f "$DANGLING_SSH_CONFIG"
   if [[ -n $t3_unit ]]; then user_systemctl stop "$t3_unit" 2>/dev/null || true; fi
   if [[ ${#t3_slices[@]} -gt 0 ]]; then user_systemctl stop "${t3_slices[@]}" 2>/dev/null || true; fi
   for id in "${evidence_worlds[@]}"; do
@@ -334,6 +336,58 @@ fi
 
 assert_match "a world names host.docker.internal" '^169\.254\.1\.2 +host\.docker\.internal$' \
   in_world getent hosts host.docker.internal
+
+ssh_config_copied() {
+  local host world
+  host=$(cd /etc/ssh/ssh_config.d && printf "$TOURIKOS_UID %s\n" *)
+  world=$(in_world bash -c 'cd /etc/ssh/ssh_config.d && stat -c "%u %n" *')
+  [[ $world == "$host" ]] || { printf 'host:\n%s\nworld:\n%s\n' "$host" "$world"; return 1; }
+}
+assert "a world's /etc/ssh/ssh_config.d holds the host's files, owned by the box user" ssh_config_copied
+SSH_CLIENTS='
+o="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+server=tourikos-nobody@host.docker.internal
+for client in ssh scp rsync git; do
+  case $client in
+    ssh) output=$(ssh $o $server true 2>&1) ;;
+    scp) output=$(scp $o /etc/hostname $server:copy 2>&1) ;;
+    rsync) output=$(rsync -e "ssh $o" /etc/hostname $server:copy 2>&1) ;;
+    git) output=$(GIT_SSH_COMMAND="ssh $o" git ls-remote $server:repo 2>&1) ;;
+  esac
+  case $output in
+    *"Permission denied (publickey)"*) echo "$client=denied" ;;
+    *) echo "$client: $output" ;;
+  esac
+done
+'
+if ss -Hltn 'sport = :22' | grep -q .; then
+  assert_match "ssh, scp, rsync, and git over SSH start in a world and reach the box's sshd" \
+    $'^ssh=denied\nscp=denied\nrsync=denied\ngit=denied$' in_world bash -c "$SSH_CLIENTS"
+else
+  skip "ssh, scp, rsync, and git over SSH start in a world" "nothing listens on port 22"
+fi
+starts_without_ssh_config_d() {
+  export -f as_user
+  unshare -m bash -c '
+    mount -t tmpfs tmpfs /etc/ssh &&
+      as_user env TOURIKOS_WORLD_MEMORY_MAX="$1" /usr/local/bin/tourikos-world \
+        sh -c "[ ! -e /etc/ssh/ssh_config.d ] && echo started"' _ "${memory_gib}G"
+}
+assert_match "a world starts on a box with no /etc/ssh/ssh_config.d" '^started$' starts_without_ssh_config_d
+starts_past_dangling_ssh_config() {
+  local host world status=0
+  ln -s /nonexistent "$DANGLING_SSH_CONFIG"
+  world=$(in_world ls /etc/ssh/ssh_config.d 2>&1) || status=$?
+  rm -f "$DANGLING_SSH_CONFIG"
+  host=$(ls /etc/ssh/ssh_config.d)
+  [[ $status -eq 0 && $world == "$host" ]] || { printf 'exit %s\nhost:\n%s\nworld:\n%s\n' "$status" "$host" "$world"; return 1; }
+}
+if [[ -d /etc/ssh/ssh_config.d ]]; then
+  assert "a world starts past a dangling link in /etc/ssh/ssh_config.d, with the folder's other files" \
+    starts_past_dangling_ssh_config
+else
+  skip "a world starts past a dangling link in /etc/ssh/ssh_config.d" "the box has no /etc/ssh/ssh_config.d"
+fi
 container_port_from_world() {
   local port nonce
   port=$(free_port)

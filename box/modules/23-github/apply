@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
+token_dir=$TOURIKOS_HOME/.config/tourikos/github-tokens
+if [[ -d $token_dir ]]; then
+  if as_user rmdir "$token_dir" 2>/dev/null; then
+    changed "removed $token_dir/"
+    if as_user rmdir "${token_dir%/*}" 2>/dev/null; then changed "removed ${token_dir%/*}/"; fi
+  else
+    note "nothing reads $token_dir any more. A human stores each owner's token with: sudo tourikos-secret set" \
+      "github-<owner> --host github.com --host api.github.com --host uploads.github.com --host gist.github.com" \
+      "(the token on standard input), and then deletes the folder."
+  fi
+fi
+
 keyring=/etc/apt/keyrings/githubcli-archive-keyring.gpg
 
 ensure_dir /etc/apt/keyrings 755 root
@@ -29,9 +41,5 @@ ensure_file /usr/local/bin/gh 755 root <"$MODULE_DIR/gh"
 ensure_git_config credential.https://github.com.helper tourikos
 ensure_git_config credential.https://github.com.useHttpPath true
 ensure_git_config url.https://github.com/.insteadOf git@github.com: ssh://git@github.com/
-
-if [[ ! -d $TOURIKOS_HOME/.config ]]; then ensure_dir "$TOURIKOS_HOME/.config" 755 "$TOURIKOS_USER"; fi
-ensure_dir "$TOURIKOS_HOME/.config/tourikos" 755 "$TOURIKOS_USER"
-ensure_dir "$TOURIKOS_HOME/.config/tourikos/github-tokens" 700 "$TOURIKOS_USER"
 
 ensure_instructions

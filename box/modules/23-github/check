@@ -1,18 +1,97 @@
 #!/usr/bin/env bash
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
+GATE=/usr/local/bin/tourikos-gate
+SECRET=/usr/local/bin/tourikos-secret
+OUTSIDE=$BOX_DIR/test/outside
+SECRETS=/etc/tourikos/gate/secrets.d
+VALUES=/var/lib/tourikos-gate/secrets
+LOG=/var/log/tourikos-gate/gate.log
+REPOS=/run/tourikos-outside/git
+TOKEN_DIR=$TOURIKOS_HOME/.config/tourikos/github-tokens
+GITHUB_HOSTS=(--host github.com --host api.github.com --host uploads.github.com --host gist.github.com)
+ALPHA=tourikos-check-alpha
+BETA=tourikos-check-beta
+GAMMA=tourikos-check-gamma
+DELTA=tourikos-check-delta
+GIT_TOKEN=tourikos-check-git-token-$$-$RANDOM
+GAMMA_TOKEN=tourikos-check-gamma-token-$$-$RANDOM
+PLANTED_TOKEN=tourikos-check-planted-token-$$-$RANDOM
+
+[[ -x $GATE && -x $SECRET ]] || die "23-github keeps its tokens in the gate's store: install 25-gate and 26-secrets"
+
 tmp=$(user_tmpdir)
+secrets_added=()
+rules_added=()
+made_config=no
+[[ -d $TOURIKOS_HOME/.config/tourikos ]] || made_config=yes
+cleanup() {
+  local name rule
+  for name in "${secrets_added[@]}"; do "$SECRET" rm "$name" >/dev/null 2>&1 || true; done
+  for rule in "${rules_added[@]}"; do "$GATE" forget "$rule" >/dev/null 2>&1 || true; done
+  rm -f "$TOKEN_DIR/$GAMMA" "$TOKEN_DIR/$DELTA"
+  rmdir "$TOKEN_DIR" 2>/dev/null || true
+  if [[ $made_config == yes ]]; then rmdir "$TOURIKOS_HOME/.config/tourikos" 2>/dev/null || true; fi
+  "$OUTSIDE" down >/dev/null 2>&1 || true
+  _remove_user_tmpdirs
+}
+trap cleanup EXIT
+
+printf '%s\n' "$GAMMA_TOKEN" "$GIT_TOKEN" >"$tmp/tokens"
+
 as_user env -C "$tmp" bash -c '
 umask 077
-mkdir -p .config/tourikos/github-tokens gh-config outside beta-repo push-repo
-printf "fake-thanostourik\n" >.config/tourikos/github-tokens/thanostourik
-printf "fake-client-org\n" >.config/tourikos/github-tokens/client-org
+mkdir -p gh-config outside beta-repo push-repo
 git init -q -b main beta-repo
-git -C beta-repo remote add origin https://github.com/client-org/next-web.git
+git -C beta-repo remote add origin https://github.com/tourikos-check-beta/next-web.git
 git init -q -b main push-repo
 git -C push-repo remote add origin https://github.com/octocat/hello-world.git
 git -C push-repo -c user.name=tourikos -c user.email=tourikos@localhost commit -q --allow-empty -m check
 '
+
+placeholder_of() {
+  python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["placeholder"])' "$SECRETS/$1.json"
+}
+
+add_secret() {
+  local name=$1 value=$2
+  shift 2
+  secrets_added+=("$name")
+  printf '%s' "$value" | "$SECRET" set "$name" "$@" >/dev/null
+}
+
+value_sum() {
+  sha256sum <"$VALUES/github-$GAMMA"
+}
+
+plant_token_files() {
+  local owner
+  as_user mkdir -p "$TOKEN_DIR"
+  as_user chmod 700 "$TOKEN_DIR"
+  for owner in "$GAMMA" "$DELTA"; do
+    printf '%s\n' "$PLANTED_TOKEN" | as_user tee "$TOKEN_DIR/$owner" >/dev/null
+    as_user chmod 600 "$TOKEN_DIR/$owner"
+  done
+}
+
+empty_token_folder_goes() {
+  as_user mkdir -p "$TOKEN_DIR"
+  "$MODULE_DIR/apply" | grep -Fx "changed: removed $TOKEN_DIR/" && [[ ! -e $TOKEN_DIR ]]
+}
+
+planted_token_files_unread() {
+  local output sum
+  sum=$(value_sum)
+  plant_token_files
+  output=$("$MODULE_DIR/apply" 2>&1) || { printf '%s\n' "$output"; return 1; }
+  printf '%s\n' "$output"
+  if grep -q '^changed: ' <<<"$output"; then return 1; fi
+  [[ $(grep -c "^note: nothing reads $TOKEN_DIR any more\. .*sudo tourikos-secret set github-<owner> ${GITHUB_HOSTS[*]} " \
+    <<<"$output") -eq 1 ]] || return 1
+  [[ ! -e $SECRETS/github-$DELTA.json && ! -e $VALUES/github-$DELTA ]] || { echo "a secret github-$DELTA exists"; return 1; }
+  [[ $(value_sum) == "$sum" ]] || { echo "the value of github-$GAMMA changed"; return 1; }
+  [[ -f $TOKEN_DIR/$GAMMA && -f $TOKEN_DIR/$DELTA ]]
+}
 
 probe() {
   local dir=$1
@@ -43,7 +122,7 @@ refused() {
 ssh_remote_login() {
   local trace status=0 header
   trace=$(probe "$tmp" env GIT_TRACE_CURL=1 GIT_TRACE_REDACT=0 \
-    git ls-remote git@github.com:client-org/tourikos-check-nonexistent.git 2>&1) || status=$?
+    git ls-remote "git@github.com:$BETA/tourikos-check-nonexistent.git" 2>&1) || status=$?
   if [[ $status -ne 128 ]]; then
     printf 'git exited %s, not 128\n%s\n' "$status" "$trace"
     return 1
@@ -52,8 +131,9 @@ ssh_remote_login() {
   base64 -d <<<"${header##* }"
 }
 
-token_file_holds() {
-  [[ $(as_user cat "$tmp/.config/tourikos/github-tokens/$1") == "$2" ]]
+secret_kept() {
+  [[ -f $SECRETS/github-$BETA.json && $(placeholder_of "github-$BETA") == "$beta" &&
+    $(cat "$VALUES/github-$BETA") == "fake-beta-$$" ]]
 }
 
 push_without_token() {
@@ -82,53 +162,106 @@ wrapper_first() {
     [[ $(su -l "$TOURIKOS_USER" -c 'command -v gh') == /usr/local/bin/gh ]]
 }
 
-real_tokens_private() {
-  local folder=$TOURIKOS_HOME/.config/tourikos/github-tokens file
-  [[ $(stat -c '%a %U' "$folder") == "700 $TOURIKOS_USER" ]] || { stat -c '%n %a %U' "$folder"; return 1; }
-  for file in "$folder"/*; do
-    [[ -e $file ]] || continue
-    stat -c '%n %a %U' "$file"
-    [[ $(stat -c '%a %U' "$file") == "600 $TOURIKOS_USER" ]] || return 1
-  done
+log_since() {
+  tail -n "+$((log_lines + 1))" "$LOG"
 }
 
-assert_match "git gives thanostourik/monorepo the thanostourik token" 'password=fake-thanostourik$' \
-  credential_for thanostourik/monorepo.git
-assert_match "git gives client-org/next-web the client-org token" 'password=fake-client-org$' \
-  credential_for client-org/next-web.git
-assert_match "git reads the owner in lowercase" 'password=fake-client-org$' \
-  credential_for Client-Org/spring-api.git
-assert "git gets no credential for an owner without a token, and fails at once" refused octocat/hello-world.git
-assert "git gets no credential for a path that climbs out of the token folder" refused ../../etc/x
-assert_match "an SSH remote is rewritten to HTTPS and sent with the owner's token" \
-  '^x-access-token:fake-client-org$' ssh_remote_login
-assert "git's erase after a rejected token keeps the thanostourik token file" \
-  token_file_holds thanostourik fake-thanostourik
-assert "git's erase after a rejected token keeps the client-org token file" \
-  token_file_holds client-org fake-client-org
-assert "a push with no token fails at once with GIT_TERMINAL_PROMPT=0" push_without_token
+push_from_world() {
+  in_world -C "$tmp/push-repo" env GIT_TERMINAL_PROMPT=0 bash -c '
+placeholder=$(printf "protocol=https\nhost=github.com\npath=%s/check.git\n\n" "$1" | git credential fill |
+  sed -n "s/^password=//p")
+[[ -n $placeholder ]] || { echo "git credential fill gave no placeholder"; exit 1; }
+git push -q "https://x-access-token:$placeholder@git.test/$1/check.git" HEAD:refs/heads/main 2>&1' _ "$ALPHA"
+}
+
+push_arrived() {
+  [[ $(git -C "$REPOS/$ALPHA/check.git" rev-parse main) == $(as_user git -C "$tmp/push-repo" rev-parse HEAD) ]]
+}
+
+foreign_push() {
+  local output status=0
+  output=$(in_world -C "$tmp/push-repo" env GIT_TERMINAL_PROMPT=0 git push -q \
+    "https://x-access-token:a-token-the-box-does-not-hold@git.test/$ALPHA/check.git" HEAD:refs/heads/foreign 2>&1) ||
+    status=$?
+  printf '%s\n' "$output"
+  [[ $status -ne 0 && $output == *"tourikos-gate: git.test takes only the box's own credentials"* ]]
+}
+
+anonymous_clone() {
+  in_world -C "$tmp" env GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 https://github.com/octocat/Hello-World.git hello &&
+    [[ -f $tmp/hello/README ]]
+}
+
+no_token_in_files() {
+  ! grep -rlsFf "$tmp/tokens" "$tmp" "$TOURIKOS_HOME/.config" "$TOURIKOS_HOME/.gitconfig" \
+    "$TOURIKOS_HOME/.git-credentials" --exclude=tokens
+}
+
+secrets_added+=("github-$DELTA")
+add_secret "github-$GAMMA" "$GAMMA_TOKEN" "${GITHUB_HOSTS[@]}"
+assert "apply removes an empty token folder" empty_token_folder_goes
+assert "apply reads no token file the box user planted: no new secret, an existing secret's value as it was, the files left, and one note with the command a human runs" \
+  planted_token_files_unread
+assert "with the planted files still there, a second apply passes with the same result" planted_token_files_unread
+
+OUTSIDE_GIT_TOKEN=$GIT_TOKEN "$OUTSIDE" up
+"$GATE" allow git.test >/dev/null
+rules_added+=(git.test)
+add_secret "github-$ALPHA" "$GIT_TOKEN" "${GITHUB_HOSTS[@]}" --host git.test
+add_secret "github-$BETA" "fake-beta-$$" "${GITHUB_HOSTS[@]}"
+alpha=$(placeholder_of "github-$ALPHA")
+beta=$(placeholder_of "github-$BETA")
+default=
+if [[ -f $SECRETS/github-default.json ]]; then default=$(placeholder_of github-default); fi
+log_lines=$(wc -l <"$LOG")
+
+assert_match "git gives $ALPHA/monorepo the $ALPHA placeholder" "password=$alpha\$" \
+  credential_for "$ALPHA/monorepo.git"
+assert_match "git gives $BETA/next-web the $BETA placeholder" "password=$beta\$" \
+  credential_for "$BETA/next-web.git"
+assert_match "git reads the owner in lowercase" "password=$beta\$" \
+  credential_for Tourikos-Check-Beta/spring-api.git
+assert "git gets no credential for an owner without a secret, and fails at once" refused octocat/hello-world.git
+assert "git gets no credential for a path that climbs out of the store" refused ../../etc/x
+assert_match "an SSH remote is rewritten to HTTPS and sent with the owner's placeholder" \
+  "^x-access-token:$beta\$" ssh_remote_login
+assert "git's erase after a rejected credential keeps the owner's secret" secret_kept
+assert "a push with no credential fails at once with GIT_TERMINAL_PROMPT=0" push_without_token
 
 gh_probe gh-config gh alias set --shell tokenecho 'echo "token=$GH_TOKEN"' >/dev/null
-assert_match "gh in a client-org repo gets the client-org token" '^token=fake-client-org$' \
+assert_match "gh in a $BETA repo gets the $BETA placeholder" "^token=$beta\$" \
   gh_probe beta-repo gh tokenecho
-assert_match "gh -R names the owner" '^token=fake-thanostourik$' \
-  gh_probe beta-repo gh tokenecho -R thanostourik/monorepo
-assert_match "gh --repo= names the owner" '^token=fake-thanostourik$' \
-  gh_probe beta-repo gh tokenecho --repo=thanostourik/monorepo
-assert_match "gh reads GH_REPO outside any repo" '^token=fake-thanostourik$' \
-  gh_probe outside env GH_REPO=thanostourik/site gh tokenecho
-assert_match "gh reads the owner from an API path" '^token=fake-client-org$' \
-  gh_probe outside gh tokenecho repos/client-org/next-web/pulls
-assert_match "gh ignores an argument whose owner has no token" '^token=fake-client-org$' \
+assert_match "gh -R names the owner" "^token=$alpha\$" \
+  gh_probe beta-repo gh tokenecho -R "$ALPHA/monorepo"
+assert_match "gh --repo= names the owner" "^token=$alpha\$" \
+  gh_probe beta-repo gh tokenecho "--repo=$ALPHA/monorepo"
+assert_match "gh reads GH_REPO outside any repo" "^token=$alpha\$" \
+  gh_probe outside env GH_REPO="$ALPHA/site" gh tokenecho
+assert_match "gh reads the owner from an API path" "^token=$beta\$" \
+  gh_probe outside gh tokenecho "repos/$BETA/next-web/pulls"
+assert_match "gh ignores an argument whose owner has no secret" "^token=$beta\$" \
   gh_probe beta-repo gh tokenecho feature/x
-assert_match "gh gets no token outside any repo without a default" '^token=$' \
+assert_match "gh outside any repo gets github-default's placeholder, or none without it" "^token=$default\$" \
   gh_probe outside gh tokenecho
 assert_match "gh keeps a token the caller already set" '^token=caller-token$' \
-  gh_probe beta-repo env GH_TOKEN=caller-token gh tokenecho -R thanostourik/monorepo
-assert_match "gh auth token prints the chosen token" '^fake-client-org$' \
+  gh_probe beta-repo env GH_TOKEN=caller-token gh tokenecho -R "$ALPHA/monorepo"
+assert_match "gh auth token prints the chosen placeholder" "^$beta\$" \
   gh_probe beta-repo gh auth token
+
+assert_match "the gate decrypts github.com" '^decrypt github\.com:443 ' "$GATE" check github.com
+assert_match "the gate decrypts api.github.com" '^decrypt api\.github\.com:443 ' "$GATE" check api.github.com
+assert_match "the gate decrypts uploads.github.com" '^decrypt uploads\.github\.com:443 ' \
+  "$GATE" check uploads.github.com
+assert_match "the gate decrypts gist.github.com" '^decrypt gist\.github\.com:443 ' "$GATE" check gist.github.com
+assert "a push from a world with the owner's placeholder reaches git.test" push_from_world
+assert "the push arrived with the owner's real token" push_arrived
+assert_match "the gate swapped the owner's secret into the push" \
+  "\"verdict\": \"decrypt\", \"name\": \"git.test\".*\"secrets\": \\[\"github-$ALPHA\"\\]" log_since
+assert "a push from a world with a token the box doesn't hold gets the gate's refusal" foreign_push
+assert "an anonymous clone from github.com passes the gate from a world" anonymous_clone
+assert_match "the gate decrypted github.com for the clone" '"verdict": "decrypt", "name": "github.com"' log_since
+assert "no file the check's git used holds a token" no_token_in_files
 
 assert "gh is first on PATH for the user manager and for a login shell" wrapper_first
 assert "gh comes from GitHub's repository and is 2.82.1 or newer" gh_is_current
-assert "the real token folder and its files are private to the box user" real_tokens_private
 finish
