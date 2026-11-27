@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import http.client
 import json
 import os
 import signal
@@ -15,18 +14,14 @@ WORLD_LIMIT = 600
 POLL = 0.1
 
 
-def fetch(url):
-    parts = urlsplit(url)
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    started = time.monotonic()
-    connection = kind(parts.hostname, parts.port, timeout=60)
-    try:
-        connection.request("GET", parts.path or "/")
-        response = connection.getresponse()
-        response.read()
-    finally:
-        connection.close()
-    return time.monotonic() - started, response.status
+def fetch(url, *, as_root=False):
+    prefix = ["sudo", "-n"] if as_root else []
+    done = subprocess.run([*prefix, "curl", "-q", "-sS", "--noproxy", "*", "--proto", "=http,https",
+                           "--globoff", "--path-as-is", "--http1.1", "--max-time", "60", "-o", "/dev/null",
+                           "-w", "%{time_total} %{http_code}", "--", url],
+                          check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    seconds, status = done.stdout.split()
+    return float(seconds), int(status)
 
 
 def micros(seconds):
@@ -79,7 +74,8 @@ def outside(spec):
         print(line, end="", flush=True)
         if line.startswith("rig-preview command "):
             url = line.split()[3]
-            seconds, status = fetch(url.rstrip("/") + page_of(spec).path)
+            seconds, status = fetch(url.rstrip("/") + page_of(spec).path,
+                                    as_root=urlsplit(url).hostname != "127.0.0.1")
             print(f"rig-preview first {micros(seconds)} {status}", flush=True)
             world.stdin.write("fetched\n")
             world.stdin.flush()
