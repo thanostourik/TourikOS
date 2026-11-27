@@ -577,7 +577,6 @@ fi
 if [[ ! -x /usr/local/bin/tourikos-world ]]; then
   skip "jobs and waits in a world" 'needs 80-worlds'
   finish_after_default_wait
-  exit
 fi
 
 as_user mkdir -p "$out"
@@ -734,7 +733,6 @@ assert "a running job keeps a Codex thread's world past 30 idle minutes, and onc
 if [[ ! -x $bin/claude || ! -x $bin/codex || ! -x $bin/t3 ]]; then
   skip "a job outlives its tool call in Claude Code and in Codex" "needs 21-harnesses and 22-t3"
   finish_after_default_wait
-  exit
 fi
 
 t3_home=$tmp/t3

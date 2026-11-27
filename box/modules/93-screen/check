@@ -703,7 +703,6 @@ if [[ -n $blocked || $browser == no ]]; then
   skip "tourikos-screen android shows the emulator's screen, a click and a tap in the browser open Settings pages, and the frames per second while the screen scrolls" \
     "${blocked:-needs 91-browser}"
   finish
-  exit
 fi
 
 in_user_manager --unit="$unit_a" -p RuntimeMaxSec=900 env -C "$tmp" TOURIKOS_WORLD_MEMORY_MAX=5G \

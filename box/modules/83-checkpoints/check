@@ -277,12 +277,10 @@ assert "git worktree remove takes the worktree's checkpoints along" worktree_rem
 if [[ ! -x $bin/claude || ! -x $bin/codex ]]; then
   skip "turns through T3" "needs 21-harnesses"
   finish
-  exit
 fi
 if [[ ! -x $bin/t3 ]]; then
   skip "turns through T3" "needs 22-t3"
   finish
-  exit
 fi
 
 worlds=no

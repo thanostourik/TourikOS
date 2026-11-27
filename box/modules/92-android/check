@@ -300,7 +300,6 @@ if [[ -n $blocked ]]; then
   skip "screenrecord records the flow" "$blocked"
   assert "the worlds' ends leave no adb process" worlds_left_nothing
   finish
-  exit
 fi
 boot=$(contents "$dir/a-boot")
 boot=${boot:-0}

@@ -664,7 +664,6 @@ assert_match "a command past its world's limit is killed with 137, and the world
 if [[ ! -x $bin/t3 ]]; then
   skip "Claude Code and Codex run in worlds through T3's instances" "needs 22-t3"
   finish
-  exit
 fi
 
 t3_home=$tmp/t3

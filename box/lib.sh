@@ -500,9 +500,7 @@ prints_nothing() {
 
 finish() {
   echo "$_CHECK_OK ok, $_CHECK_FAILED failed, $_CHECK_SKIPPED skipped"
-  if [[ $_CHECK_FAILED -gt 0 ]]; then
-    exit 1
-  fi
+  exit $((_CHECK_FAILED > 0))
 }
 
 # Named after $$, which a $(user_tmpdir) subshell shares with its script, so the script's

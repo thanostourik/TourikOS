@@ -4,7 +4,6 @@ source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 if [[ ! -x /opt/node-24/bin/node ]]; then
   skip "agent packages" "needs 40-toolchains"
   finish
-  exit 0
 fi
 
 launch_chromium="require('playwright').chromium.launch().then(b => b.version()).then(v => { console.log(v); process.exit(0) })"

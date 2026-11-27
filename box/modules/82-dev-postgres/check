@@ -76,7 +76,6 @@ assert_match "agent sessions get PGHOST, PGUSER, and PGGSSENCMODE" '^127\.0\.0\.
 if [[ ! -x /usr/local/bin/tourikos-world ]]; then
   skip "Postgres in worlds" "needs 80-worlds"
   finish
-  exit
 fi
 
 assert_match "a client outside a git worktree is refused with the reason" 'not in a git worktree, so it has no dev Postgres.*exit 2' \
@@ -198,7 +197,6 @@ assert "a restore to a point still queued exits 0" queued_restore
 if [[ ! -d /srv/mirrors/spring-api.git ]]; then
   skip "spring-api's dump and worktree" "needs the rig mirror"
   finish
-  exit
 fi
 
 spring=$dir/spring-api

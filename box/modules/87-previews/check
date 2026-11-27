@@ -544,7 +544,6 @@ if [[ ! -x /usr/local/bin/tourikos-world || ! -x /usr/local/bin/tourikos-job ]];
   assert "with no preview left, the gateway ends itself after 10 s; the socket still listens, and the next call starts a gateway" \
     gateway_ends_when_idle
   finish
-  exit
 fi
 
 SIDE='
@@ -778,7 +777,6 @@ if [[ ! -x $bin/claude || ! -x $bin/codex || ! -x $bin/t3 ]]; then
   assert "with no preview left, the gateway ends itself after 10 s; the socket still listens, and the next call starts a gateway" \
     gateway_ends_when_idle
   finish
-  exit
 fi
 
 as_user touch "$tmp/tunnel-down"

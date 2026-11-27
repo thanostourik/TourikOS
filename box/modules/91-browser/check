@@ -349,7 +349,6 @@ fi
 if [[ ! -x /usr/local/bin/tourikos-world ]]; then
   skip "the browser in a world" 'needs 80-worlds'
   finish
-  exit
 fi
 
 nonce=$(new_nonce)
