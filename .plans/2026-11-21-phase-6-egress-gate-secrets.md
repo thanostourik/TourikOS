@@ -262,9 +262,10 @@ per line.
 
 - **The default list** ships in `25-gate` as `allow.conf`: the hosts the box's own modules and
   the tools from the transcripts need. T3, GitHub, the model providers, npm, PyPI, crates.io,
-  Maven and Gradle, Docker Hub, Playwright's downloads, Chrome for Testing, and the Android SDK:
-  39 rules, found by running the box in audit mode (step 1's plan, E3). Ubuntu's snap store,
-  apt's sources, and Tailscale need no rule, because snapd, apt, and `tailscaled` run as root.
+  Maven and Gradle, Docker Hub, Playwright's downloads, Google Fonts, Chrome for Testing, and the
+  Android SDK: 41 rules, found by running the box in audit mode (step 1's plan, E3) and by the
+  exit's flows. Ubuntu's snap store, apt's sources, and Tailscale need no rule, because snapd,
+  apt, and `tailscaled` run as root.
 - **The list names where traffic may go, not what it may carry**: `storage.googleapis.com` is on
   it for T3's preview browser and Playwright's Chrome, and that host serves every Google Cloud
   bucket, a stranger's too (Open questions, An allowed host as a mailbox).
