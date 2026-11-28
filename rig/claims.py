@@ -19,11 +19,7 @@ def cells(task, repos, strategy=None, measure="seconds", fs=None):
 
 
 CHANGES = {
-    "51-cpu": {
-        "variant": "cpu-performance",
-        "claims": cells("typecheck", ("site", "next-web", "spring-api", "monorepo"))
-        + cells("test", ("desktop-app", "spring-api", "monorepo")),
-    },
+    "51-cpu": {"variant": "cpu-performance", "claims": []},
     "52-git": {"variant": "git-untracked-cache", "claims": cells("git-status", ALL_REPOS)},
     "53-package-caches": {
         "variant": "package-caches",

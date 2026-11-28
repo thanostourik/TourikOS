@@ -584,8 +584,14 @@ class Bench:
                 if not result["ok"]:
                     raise RuntimeError(f"{self.repo} {self.fs} untimed install-warm under {variant} failed, see {result['log']}")
             if variant == "build-cache" and task == "worktree":
-                result = self.check(self.base, variant)
-                if result["exit_code"] != self.base_check["exit_code"]:
+                # a plain worktree lacks the base's untracked files (convex's .env.local), and turbo hashes them
+                if item["strategy"] == "plain":
+                    result = self.worktree("plain", variant, check=True)
+                    failed = not result["ok"] or not result["check_ok"]
+                else:
+                    result = self.check(self.base, variant)
+                    failed = result["exit_code"] != self.base_check["exit_code"]
+                if failed:
                     raise RuntimeError(f"{self.repo} {self.fs} filling the build cache failed, see {result['log']}")
             yield
         finally:
