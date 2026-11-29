@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import ctypes
+import fcntl
 import glob
 import http.client
 import json
@@ -41,6 +42,7 @@ FAST_SECONDS = 2.0
 FAST_REPS = 10
 LIMIT = 1800
 START_LIMIT = 300
+CHECKS_LIMIT = 900
 POLL = 0.1
 PORT_WAIT = 60
 APT_WAIT = 900
@@ -89,6 +91,24 @@ def output(command):
 
 def sudo(*args, check=True):
     return sh(["sudo", "-n", *args], check=check)
+
+
+def wait_for_checks(worktree):
+    git_dir = sh(["git", "-C", str(worktree), "rev-parse", "--absolute-git-dir"]).stdout.strip()
+    lock = Path(git_dir) / "tourikos" / "check" / "runner.lock"
+    deadline = time.monotonic() + CHECKS_LIMIT
+    idle = 0
+    # twice in a row: the runner creates its lock file a moment before it takes the lock
+    while idle < 2:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the box's checks still run in {worktree} after {CHECKS_LIMIT} s")
+        try:
+            with open(lock) as file:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            idle += 1
+        except OSError:
+            idle = 0
+        time.sleep(0.05)
 
 
 def now_iso():
@@ -749,6 +769,10 @@ class Bench:
         if hooks:
             result.update(self.hook_outcome(wt, result["log"]))
             result["ok"] = result["ok"] and bool(result["hook_line"]) and " failed" not in result["hook_line"]
+        if hooks and (wt / ".git").exists():
+            # the hook's baseline check runs on in the background and writes into the worktree, as the
+            # correctness check and the removal below do
+            wait_for_checks(wt)
         if check and result["ok"]:
             result.update(self.correctness(wt, branch, variant))
             if hooks:

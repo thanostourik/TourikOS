@@ -262,9 +262,9 @@ per line.
 
 - **The default list** ships in `25-gate` as `allow.conf`: the hosts the box's own modules and
   the tools from the transcripts need. T3, GitHub, the model providers, npm, PyPI, crates.io,
-  Maven and Gradle, Docker Hub, Playwright's downloads, Google Fonts, Chrome for Testing, and the
-  Android SDK: 41 rules, found by running the box in audit mode (step 1's plan, E3) and by the
-  exit's flows. Ubuntu's snap store, apt's sources, and Tailscale need no rule, because snapd,
+  Maven and Gradle, Docker Hub, Playwright's downloads, Google Fonts, Convex's local backend,
+  Chrome for Testing, and the Android SDK: 42 rules, found by running the box in audit mode (step
+  1's plan, E3), by the exit's flows, and by Phase 1's stage 3 rig runs. Ubuntu's snap store, apt's sources, and Tailscale need no rule, because snapd,
   apt, and `tailscaled` run as root.
 - **The list names where traffic may go, not what it may carry**: `storage.googleapis.com` is on
   it for T3's preview browser and Playwright's Chrome, and that host serves every Google Cloud
@@ -693,10 +693,16 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
      and no per-call hook was added; the time added to a passed-through and to a decrypted
      connection, the download rate, and the gate's idle memory are reported and become the
      roadmap's targets, provisional like the other VM numbers.
+   - Measured on the coding machine: Phase 1's stage 3 runs, on 2026-11-28. Added to a new
+     connection: 0.04 ms passed through, 1.69 ms decrypted. Downloads: 3616 MiB/s passed through,
+     1321 MiB/s decrypted. Idle memory: 74 MB in the larger run, against the VM's 41 MB. A real
+     install and clone are within their spread. These replace the VM's numbers in the roadmap.
+   - The same runs found a host the default list lacked: `monorepo`' Convex backend asks
+     `version.convex.dev` before it starts. It is on the default list since 2026-11-29 (the gate
+     plan's last section).
 
 ## Blocked
 
-- **The coding machine.** The rig's `gate` numbers on real hardware and a real uplink.
 - **Sudo on the real box.** The box user must not have passwordless sudo. `25-gate`'s check
   fails until it is gone.
 - **Real tokens.** A push to GitHub with a real token for each owner, `gh pr create`, and a real
