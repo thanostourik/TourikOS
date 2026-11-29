@@ -562,6 +562,9 @@ class Gateway:
             print(f"preview port {preview.port} takes no connection for {ACCEPT_PAUSE_SECONDS} s: {error.strerror}",
                   file=sys.stderr, flush=True)
             return
+        # asyncio turns Nagle off only for sockets whose proto is IPPROTO_TCP, and create_server's report 0.
+        # With Nagle on, a reply in several writes waits for the browser's delayed ACK, 40 ms each time.
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         carrying = asyncio.ensure_future(self.carry(preview, connection))
         preview.carries.add(carrying)
         carrying.add_done_callback(preview.carries.discard)

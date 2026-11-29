@@ -40,7 +40,7 @@ esac
 geometry=$(xdotool getdisplaygeometry 2>/dev/null) && [[ -d ${TOURIKOS_WORLD_DIR:-} ]] ||
   fail "there is no display here: run it inside a world"
 socket=$TOURIKOS_WORLD_DIR/$name.sock
-vnc=(-unixsock "$socket" -rfbport 0 -rfbportv6 0 -forever -shared -nopw -always_inject -xd_area 0 -quiet)
+vnc=(-unixsock "$socket" -rfbport 0 -rfbportv6 0 -forever -shared -nopw -always_inject -xd_area 0 -wait 5 -defer 0 -quiet)
 
 if ! tourikos-job list | awk -v name="$name" '$2 == name && $3 == "running" { found = 1 } END { exit !found }'; then
   rm -f "$socket"

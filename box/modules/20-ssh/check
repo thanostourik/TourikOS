@@ -12,6 +12,14 @@ for setting in "passwordauthentication no" "kbdinteractiveauthentication no" "pe
   assert "sshd: $setting" sshd_sets "$setting"
 done
 
+accepts_no_locale() {
+  local accepted
+  accepted=$(sed -n 's/^acceptenv //p' <<<"$config" | paste -sd ' ')
+  [[ $accepted == "COLORTERM NO_COLOR" ]] || { echo "acceptenv: $accepted"; return 1; }
+}
+
+assert "sshd takes no language settings from the connecting computer: of its variables, it accepts only COLORTERM and NO_COLOR" accepts_no_locale
+
 password_refused() {
   local output status=0
   output=$(ssh -o BatchMode=yes -o PubkeyAuthentication=no \
