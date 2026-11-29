@@ -43,6 +43,7 @@ UNITS = ("tourikos-gate.service", "tourikos-gate-table.service")
 PORT = 15001
 DNS_PORT = 15053
 RESOLVER = ("127.0.0.53", 53)
+RESOLV_CONF = "/etc/resolv.conf"
 SINKHOLE = "198.18.0.1"
 LOOPBACKS = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
 SO_ORIGINAL_DST = 80
@@ -1210,11 +1211,29 @@ async def asked_resolver(loop, data, tcp):
             return await loop.sock_recv(resolver, 65535)
 
 
+def search_domains():
+    try:
+        with open(RESOLV_CONF) as file:
+            lines = [line.split() for line in file]
+    except OSError:
+        return set()
+    return {domain.lower().rstrip(".") for words in lines if words[:1] in (["search"], ["domain"])
+            for domain in words[1:]}
+
+
+def own_name_searched(name):
+    head, _, domain = name.partition(".")
+    return head == socket.gethostname().lower().partition(".")[0] and domain in search_domains()
+
+
 async def dns_answer(loop, data, tcp):
     state = STATE
     name, kind, end = question(data)
     if state.mode != "audit" and not state.resolves(name):
-        return own_answer(data, end, SINKHOLE if kind == DNS_A else None)
+        # a lookup of the bare host name asks it under each search domain first; an empty answer, not the sinkhole,
+        # sends the lookup on to the bare name, which systemd-resolved answers with the box's own addresses
+        sinkhole = kind == DNS_A and not own_name_searched(name)
+        return own_answer(data, end, SINKHOLE if sinkhole else None)
     if kind in DNS_HIDING_TYPES:
         return own_answer(data, end)
     answer = await asked_resolver(loop, data, tcp)

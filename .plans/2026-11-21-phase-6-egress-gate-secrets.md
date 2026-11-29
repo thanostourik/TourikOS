@@ -251,7 +251,9 @@ The gate reads the destination the client asked for, then decides in this order.
   from the gate. Three kinds of name are always passed on, because systemd-resolved answers them
   itself and asks no server: `localhost`, every name under it, and the box's own host name. A
   program that looks up its own host name gets the box's address, not the sinkhole. A connection
-  to that address is still judged by the rules.
+  to that address is still judged by the rules. The short host name under a search domain, which
+  such a lookup asks first on a tailnet, gets an empty answer, so the lookup goes on to the bare
+  name.
 - **Audit mode.** Everything passes, to the address the gate resolves for the name, and each
   connection that enforce would refuse is logged as `would-refuse`. DNS is forwarded for every
   name. A placeholder is still swapped only for its own host. Two refusals stay on a decrypted
@@ -722,9 +724,8 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
 ## Blocked
 
 - **Sudo on the real box.** Done on 2026-11-29: the box user has no passwordless sudo, and
-  `25-gate`'s sudo line passes. One other line of it fails on a box logged in to a tailnet: the
-  box's own host name, when `/etc/hosts` lacks it ([exit plan](2026-11-21-phase-6-exit.md),
-  Results, section 15).
+  `25-gate`'s check passes in full, its line on the box's own host name on a tailnet included
+  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15).
 - **Real tokens.** A push to GitHub with a real token for each owner, `gh pr create`, and a real
   API key for one project, such as `monorepo`' TMDB key.
 - **A real tailnet and your devices.** Done on 2026-11-29 for the phone: the preview's URL opened
