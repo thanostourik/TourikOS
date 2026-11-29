@@ -724,7 +724,8 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
 ## Blocked
 
 - **Sudo on the real box.** Done on 2026-11-29: the box user has no passwordless sudo, and
-  `25-gate`'s check passes in full, its line on the box's own host name on a tailnet included
+  `25-gate`'s check passes in full, its line on the box's own host name on a tailnet included.
+  After a reboot, in audit mode, all 29 modules' checks pass
   ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15).
 - **Real tokens.** A push to GitHub with a real token for each owner, `gh pr create`, and a real
   API key for one project, such as `monorepo`' TMDB key.

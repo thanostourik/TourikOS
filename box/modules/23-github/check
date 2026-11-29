@@ -25,6 +25,7 @@ secrets_added=()
 rules_added=()
 made_config=no
 [[ -d $TOURIKOS_HOME/.config/tourikos ]] || made_config=yes
+mode_before=$(cat /etc/tourikos/gate/mode 2>/dev/null || echo enforce)
 cleanup() {
   local name rule
   for name in "${secrets_added[@]}"; do "$SECRET" rm "$name" >/dev/null 2>&1 || true; done
@@ -32,10 +33,12 @@ cleanup() {
   rm -f "$TOKEN_DIR/$GAMMA" "$TOKEN_DIR/$DELTA"
   rmdir "$TOKEN_DIR" 2>/dev/null || true
   if [[ $made_config == yes ]]; then rmdir "$TOURIKOS_HOME/.config/tourikos" 2>/dev/null || true; fi
+  "$GATE" mode "$mode_before" >/dev/null 2>&1 || true
   "$OUTSIDE" down >/dev/null 2>&1 || true
   _remove_user_tmpdirs
 }
 trap cleanup EXIT
+if [[ $mode_before != enforce ]]; then "$GATE" mode enforce; fi
 
 printf '%s\n' "$GAMMA_TOKEN" "$GIT_TOKEN" >"$tmp/tokens"
 

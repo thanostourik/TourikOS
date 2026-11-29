@@ -14,10 +14,12 @@ tmp=$(user_tmpdir)
 known=$tmp/known_hosts
 server=$SERVER_USER@$ADDRESS
 gate_rule=no
+mode_before=
 
 cleanup() {
   if [[ -f $KEYS/$name ]]; then "$COMMAND" rm "$name" >/dev/null 2>&1 || true; fi
   if [[ $gate_rule == yes ]]; then "$GATE" forget tcp "$ADDRESS:22" >/dev/null 2>&1 || true; fi
+  if [[ -n $mode_before ]]; then "$GATE" mode "$mode_before" >/dev/null 2>&1 || true; fi
   if id "$SERVER_USER" >/dev/null 2>&1; then
     for _ in {1..50}; do
       pkill -KILL -u "$SERVER_USER" 2>/dev/null || true
@@ -154,6 +156,8 @@ fails_fast() {
   [[ $output =~ ^status=255\ us=([0-9]+)$ ]] && ((BASH_REMATCH[1] < 1000000)) || { echo "$output"; return 1; }
 }
 if [[ -x $GATE ]]; then
+  mode_before=$(cat /etc/tourikos/gate/mode 2>/dev/null || echo enforce)
+  if [[ $mode_before != enforce ]]; then "$GATE" mode enforce; fi
   assert "with the gate and no tcp rule, ssh from a world to $ADDRESS fails within 1 s" fails_fast
   gate_rule=yes
   "$GATE" allow tcp "$ADDRESS:22" >/dev/null
