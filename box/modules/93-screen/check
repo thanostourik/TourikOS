@@ -310,6 +310,12 @@ fact() {
   sed -n "s/^$2=//p" "$meet/$1" 2>/dev/null | head -n 1 || true
 }
 
+loopback_url() {
+  local url
+  url=$(sed -n 's/^local: //p' "$meet/$1" 2>/dev/null | head -n 1)
+  echo "${url:-$(sed -n 1p "$meet/$1" 2>/dev/null)}"
+}
+
 out_of() {
   cat "$meet/$1" 2>/dev/null || true
 }
@@ -504,7 +510,7 @@ nothing_before() {
 }
 
 prints_url() {
-  [[ $(out_of d/first.exit) == 0 && $(sed -n 1p "$meet/d/first") =~ ^http://127\.0\.0\.1:14[0-9]{3}/vnc\.html\?autoconnect=1\&resize=scale\&reconnect=1$ &&
+  [[ $(out_of d/first.exit) == 0 && $(loopback_url d/first) =~ ^http://127\.0\.0\.1:14[0-9]{3}/vnc\.html\?autoconnect=1\&resize=scale\&reconnect=1$ &&
     $(out_of d/first) == "$(out_of d/preview)" ]] || { out_of d/first; out_of d/first.err; out_of d/preview; return 1; }
 }
 
@@ -580,7 +586,7 @@ android_calm() {
 }
 
 android_url() {
-  [[ $(out_of a/first.exit) == 0 && $port_a =~ ^14[0-9]{3}$ && $port_a != "$port_d" && $(sed -n 1p "$meet/a/first") == "http://127.0.0.1:$port_a$PAGE" ]] ||
+  [[ $(out_of a/first.exit) == 0 && $port_a =~ ^14[0-9]{3}$ && $port_a != "$port_d" && $(loopback_url a/first) == "http://127.0.0.1:$port_a$PAGE" ]] ||
     { out_of a/first; out_of a/first.err; return 1; }
 }
 
@@ -632,7 +638,7 @@ before=$(stream_processes "${cgroup_d:-/none}")
 go call
 wait_for 60 up || true
 streaming=$(stream_processes "${cgroup_d:-/none}")
-url=$(sed -n 1p "$meet/d/first" 2>/dev/null || true)
+url=$(loopback_url d/first)
 port_d=$(sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' <<<"$url")
 command_ms=$(out_of d/first.ms)
 assert "in a world, nothing of the stream runs before the call: no x11vnc, websockify, or scrcpy, and port 6080 is closed" nothing_before
@@ -711,7 +717,7 @@ launcher=$!
 wait_for 600 a-up || true
 boot=$(out_of a/boot)
 boot=${boot:-0}
-url_a=$(sed -n 1p "$meet/a/first" 2>/dev/null || true)
+url_a=$(loopback_url a/first)
 port_a=$(sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' <<<"$url_a")
 read -r device_wide device_high <<<"$(fact a/facts size)" || true
 device_wide=${device_wide:-0}

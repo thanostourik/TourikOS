@@ -63,7 +63,7 @@ if [[ ! -e $CONFIG/allow.d/50-local.conf ]]; then
   ensure_file "$CONFIG/allow.d/50-local.conf" 644 root </dev/null
 fi
 if [[ ! -e $CONFIG/mode ]]; then
-  ensure_file "$CONFIG/mode" 644 root <<<enforce
+  ensure_file "$CONFIG/mode" 644 root <<<audit
 fi
 ensure_file /etc/logrotate.d/tourikos-gate 644 root <"$MODULE_DIR/logrotate"
 

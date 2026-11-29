@@ -529,7 +529,8 @@ class Exit:
         now = uptime()
         found = {}
         for n, cgroup in self.worlds().items():
-            for pid in map(int, (read(f"/sys/fs/cgroup{cgroup}/cgroup.procs") or "").split()):
+            for pid in (int(pid) for procs in Path(f"/sys/fs/cgroup{cgroup}").rglob("cgroup.procs")
+                        for pid in (read(procs) or "").split()):
                 started = start_time(pid)
                 if started is not None and now - started / CLOCK_TICKS >= ANCHOR_AGE:
                     found[pid] = (n, started, process_name(pid))

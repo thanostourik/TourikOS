@@ -11,6 +11,24 @@ All seven exit criteria are met in the test VMs, on 2026-11-22
 ([exit plan](2026-11-21-phase-6-exit.md), Results). The phase stays in progress until the Blocked
 items are done: the coding machine, its sudo, real tokens, a real tailnet, and your servers.
 
+## Decision, 2026-11-29: the internet stays open
+
+The allowlist blocked every page off its list, documentation included: 17% of past page reads by
+this file's own count, and more until a week of audit mode added the hosts the projects need. The
+user decided against that:
+
+- **The gate runs in audit mode.** Every host is reached, and what enforce would refuse is logged
+  as `would-refuse`. A fresh install writes `audit` (`25-gate`'s `apply`); the coding machine was
+  switched with `sudo tourikos-gate mode audit`. Enforce stays available.
+- **Secret files are guarded by hooks, not by the network.** The user's `agent-config`, installed
+  on every machine the user develops on, blocks agents' reads of `.env` files, keys, credential
+  files, and environment dumps before the command runs. A hook judges a command's text, so a
+  program that opens the file itself gets past it; that is the accepted limit.
+- **Unchanged:** placeholders, the swap, the GitHub tokens in the gate, the SSH keys, and the
+  tailnet and LAN blocks. In audit a placeholder is still swapped only for its own host.
+- **What it gives up:** an agent can send what it read, such as code, to any host.
+- Whether the allowlist and its DNS sinkhole go entirely is left open.
+
 ## Goal
 
 Real secrets can live on the box, and an agent can't read them or send them away.
@@ -703,15 +721,20 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
 
 ## Blocked
 
-- **Sudo on the real box.** The box user must not have passwordless sudo. `25-gate`'s check
-  fails until it is gone.
+- **Sudo on the real box.** Done on 2026-11-29: the box user has no passwordless sudo, and
+  `25-gate`'s sudo line passes. One other line of it fails on a box logged in to a tailnet: the
+  box's own host name, when `/etc/hosts` lacks it ([exit plan](2026-11-21-phase-6-exit.md),
+  Results, section 15).
 - **Real tokens.** A push to GitHub with a real token for each owner, `gh pr create`, and a real
   API key for one project, such as `monorepo`' TMDB key.
-- **A real tailnet and your devices.** The preview's URL from your laptop and phone after the box
-  user stopped being the operator, and a world's failed attempt to reach them.
+- **A real tailnet and your devices.** Done on 2026-11-29 for the phone: the preview's URL opened
+  there with no operator, and a world's attempt to reach the laptop failed
+  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). Left: the preview's URL on the
+  laptop.
 - **Your servers.** A `tcp` rule and a key for each server the agents administer.
-- **Real sessions.** A week in audit mode shows which hosts your projects need. Then enforce, and
-  the miner counts the refusals and their retry turns.
+- **Real sessions.** The box runs in audit mode (Decision, 2026-11-29). The log shows which hosts
+  the agents reach; the miner's `refused by the gate` cause stays near zero unless enforce is
+  turned on.
 
 ## Open questions
 
@@ -761,8 +784,7 @@ Open:
   decrypted path's speed. Decide when a host on the list is used that way.
 - **A name hidden inside TLS.** On a passed-through host the gate sees only SNI. A client can ask
   a shared CDN for another site inside the same connection, where the CDN allows it.
-- **Web reading.** 17% of page reads went to hosts an allowlist refuses. Decide from the audit
-  log whether a class of read-only hosts is worth its risk.
+- **Web reading.** Resolved on 2026-11-29: every host is reached (Decision, 2026-11-29).
 - **An allowlist per repo.** One list serves every repo today.
 - **An admin account that isn't the box user.** An agent can change the box user's shell startup
   files, and so catch a sudo password you type there. Running `box/install` from a root login
