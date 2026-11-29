@@ -1,5 +1,6 @@
 [Unit]
 Description=TourikOS SSH key agent relay
+StartLimitIntervalSec=0
 Requires=tourikos-ssh-agent.service
 After=tourikos-ssh-agent.service
 

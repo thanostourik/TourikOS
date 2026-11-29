@@ -1,5 +1,6 @@
 [Unit]
 Description=TourikOS SSH key agent
+StartLimitIntervalSec=0
 
 [Service]
 Type=forking
