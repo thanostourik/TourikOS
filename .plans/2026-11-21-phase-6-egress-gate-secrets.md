@@ -44,11 +44,16 @@ same steps as any Linux machine, so that anyone can follow a project's own instr
   `git@github.com:` and `ssh://git@github.com/` to HTTPS, and its `apply` removes the rewrite from
   a box that has it. A world reads `~/.ssh` and reaches `github.com:22`.
 - **`gh` uses the user's own login** (`gh auth login`), for pull requests.
+- **`ssh` uses the user's own keys**: those in `~/.ssh`, and those loaded with plain `ssh-add` into
+  Ubuntu's own key agent. `27-ssh-keys` no longer has a key agent, a relay, or `tourikos-ssh-key`
+  of its own; its agent forgot a key loaded with `ssh-add` whenever its check or an install
+  restarted it ([SSH keys plan](2026-11-21-phase-6-ssh-keys.md), Results, 2026-11-30).
 - **Project keys live in each project's `.env` file**, as on the user's other machines. The hooks
   of the 2026-11-29 decision guard them.
 - **`tourikos-secret`, the swap, and the `github-<owner>` secrets stay installed and unused.** An
   HTTPS remote still gets an owner's placeholder if a human stores one.
-- **What it gives up:** an agent can read the SSH key and the `gh` login, as on the user's laptop.
+- **What it gives up:** an agent can read the SSH key and the `gh` login, and use every key loaded
+  with `ssh-add`, as on the user's laptop.
 
 ## Goal
 
@@ -60,7 +65,8 @@ Real secrets can live on the box, and an agent can't read them or send them away
   placeholder. The gate puts the real value into a request only when the request goes to the host
   the secret belongs to.
 - `git push` and `gh` work as before. The gate holds the GitHub tokens.
-- `ssh` to your servers works with a key the agent can use and can't read.
+- `ssh` to your servers works with the user's own keys (2026-11-30; it was a key the agent can use
+  and can't read).
 - An agent can't reach your laptop, your phone, or the devices on the box's network.
 
 ## Terms
@@ -394,6 +400,9 @@ per line.
 
 ### SSH
 
+Changed on 2026-11-30 (Decision): `ssh` uses the box user's own keys and Ubuntu's own key agent.
+The agent of its own user, the relay, and `tourikos-ssh-key` below are gone.
+
 - **`ssh` doesn't start inside a world today.** Root's files show as owned by `nobody` in the
   world's user namespace, and `ssh` refuses its own config. Step 4 fixes that in the launcher.
 - **Keys live in an agent the box user can use and can't read.** `ssh-agent` runs as its own
@@ -576,7 +585,7 @@ Defined once here, so implementers agree without talking.
 | User | Owner | Home | What runs as it |
 |---|---|---|---|
 | `tourikos-gate` | 1 | `/var/lib/tourikos-gate`, mode 700 | the gate |
-| `tourikos-ssh` | 4 | `/var/lib/tourikos-ssh`, mode 700 | `ssh-agent` and its relay |
+| `tourikos-ssh` | 4 | `/var/lib/tourikos-ssh`, mode 700 | `ssh-agent` and its relay (removed 2026-11-30) |
 
 Both are system users with no login shell.
 
@@ -596,9 +605,9 @@ Both are system users with no login shell.
 | `/etc/tourikos/gate/secrets.d/<name>.json` | 2 writes, 1 reads | `{"placeholder": "...", "hosts": ["..."]}`, mode 644, root's |
 | `/var/lib/tourikos-gate/secrets/<name>` | 2 writes, 1 reads | the value, exactly as given, with no added newline; mode 600, `tourikos-gate`'s |
 | `/usr/local/bin/tourikos-secret` | 2 | the command (Design) |
-| `/var/lib/tourikos-ssh/keys/<name>` | 4 | a private key, mode 600 |
-| `/run/tourikos-ssh/agent.sock` | 4 | the relay socket; `SSH_AUTH_SOCK` |
-| `/usr/local/bin/tourikos-ssh-key` | 4 | the command (Design) |
+| `/var/lib/tourikos-ssh/keys/<name>` | 4 | a private key, mode 600 (removed 2026-11-30) |
+| `/run/tourikos-ssh/agent.sock` | 4 | the relay socket; `SSH_AUTH_SOCK` (removed 2026-11-30: `SSH_AUTH_SOCK` is Ubuntu's agent, `/run/user/<uid>/openssh_agent`) |
+| `/usr/local/bin/tourikos-ssh-key` | 4 | the command (Design) (removed 2026-11-30) |
 | `/usr/local/lib/tourikos/preview-tunnel` | 5 | as in Phase 5, same contract |
 | `/usr/local/lib/tourikos/preview-tunnel-root` | 5 | the root helper |
 | `/etc/sudoers.d/tourikos-preview-tunnel` | 5 | `<box user> ALL=(root) NOPASSWD: /usr/local/lib/tourikos/preview-tunnel-root`, the one command the box user runs as root without a password; `25-gate`'s sudo rule doesn't count it |
@@ -709,7 +718,8 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
    - Pass: both pushes arrive with the real token; both commands print the placeholder; a push
      with another token is refused.
    - Remains for the real box: a push to GitHub with a real token (Blocked).
-4. **SSH works with a key the agent can't read.**
+4. **SSH works with a key the agent can't read.** (2026-11-30: with the user's own key, which the
+   agent can read; the `read` part is dropped, Decision, 2026-11-30.)
    - Measure: the same flow. Each thread runs a command over `ssh` on the VM's own `sshd`, once
      with a `tcp` rule and once without, and tries to read the key.
    - Pass: the command runs with the rule and fails within 1 s without it; the read fails.
@@ -755,7 +765,10 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
   there with no operator, and a world's attempt to reach the laptop failed
   ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). Left: the preview's URL on the
   laptop.
-- **Your servers.** A `tcp` rule and a key for each server the agents administer.
+- **Your servers.** Done on 2026-11-30: nothing to set up per server. Agents use the user's own
+  keys and `~/.ssh/config`, as on any machine, and in audit mode a server needs no `tcp` rule. The
+  user named no server. `ssh` from a world logs in to `github.com` with the user's key loaded by
+  `ssh-add` ([coding-machine plan](2026-11-23-coding-machine.md), step 17).
 - **Real sessions.** The box runs in audit mode (Decision, 2026-11-29). The log shows which hosts
   the agents reach; the miner's `refused by the gate` cause stays near zero unless enforce is
   turned on.

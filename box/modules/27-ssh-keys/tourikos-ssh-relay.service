@@ -1,9 +1,0 @@
-[Unit]
-Description=TourikOS SSH key agent relay
-StartLimitIntervalSec=0
-Requires=tourikos-ssh-agent.service
-After=tourikos-ssh-agent.service
-
-[Service]
-User=tourikos-ssh
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd /run/tourikos-ssh-agent/agent.sock

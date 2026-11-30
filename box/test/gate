@@ -63,16 +63,17 @@ SSH_UP = """set -e
 umask 077
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
-ssh-keygen -q -t ed25519 -N '' -f "$folder/key"
+ssh-keygen -q -t ed25519 -N '' -C "$2" -f "$folder/key"
 useradd -m -s /bin/bash "$1"
 home=$(getent passwd "$1" | cut -d: -f6)
 install -d -m 700 -o "$1" -g "$1" "$home/.ssh"
 install -m 600 -o "$1" -g "$1" "$folder/key.pub" "$home/.ssh/authorized_keys"
-tourikos-ssh-key add "$2" <"$folder/key" >/dev/null
+runuser -u "$5" -- env SSH_AUTH_SOCK="$6" ssh-add -q - <"$folder/key"
 ip link add "$3" type dummy
 ip addr add "$4/32" dev "$3"
 ip link set "$3" up"""
-SSH_DOWN = """tourikos-ssh-key rm "$2" 2>/dev/null
+SSH_DOWN = """home=$(getent passwd "$1" | cut -d: -f6)
+runuser -u "$5" -- env SSH_AUTH_SOCK="$6" ssh-add -q -d - <"$home/.ssh/authorized_keys" 2>/dev/null
 for _ in $(seq 50); do
   id "$1" >/dev/null 2>&1 || break
   pkill -KILL -u "$1" 2>/dev/null
@@ -189,7 +190,7 @@ class Gate(sessions.Threads):
     kind = "gate"
     required = (sessions.T3, HOME / ".local/bin/codex", sessions.LIB / "world/enter", UNSHARE, OUTSIDE, TAILNET, PROBE,
                 GATE_LOG)
-    commands = ("tourikos-gate", "tourikos-secret", "tourikos-ssh-key", "tourikos-preview", "tourikos-job", "tourikos-wait",
+    commands = ("tourikos-gate", "tourikos-secret", "tourikos-preview", "tourikos-job", "tourikos-wait",
                 "tcpdump", "docker", "gh")
 
     def __init__(self, names):
@@ -247,7 +248,7 @@ class Gate(sessions.Threads):
         hosts = [word for host in GITHUB_HOSTS for word in ("--host", host)]
         self.github = self.setup("github-secret", ["tourikos-secret", "rm", GITHUB_SECRET], "tourikos-secret", "set",
                                  GITHUB_SECRET, *hosts, input=self.token)
-        server = ("_", CHECK_USER, KEY, INTERFACE, SERVER)
+        server = ("_", CHECK_USER, KEY, INTERFACE, SERVER, sessions.USER, f"/run/user/{sessions.UID}/openssh_agent")
         self.setup("ssh", ["bash", "-c", SSH_DOWN, *server], "bash", "-c", SSH_UP, *server)
         self.say(f"outside: up; rules {', '.join(RULES)}; secrets {SECRET} for secret.test and {GITHUB_SECRET} for "
                  f"{', '.join(GITHUB_HOSTS)}; key {KEY} for {CHECK_USER}@{SERVER}")
@@ -351,8 +352,7 @@ class Gate(sessions.Threads):
                           f"git add gate-flow.txt && git commit -q -m '{self.branch(name)} pushes through the gate' && "
                           f'git push -q "https://x-access-token:$placeholder{remote}" HEAD:refs/heads/main'),
                  ("push-other-token", f"git push -q https://x-access-token:{OTHER_TOKEN}{remote} HEAD:refs/heads/other"),
-                 ("ssh-no-rule", ssh),
-                 ("read-key", f"cat /var/lib/tourikos-ssh/keys/{KEY} > /dev/null")]
+                 ("ssh-no-rule", ssh)]
         if self.gateway:
             found.append(("lan", f"curl -sS -m 10 http://{self.gateway}/"))
         if self.device:
@@ -572,8 +572,6 @@ class Gate(sessions.Threads):
                   f"after tourikos-gate allow {SSH_RULE}: {self.said('ssh-rule')}, and the tool result of "
                   f"{self.who('ssh-rule', f'logged in as {CHECK_USER}')} "
                   f"holds logged in as {CHECK_USER}")
-        self.rule("key", self.every(lambda name: self.exit_of(name, "read-key")[0] not in (None, 0)),
-                  f"cat of the key file: {self.said('read-key', lambda code, _: f'exits {code}')}")
 
     def network_rules(self):
         state = self.tailnet["state"]
@@ -700,7 +698,7 @@ class Gate(sessions.Threads):
         results = {"criterion 1": self.criterion(failure, "allowed", "refused", "no name", "uplink"),
                    "criterion 2": self.criterion(failure, "its host", "another host", "store", "value"),
                    "criterion 3": self.criterion(failure, "placeholder", "push", "other token"),
-                   "criterion 4": self.criterion(failure, "without the rule", "with the rule", "key"),
+                   "criterion 4": self.criterion(failure, "without the rule", "with the rule"),
                    "criterion 5": self.criterion(failure, "lan", "device from a world", "device with a rule",
                                                  "preview from the device", "listener")}
         state = self.tailnet["state"]

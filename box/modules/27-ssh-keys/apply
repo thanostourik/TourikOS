@@ -2,59 +2,47 @@
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
 UNITS=/etc/systemd/system
-STATE=/var/lib/tourikos-ssh
+OLD_UNITS=(tourikos-ssh-relay.socket tourikos-ssh-relay.service tourikos-ssh-agent.service)
+SOCKET=/run/user/$TOURIKOS_UID/openssh_agent
 
 ensure_packages openssh-client
 
-if ! id tourikos-ssh >/dev/null 2>&1; then
-  useradd --system --user-group --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin tourikos-ssh
-  changed "user tourikos-ssh"
-fi
-ensure_dir "$STATE" 700 tourikos-ssh
-ensure_dir "$STATE/keys" 700 tourikos-ssh
-ensure_file /usr/local/bin/tourikos-ssh-key 755 root <"$MODULE_DIR/tourikos-ssh-key"
-
-ensure_file "$UNITS/tourikos-ssh-agent.service" 644 root <"$MODULE_DIR/tourikos-ssh-agent.service"
-agent_changed=$CHANGED
-ensure_file "$UNITS/tourikos-ssh-relay.service" 644 root <"$MODULE_DIR/tourikos-ssh-relay.service"
-relay_changed=$CHANGED
-ensure_file "$UNITS/tourikos-ssh-relay.socket" 644 root <<UNIT
-[Unit]
-Description=TourikOS SSH key agent relay socket
-
-[Socket]
-ListenStream=/run/tourikos-ssh/agent.sock
-SocketUser=$TOURIKOS_USER
-SocketMode=0600
-
-[Install]
-WantedBy=sockets.target
-UNIT
-socket_changed=$CHANGED
-ensure_dir "$UNITS/sockets.target.wants" 755 root
-ensure_link "$UNITS/sockets.target.wants/tourikos-ssh-relay.socket" "$UNITS/tourikos-ssh-relay.socket"
-if [[ $agent_changed == yes || $relay_changed == yes || $socket_changed == yes ]]; then
-  systemctl daemon-reload
-fi
-if [[ $socket_changed == yes ]] && systemctl is-active --quiet tourikos-ssh-relay.socket; then
-  systemctl stop tourikos-ssh-relay.socket tourikos-ssh-relay.service
-  systemctl start tourikos-ssh-relay.socket
-elif [[ $relay_changed == yes ]]; then
-  systemctl try-restart tourikos-ssh-relay.service
-fi
-if [[ $agent_changed == yes ]]; then
-  systemctl try-restart tourikos-ssh-agent.service
-fi
-if ! systemctl is-active --quiet tourikos-ssh-relay.socket; then
-  systemctl start tourikos-ssh-relay.socket
-  changed "started tourikos-ssh-relay.socket"
-fi
-
 ensure_file /etc/ssh/ssh_config.d/90-tourikos.conf 644 root < <(sed "s/@USER@/$TOURIKOS_USER/" "$MODULE_DIR/ssh.conf")
-ensure_environment SSH_AUTH_SOCK=/run/tourikos-ssh/agent.sock
-ensure_link /etc/systemd/user/ssh-agent.socket /dev/null
-if systemctl is-active --quiet "user@$TOURIKOS_UID.service" && user_systemctl is-active --quiet ssh-agent.socket; then
-  user_systemctl stop ssh-agent.socket ssh-agent.service
-  touch "$_USER_MANAGER_STALE"
-  changed "stopped ssh-agent.socket of $TOURIKOS_USER"
+ensure_environment SSH_AUTH_SOCK="$SOCKET"
+
+ensure_absent /etc/systemd/user/ssh-agent.socket
+if [[ $CHANGED == yes ]] && systemctl is-active --quiet "user@$TOURIKOS_UID.service"; then
+  user_systemctl daemon-reload
+fi
+if ! user_systemctl is-active --quiet ssh-agent.socket; then
+  user_systemctl start ssh-agent.socket
+  changed "started ssh-agent.socket of $TOURIKOS_USER"
+fi
+
+for unit in "${OLD_UNITS[@]}"; do
+  if systemctl is-active --quiet "$unit"; then
+    systemctl stop "$unit"
+    changed "stopped $unit"
+  fi
+done
+ensure_absent "$UNITS/sockets.target.wants/tourikos-ssh-relay.socket"
+removed=no
+for unit in "${OLD_UNITS[@]}"; do
+  ensure_absent "$UNITS/$unit"
+  if [[ $CHANGED == yes ]]; then removed=yes; fi
+done
+if [[ $removed == yes ]]; then systemctl daemon-reload; fi
+ensure_absent /run/tourikos-ssh/agent.sock
+if [[ -d /run/tourikos-ssh ]]; then
+  rmdir /run/tourikos-ssh
+  changed "removed /run/tourikos-ssh/"
+fi
+ensure_absent /usr/local/bin/tourikos-ssh-key
+if [[ -d /var/lib/tourikos-ssh ]]; then
+  rmdir /var/lib/tourikos-ssh/keys /var/lib/tourikos-ssh
+  changed "removed /var/lib/tourikos-ssh/"
+fi
+if id tourikos-ssh >/dev/null 2>&1; then
+  userdel tourikos-ssh
+  changed "removed user tourikos-ssh"
 fi

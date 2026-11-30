@@ -52,22 +52,20 @@ A connection to a port with no rule is reset at once. A name off the list resolv
 
 ## SSH
 
-`ssh`, `scp`, and `git` over SSH use the box's keys through a key agent. You can't read the keys.
+`ssh`, `scp`, and `git` over SSH use the human's keys: those in `~/.ssh`, and those the human
+loaded with `ssh-add` (`ssh-add -l` lists them). A key with a passphrase works only once the human
+has loaded it.
 
-```bash
-tourikos-ssh-key list     # <name> <type> <public key>
-```
-
-A server needs a `tcp` rule, or `ssh` fails with `Connection reset by peer`.
+With the gate in enforce, a server needs a `tcp` rule, or `ssh` fails with `Connection reset by
+peer`.
 
 ## What only a human can do
 
-You can't add a secret, a key, or a host: these need `sudo`. Stop and hand the human the exact
+You can't add a secret or a host: these need `sudo`. Stop and hand the human the exact
 command:
 
 ```bash
 sudo tourikos-secret set <name> --host <host>   # asks for the value, prints the placeholder
 sudo tourikos-gate allow <host>                 # HTTPS and HTTP to that name
 sudo tourikos-gate allow tcp <host>:<port>      # any protocol, such as ssh on 22
-sudo tourikos-ssh-key add <name> < <private key file>
 ```

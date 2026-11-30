@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
-STATE=/var/lib/tourikos-ssh
-KEYS=$STATE/keys
-SOCKET=/run/tourikos-ssh/agent.sock
-COMMAND=/usr/local/bin/tourikos-ssh-key
+SOCKET=/run/user/$TOURIKOS_UID/openssh_agent
 GATE=/usr/local/bin/tourikos-gate
 ADDRESS=192.0.2.22
 SERVER_USER=tourikos-ssh-check
-name=check-$$
 secret=$(mktemp -d)
 tmp=$(user_tmpdir)
 known=$tmp/known_hosts
@@ -16,8 +12,16 @@ server=$SERVER_USER@$ADDRESS
 gate_rule=no
 mode_before=
 
+agent() {
+  as_user env SSH_AUTH_SOCK="$SOCKET" "$@"
+}
+
+agent_pid() {
+  user_systemctl show -p MainPID --value ssh-agent.service
+}
+
 cleanup() {
-  if [[ -f $KEYS/$name ]]; then "$COMMAND" rm "$name" >/dev/null 2>&1 || true; fi
+  agent ssh-add -q -d - <"$secret/key.pub" >/dev/null 2>&1 || true
   if [[ $gate_rule == yes ]]; then "$GATE" forget tcp "$ADDRESS:22" >/dev/null 2>&1 || true; fi
   if [[ -n $mode_before ]]; then "$GATE" mode "$mode_before" >/dev/null 2>&1 || true; fi
   if id "$SERVER_USER" >/dev/null 2>&1; then
@@ -33,10 +37,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ssh-keygen -q -t ed25519 -N '' -C laptop -f "$secret/key"
-ssh-keygen -q -t ed25519 -N 'a passphrase' -f "$secret/locked"
+ssh-keygen -q -t ed25519 -N '' -C "$SERVER_USER" -f "$secret/key"
 ssh-keygen -q -t ed25519 -N '' -f "$secret/stranger"
-read -r key_type key_body _ <"$secret/key.pub"
 useradd -m -s /bin/bash "$SERVER_USER"
 server_home=$(getent passwd "$SERVER_USER" | cut -d: -f6)
 install -d -m 700 -o "$SERVER_USER" -g "$SERVER_USER" "$server_home/.ssh"
@@ -46,27 +48,26 @@ ip link add tourikos-ssh0 type dummy
 ip addr add "$ADDRESS/32" dev tourikos-ssh0
 ip link set tourikos-ssh0 up
 
-refused() {
-  if "$@" >/dev/null 2>&1; then
-    echo "it succeeded"
-    return 1
-  fi
+old_parts_gone() {
+  local path
+  for path in /usr/local/bin/tourikos-ssh-key /var/lib/tourikos-ssh /run/tourikos-ssh \
+    /etc/systemd/system/tourikos-ssh-agent.service /etc/systemd/system/tourikos-ssh-relay.service \
+    /etc/systemd/system/tourikos-ssh-relay.socket /etc/systemd/system/sockets.target.wants/tourikos-ssh-relay.socket \
+    /etc/systemd/user/ssh-agent.socket; do
+    if [[ -e $path || -L $path ]]; then echo "$path is still there"; return 1; fi
+  done
+  if id tourikos-ssh >/dev/null 2>&1; then echo "the user tourikos-ssh is still there"; return 1; fi
 }
+assert "tourikos-ssh-key, its key agent, its relay, its user, and the mask on Ubuntu's ssh-agent.socket are gone" \
+  old_parts_gone
 
-system_user() {
-  local uid home shell
-  IFS=: read -r _ _ uid _ _ home shell < <(getent passwd tourikos-ssh)
-  [[ $uid -lt 1000 && $home == "$STATE" && $shell == /usr/sbin/nologin &&
-    $(stat -c '%a %U' "$STATE" "$KEYS") == $'700 tourikos-ssh\n700 tourikos-ssh' ]] ||
-    { echo "uid $uid, home $home, shell $shell"; stat -c '%a %U %n' "$STATE" "$KEYS"; return 1; }
-}
-assert "tourikos-ssh is a system user with no login shell, and its home and keys folder are 700 and its own" system_user
-assert "tourikos-ssh-key has the module's bytes" cmp "$MODULE_DIR/tourikos-ssh-key" "$COMMAND"
-assert_match "tourikos-ssh-key belongs to root, mode 755" '^755 root$' stat -c '%a %U' "$COMMAND"
-assert_match "the relay socket unit is enabled and listening" $'^enabled\nactive$' \
-  bash -c 'systemctl is-enabled tourikos-ssh-relay.socket; systemctl is-active tourikos-ssh-relay.socket'
-assert_match "the relay socket belongs to the box user, mode 600" "^socket $TOURIKOS_USER 600\$" \
+agent_socket() {
+  user_systemctl is-enabled ssh-agent.socket
+  user_systemctl is-active ssh-agent.socket
   stat -c '%F %U %a' "$SOCKET"
+}
+assert_match "Ubuntu's ssh-agent.socket is enabled and listening for the box user, on a socket only the box user opens" \
+  $'^enabled\nactive\nsocket '"$TOURIKOS_USER"' 600$' agent_socket
 
 client_setting() {
   local config
@@ -78,70 +79,16 @@ assert "ssh as the box user has BatchMode yes and StrictHostKeyChecking accept-n
 assert "ssh in a world has both settings too" client_setting yes accept-new in_world
 assert "ssh as root has neither: BatchMode no and StrictHostKeyChecking ask" client_setting no ask
 assert_match "/etc/environment sets SSH_AUTH_SOCK" "^SSH_AUTH_SOCK=\"$SOCKET\"\$" grep '^SSH_AUTH_SOCK=' /etc/environment
-agent_socket_masked() {
-  [[ $(stat -c '%U %N' /etc/systemd/user/ssh-agent.socket) == "root '/etc/systemd/user/ssh-agent.socket' -> '/dev/null'" &&
-    $(user_systemctl is-enabled ssh-agent.socket 2>&1) == masked ]] && ! user_systemctl is-active --quiet ssh-agent.socket ||
-    { stat -c '%U %N' /etc/systemd/user/ssh-agent.socket; user_systemctl status ssh-agent.socket 2>&1 | head -n 5; return 1; }
-}
-assert "Ubuntu's ssh-agent.socket is masked for every user manager by root's link, and doesn't run for the box user" \
-  agent_socket_masked
 assert_match "the user manager has SSH_AUTH_SOCK" "^$SOCKET\$" in_user_manager printenv SSH_AUTH_SOCK
 assert_match "a world has SSH_AUTH_SOCK" "^$SOCKET\$" in_world printenv SSH_AUTH_SOCK
 
-usage_errors() {
-  local spec words output status
-  for spec in '' add 'add Bad' 'add a b' 'add -x' rm 'list x' frob; do
-    read -ra words <<<"$spec"
-    status=0
-    output=$("$COMMAND" "${words[@]}" 2>"$tmp/usage" </dev/null) || status=$?
-    [[ $status -eq 2 && -z $output ]] && grep -q '^usage: ' "$tmp/usage" ||
-      { echo "'$spec': exit $status, stdout '$output', stderr $(cat "$tmp/usage")"; return 1; }
-  done
+keys_before=$(agent ssh-add -l 2>&1) || true
+loaded() {
+  agent ssh-add -q -t 600 - <"$secret/key" || return
+  agent ssh-add -l | grep -q " $SERVER_USER (ED25519)\$" || { agent ssh-add -l; return 1; }
 }
-assert "tourikos-ssh-key gives exit 2 and the usage for a missing or extra word, a bad name, and an unknown command" usage_errors
-needs_sudo() {
-  local verb status
-  for verb in add rm; do
-    status=0
-    as_user "$COMMAND" "$verb" "$name" </dev/null >"$tmp/out" 2>&1 || status=$?
-    [[ $status -eq 1 && $(cat "$tmp/out") == "tourikos-ssh-key: run with sudo" ]] ||
-      { echo "$verb: exit $status: $(cat "$tmp/out")"; return 1; }
-  done
-}
-assert "add and rm without sudo say to run with sudo" needs_sudo
-
-refused_key() {
-  local message=$1 input=$2 before output status=0
-  before=$(ls -A "$KEYS")
-  output=$("$COMMAND" add "$name" <"$input" 2>&1) || status=$?
-  [[ $status -eq 1 && $output == "tourikos-ssh-key: $message"* && $(ls -A "$KEYS") == "$before" ]] ||
-    { echo "exit $status: $output"; ls -A "$KEYS"; return 1; }
-}
-assert "a key with a passphrase is refused, and nothing is stored" refused_key "the key has a passphrase" "$secret/locked"
-echo "no key here" >"$secret/junk"
-assert "something that is no key is refused, and nothing is stored" refused_key "standard input holds no private key" "$secret/junk"
-
-assert_match "add reads the key from standard input and prints its public key with the name" \
-  "^$key_type ${key_body//+/\\+} $name\$" "$COMMAND" add "$name" <"$secret/key"
-assert_match "the key file is 600 and tourikos-ssh's" '^600 tourikos-ssh$' stat -c '%a %U' "$KEYS/$name"
-assert_match "list, as the box user without sudo, shows the name and the public key" \
-  "(^|"$'\n'")$name $key_type ${key_body//+/\\+}(\$|"$'\n'")" as_user "$COMMAND" list
-
-out_of_reach() {
-  local pid attempt
-  pid=$(systemctl show -p MainPID --value tourikos-ssh-agent.service)
-  [[ $pid -gt 0 ]] || { echo "the agent doesn't run"; return 1; }
-  for attempt in "cat $KEYS/$name" "ls $KEYS" "ls $STATE" \
-    "env SSH_AUTH_SOCK=/run/tourikos-ssh-agent/agent.sock ssh-add -l" \
-    "head -c 1 /proc/$pid/mem" "cat /proc/$pid/environ" "kill -0 $pid"; do
-    if as_user bash -c "$attempt" >/dev/null 2>&1; then
-      echo "the box user could: $attempt"
-      return 1
-    fi
-  done
-}
-assert "the box user can't read the key file, list the keys, use the agent's own socket, read the agent's memory, or signal it" \
-  out_of_reach
+assert "ssh-add loads a key into the box user's agent from standard input" loaded
+pid_before=$(agent_pid)
 
 SSH_TIMED='
 start=$EPOCHREALTIME
@@ -200,35 +147,21 @@ changed_host_key() {
 }
 assert "ssh to a host with a changed key fails without asking, within 5 s" changed_host_key
 
-on_demand() {
-  systemctl stop tourikos-ssh-relay.service tourikos-ssh-agent.service
-  as_user "$COMMAND" list | grep -q "^$name " || { echo "list: $(as_user "$COMMAND" list 2>&1)"; return 1; }
-  systemctl is-active --quiet tourikos-ssh-agent.service || { echo "the agent didn't start"; return 1; }
-}
-assert "with the agent stopped, the first use of the relay starts it with the keys loaded, as after a reboot" on_demand
-
 removed() {
   local output
-  "$COMMAND" rm "$name"
-  [[ ! -e $KEYS/$name ]] || { echo "$KEYS/$name is still there"; return 1; }
-  ! as_user "$COMMAND" list | grep -q "^$name " || { echo "list still shows $name"; return 1; }
+  agent ssh-add -q -d - <"$secret/key.pub" || return
   output=$(in_user_manager ssh -o UserKnownHostsFile="$known" "$server" true 2>&1) || true
   [[ $output == *"Permission denied (publickey)"* ]] || { echo "login: $output"; return 1; }
 }
-assert "rm removes the key file, list no longer shows it, and a login fails at once" removed
+assert "ssh-add -d takes the key out again, and a login fails at once" removed
 
-locked_agent_loses_a_removed_key() {
-  local ask=(env SSH_AUTH_SOCK="$SOCKET" SSH_ASKPASS="$tmp/askpass" SSH_ASKPASS_REQUIRE=force) listed
-  printf '#!/bin/sh\necho lock-%s\n' "$$" >"$tmp/askpass"
-  chmod 755 "$tmp/askpass"
-  "$COMMAND" add "$name" <"$secret/key" >/dev/null
-  as_user "${ask[@]}" ssh-add -x 2>/dev/null || { echo "the box user couldn't lock the agent"; return 1; }
-  "$COMMAND" rm "$name"
-  if as_user "${ask[@]}" ssh-add -X 2>/dev/null; then echo "the agent was still locked"; return 1; fi
-  listed=$(as_user "${ask[@]}" ssh-add -L 2>&1) || true
-  [[ $listed != *"$key_body"* ]] || { echo "the agent still holds the key: $listed"; return 1; }
+untouched() {
+  local keys_after pid_after
+  keys_after=$(agent ssh-add -l 2>&1) || true
+  pid_after=$(agent_pid)
+  [[ $keys_after == "$keys_before" && $pid_after == "$pid_before" && $pid_after -gt 0 ]] ||
+    { echo "before: pid $pid_before, $keys_before"; echo "after: pid $pid_after, $keys_after"; return 1; }
 }
-assert "rm on an agent the box user locked leaves an agent that is unlocked and holds no such key" \
-  locked_agent_loses_a_removed_key
+assert "the agent runs on with the same pid, and holds the same keys as before the check" untouched
 
 finish
