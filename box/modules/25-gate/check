@@ -940,10 +940,12 @@ assert "in audit mode a request with a foreign Authorization passes, and the pla
   https://secret.test/echo
 assert_match "in audit mode a port with no rule is passed and logged" "^first bytes '220 outside ready'" \
   as_user "${PROBE[@]}" tcp "$STAND_IN" 2525
+assert_match "in audit mode UDP to a machine outside is answered" '^answered' as_user "${PROBE[@]}" udp "$STAND_IN" 2525
 assert_match "tourikos-gate check says would-refuse in audit mode" $'^would-refuse closed.test:443 .*\n1$' \
   as_user bash -c '"$0" check closed.test; echo $?' "$GATE"
 "$GATE" mode enforce
 assert_match "back in enforce mode the name gets the 403 page" "$PAGE" as_user curl -sS -m 10 https://closed.test/echo
+assert "back in enforce mode UDP to that machine is refused within 1 s" at_once refused as_user "${PROBE[@]}" udp "$STAND_IN" 2525
 
 systemctl stop tourikos-gate.service
 if [[ -n $uplink ]]; then uplink_capture "port 53 or host $SINKHOLE or host $NOWHERE"; fi

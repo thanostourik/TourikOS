@@ -28,6 +28,27 @@ user decided against that:
   tailnet and LAN blocks. In audit a placeholder is still swapped only for its own host.
 - **What it gives up:** an agent can send what it read, such as code, to any host.
 - Whether the allowlist and its DNS sinkhole go entirely is left open.
+- **UDP is open in audit too** (2026-11-29). The table still dropped every UDP packet but DNS in
+  audit, so T3 Connect's tunnel lost about 3 minutes on each start trying QUIC. In audit the table
+  now lets UDP out; DNS still goes to the gate. Enforce refuses it as before, and
+  `tourikos-gate mode` reloads the table ([coding-machine plan](2026-11-23-coding-machine.md),
+  step 18).
+
+## Decision, 2026-11-30: the box is set up like any other machine
+
+Step 16 asked the user for a GitHub token per owner, stored with a box-only command, and for
+project keys stored the same way. The user decided against that: setting up the box must take the
+same steps as any Linux machine, so that anyone can follow a project's own instructions there.
+
+- **Git reaches GitHub over SSH with the user's own key.** `23-github` no longer rewrites
+  `git@github.com:` and `ssh://git@github.com/` to HTTPS, and its `apply` removes the rewrite from
+  a box that has it. A world reads `~/.ssh` and reaches `github.com:22`.
+- **`gh` uses the user's own login** (`gh auth login`), for pull requests.
+- **Project keys live in each project's `.env` file**, as on the user's other machines. The hooks
+  of the 2026-11-29 decision guard them.
+- **`tourikos-secret`, the swap, and the `github-<owner>` secrets stay installed and unused.** An
+  HTTPS remote still gets an owner's placeholder if a human stores one.
+- **What it gives up:** an agent can read the SSH key and the `gh` login, as on the user's laptop.
 
 ## Goal
 
@@ -192,7 +213,7 @@ One nftables table, `inet tourikos_gate`, loaded by a root service before the ne
 - DNS of the gated uids, UDP and TCP port 53, to any address, is redirected to the gate's DNS
   port, `15053`.
 - Every other packet of the gated uids to anything but loopback is refused: other UDP goes to a
-  closed port, and the rest (ICMP) is rejected.
+  closed port, and the rest (ICMP) is rejected. In audit mode other UDP goes out (Decision).
 - A direct connection to the gate's two ports, without the redirect, is refused.
 - A packet of the gated uids to port 53 that the redirect did not catch is refused. The nat chain
   sees only the first packet of a conntrack entry, so a gated process that sends from a source port
@@ -727,8 +748,9 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
   `25-gate`'s check passes in full, its line on the box's own host name on a tailnet included.
   After a reboot, in audit mode, all 29 modules' checks pass
   ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15).
-- **Real tokens.** A push to GitHub with a real token for each owner, `gh pr create`, and a real
-  API key for one project, such as `monorepo`' TMDB key.
+- **Real tokens.** Dropped on 2026-11-30 (Decision): git uses the user's SSH key, `gh` the user's
+  login, and project keys live in `.env` files. A push and `gh pr create` with that setup work
+  ([coding-machine plan](2026-11-23-coding-machine.md), step 16).
 - **A real tailnet and your devices.** Done on 2026-11-29 for the phone: the preview's URL opened
   there with no operator, and a world's attempt to reach the laptop failed
   ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). Left: the preview's URL on the

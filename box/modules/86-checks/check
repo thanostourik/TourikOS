@@ -1278,8 +1278,7 @@ json.dump(codex(), open(f"{work}-codex.json", "w"))
     'sh=if true; then\n  echo x\n' 'js=const a = {;\n' 'ts=const a: number = ;\n' 'tsx=export const A = () => <div>{</div>;\n'
   python3 -I "$BOX_DIR/stub/anthropic.py" "$tmp/stub-anthropic.log" "$tmp/work-claude.json" >"$tmp/stub-anthropic.port" 2>/dev/null &
   background+=($!)
-  python3 -I "$MODULE_DIR/openai-edits.py" "$BOX_DIR/stub/openai.py" "$tmp/stub-openai.log" "$tmp/work-codex.json" \
-    >"$tmp/stub-openai.port" 2>/dev/null &
+  python3 -I "$BOX_DIR/stub/openai.py" "$tmp/stub-openai.log" "$tmp/work-codex.json" >"$tmp/stub-openai.port" 2>/dev/null &
   background+=($!)
   wait_for_file "$tmp/stub-anthropic.port" || die "the Anthropic stub didn't start"
   wait_for_file "$tmp/stub-openai.port" || die "the OpenAI stub didn't start"
@@ -1292,17 +1291,16 @@ claude = {"driver": "claudeAgent", "config": {"binaryPath": "/usr/local/lib/tour
     {"name": "ANTHROPIC_API_KEY", "value": "tourikos-check"},
     {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
     {"name": "DISABLE_AUTOUPDATER", "value": "1"}]}
-codex = {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}], "config": {"launchArgs": (
+codex = {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}], "config": {"customModels": ["tourikos-stub"], "launchArgs": (
     "-c model_provider=stub -c model_providers.stub.name=stub "
     f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")}}
 json.dump({"providerInstances": {"claudeAgent": claude, "codex": codex}}, open(path, "w"), indent=2)
 ' "$tmp/t3/userdata/settings.json" "$(head -n 1 "$tmp/stub-anthropic.port")" "$(head -n 1 "$tmp/stub-openai.port")"
   chown "$TOURIKOS_USER:" "$tmp/t3/userdata/settings.json"
-  # Codex offers apply_patch only to models of its catalog, and not to those that call tools from code
+  # Codex offers apply_patch only to models of its catalog
   codex_model=$(box "$bin/codex" debug models 2>/dev/null | python3 -I -c '
 import json, sys
-print(next(model["slug"] for model in json.load(sys.stdin)["models"]
-           if model.get("apply_patch_tool_type") and not model.get("tool_mode")))')
+print(next(model["slug"] for model in json.load(sys.stdin)["models"] if model.get("apply_patch_tool_type")))')
   t3_unit=tourikos-check-$MODULE-t3-$$.service
   as_user systemd-run --user --quiet --collect --expand-environment=no --unit="$t3_unit" \
     --working-directory="$tmp" --setenv=T3CODE_HOME="$tmp/t3" \

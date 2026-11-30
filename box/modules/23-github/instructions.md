@@ -1,6 +1,6 @@
 ## GitHub
 
-- `git` and `gh` reach GitHub over HTTPS with the repo owner's token, chosen automatically. They
-  get a placeholder; the box's gate puts the token in. `git@github.com:` remotes become HTTPS.
-- "could not read Username" or a 401 from GitHub means the box has no token for that owner. Say so;
-  don't retry or try to log in.
+- `git` reaches GitHub over SSH with the user's own key, and `gh` uses the user's own login, as on
+  any machine.
+- "Permission denied (publickey)" from GitHub, or `gh` saying nobody is logged in, means a human
+  hasn't set that up on this box. Say so; don't retry or try to log in.

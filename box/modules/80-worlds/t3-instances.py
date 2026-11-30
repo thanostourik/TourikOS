@@ -3,6 +3,11 @@ import os
 import sys
 import tempfile
 
+
+def without_t3_defaults(entry):
+    return {key: value for key, value in (entry or {}).items() if (key, value) != ("sensitive", False)}
+
+
 path, wanted, retired = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
 try:
     with open(path, encoding="utf-8") as file:
@@ -18,6 +23,9 @@ for name, fields in wanted.items():
         if key == "config":
             instance.setdefault("config", {}).update(value)
         elif key == "environment":
+            known = {entry.get("name"): entry for entry in instance.get("environment", [])}
+            value = [known[entry["name"]] if without_t3_defaults(known.get(entry["name"])) == entry else entry
+                     for entry in value]
             ours = {entry["name"] for entry in value}
             instance["environment"] = [entry for entry in instance.get("environment", [])
                                        if entry.get("name") not in ours] + value

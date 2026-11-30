@@ -14,41 +14,84 @@ else:
 YIELD_MS = 30000
 MAX_POLLS = 3
 USAGE = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+NESTED_TOOL = re.compile(r"^### `(\w+)`$", re.M)
+FREEFORM_TOOL = re.compile(r"(\w+)\(input: string\)")
+CALLED_FROM_CODE = re.compile(r"tools\.(\w+)\(")
+RUNNING = re.compile(r'Process running with session ID (\d+)|"session_id":\s*(\d+)')
 
 
 def offered_tools(body):
-    for tool in body.get("tools", []):
+    tools = list(body.get("tools") or [])
+    for item in body.get("input", []):
+        if item.get("type") == "additional_tools":
+            tools += item.get("tools", [])
+    for tool in tools:
         if tool.get("type") == "namespace":
             for inner in tool.get("tools", []):
-                yield f"{tool['name']}__{inner['name']}", {"name": inner["name"], "namespace": tool["name"]}
+                yield f"{tool['name']}__{inner['name']}", dict(inner, namespace=tool["name"])
         elif tool.get("name"):
-            yield tool["name"], {"name": tool["name"]}
+            yield tool["name"], tool
+
+
+def code_mode_tools(tools):
+    code = next((tool for tool in tools.values() if tool["name"] == "exec" and tool.get("type") == "custom"), None)
+    if not code:
+        return None
+    freeform = set(FREEFORM_TOOL.findall(code["description"]))
+    return {name: {"name": name, "type": "custom" if name in freeform else "function", "code": code}
+            for name in NESTED_TOOL.findall(code["description"])}
+
+
+def called(item):
+    if item.get("type") == "function_call":
+        return item.get("name")
+    if item.get("type") == "custom_tool_call":
+        found = CALLED_FROM_CODE.search(item.get("input", "")) if item.get("name") == "exec" else None
+        return found.group(1) if found else item.get("name")
+    return None
 
 
 def output_text(item):
     output = item.get("output", "")
+    if isinstance(output, list):
+        return "".join(part.get("text", "") for part in output if isinstance(part, dict))
     return output if isinstance(output, str) else json.dumps(output)
+
+
+def call(tool, ids, arguments):
+    where = {"name": tool["name"], **({"namespace": tool["namespace"]} if "namespace" in tool else {})}
+    if "code" in tool:
+        code = tool["code"]
+        argument = arguments["input"] if tool["type"] == "custom" else arguments
+        script = (f"// @exec: {json.dumps({'yield_time_ms': 2 * YIELD_MS})}\n"
+                  f"text(await tools.{tool['name']}({json.dumps(argument)}));\n")
+        return {"type": "custom_tool_call", "id": f"ctc_{ids}", "call_id": f"call_{ids}", "name": code["name"],
+                **({"namespace": code["namespace"]} if "namespace" in code else {}), "input": script}
+    if tool.get("type") == "custom":
+        return {"type": "custom_tool_call", "id": f"ctc_{ids}", "call_id": f"call_{ids}", **where,
+                "input": arguments["input"]}
+    return {"type": "function_call", "id": f"fc_{ids}", "call_id": f"call_{ids}", **where,
+            "arguments": json.dumps(arguments)}
 
 
 def next_call(body):
     items = body.get("input", [])
     turn, calls, polls = 0, 0, 0
     for item in items:
-        if item.get("type") == "function_call":
-            if item.get("name") == "write_stdin":
-                polls += 1
-            else:
-                calls, polls = calls + 1, 0
+        name = called(item)
+        if name == "write_stdin":
+            polls += 1
+        elif name:
+            calls, polls = calls + 1, 0
         elif item.get("type") == "message" and item.get("role") == "assistant":
             turn, calls, polls = turn + 1, 0, 0
     tools = dict(offered_tools(body))
+    tools = code_mode_tools(tools) or tools
     last = items[-1] if items else {}
-    running = re.search(r"Process running with session ID (\d+)", output_text(last))
-    if last.get("type") == "function_call_output" and running and polls < MAX_POLLS and "write_stdin" in tools:
-        ids = f"{turn + 1}_{calls}_{polls + 1}"
-        arguments = {"session_id": int(running.group(1)), "chars": "", "yield_time_ms": YIELD_MS}
-        return {"type": "function_call", "id": f"fc_{ids}", "call_id": f"call_{ids}", "name": "write_stdin",
-                "arguments": json.dumps(arguments)}
+    running = RUNNING.search(output_text(last))
+    if last.get("type", "").endswith("call_output") and running and polls < MAX_POLLS and "write_stdin" in tools:
+        arguments = {"session_id": int(running.group(1) or running.group(2)), "chars": "", "yield_time_ms": YIELD_MS}
+        return call(tools["write_stdin"], f"{turn + 1}_{calls}_{polls + 1}", arguments)
     if turn >= len(TURNS) or calls >= len(TURNS[turn]):
         return None
     entry = TURNS[turn][calls]
@@ -59,9 +102,7 @@ def next_call(body):
         arguments = entry["input"]
     if name not in tools:
         return None
-    ids = f"{turn + 1}_{calls + 1}"
-    return dict(tools[name], type="function_call", id=f"fc_{ids}", call_id=f"call_{ids}",
-                arguments=json.dumps(arguments))
+    return call(tools[name], f"{turn + 1}_{calls + 1}", arguments)
 
 
 def reply_item(body):

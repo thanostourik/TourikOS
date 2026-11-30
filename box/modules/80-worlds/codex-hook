@@ -3,9 +3,15 @@
 input=$(< /dev/stdin)
 thread='"session_id":"([A-Za-z0-9._-]+)"'
 command='"tool_input":\{"command":"(([^"\\]|\\.)*)"\}'
-[[ $input == *'"permission_mode":"bypassPermissions"'* && $input == *'"tool_name":"Bash"'* &&
-  $input =~ $thread ]] || exit 0
+transcript='"transcript_path":"([^"\\]+)"'
+[[ $input == *'"tool_name":"Bash"'* && $input =~ $thread ]] || exit 0
 thread=${BASH_REMATCH[1]}
+# T3 0.1.13 runs full-access threads with a granular approval policy, which Codex reports as "default"
+if [[ $input != *'"permission_mode":"bypassPermissions"'* ]]; then
+  [[ $input =~ $transcript ]] || exit 0
+  tac "${BASH_REMATCH[1]}" 2>/dev/null | grep -m1 '"type":"turn_context"' |
+    grep -qF '"sandbox_policy":{"type":"danger-full-access"}' || exit 0
+fi
 [[ $input =~ $command ]] || exit 0
 delimiter=TOURIKOS_COMMAND_$SRANDOM$SRANDOM
 printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"%s"}}}\n' \

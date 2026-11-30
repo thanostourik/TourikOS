@@ -301,11 +301,13 @@ def load_table(user):
     import pwd
     uid = pwd.getpwnam(user).pw_uid
     try:
-        ports = sorted({rule.port for rule in State(False).rules if rule.kind == "listen"})
+        state = State(False)
+        ports = sorted({rule.port for rule in state.rules if rule.kind == "listen"})
         with open(TABLE, encoding="utf-8") as file:
             table = file.read()
         table = table.replace("@UIDS@", ", ".join(gated_uids(user)))
         table = table.replace("@LISTEN@", f"elements = {{ {', '.join(map(str, ports))} }}" if ports else "")
+        table = table.replace("@UDP@", "meta l4proto udp accept" if state.mode == "audit" else "")
         subprocess.run(["nft", "-f", "-"], input=table, text=True, check=True)
     except Exception as error:
         subprocess.run(["nft", "-f", "-"], input=FALLBACK_TABLE.replace("@UID@", str(uid)), text=True, check=True)
@@ -442,6 +444,7 @@ def change(args):
     elif args[0] == "mode" and args[1:] in (["audit"], ["enforce"]):
         with open(MODE, "w", encoding="utf-8") as file:
             file.write(args[1] + "\n")
+        table = True
     elif args != ["reload"]:
         raise Usage(USAGE)
     try:

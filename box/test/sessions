@@ -402,6 +402,7 @@ class Exit:
             if claude:
                 instance["environment"] = instance.get("environment", []) + self.claude_environment("claude")
             else:
+                instance["config"]["customModels"] = ["tourikos-stub"]
                 instance["config"]["launchArgs"] = (
                     "-c model_provider=stub -c model_providers.stub.name=stub "
                     f"-c model_providers.stub.base_url=http://127.0.0.1:{self.ports['codex']}/v1 "
@@ -923,9 +924,6 @@ class Threads(Exit):
     def instance(self, name):
         return f"{self.kind}{name.capitalize()}"
 
-    def worktree(self, name):
-        return self.t3_home / "worktrees" / self.repo.name / self.branch(name)
-
     def model(self, name):
         return MODELS["claudeAgent" if name == "claude" else "codex"]
 
@@ -975,6 +973,7 @@ class Threads(Exit):
             if claude:
                 instance["environment"] = instance.get("environment", []) + self.claude_environment(name)
             else:
+                instance["config"]["customModels"] = ["tourikos-stub"]
                 instance["config"]["launchArgs"] = (
                     "-c model_provider=stub -c model_providers.stub.name=stub "
                     f"-c model_providers.stub.base_url=http://127.0.0.1:{self.ports[name]}/v1 "

@@ -107,7 +107,8 @@ for name, fields in wanted.items():
             have = {k: (have or {}).get(k) for k in value}
         elif key == "environment":
             ours = {entry["name"] for entry in value}
-            have = [entry for entry in have or [] if entry.get("name") in ours]
+            have = [{k: v for k, v in entry.items() if (k, v) != ("sensitive", False)}
+                    for entry in have or [] if entry.get("name") in ours]
         if have != value:
             sys.exit(f"{name}.{key} is {have!r}, wanted {value!r}")
 ' "$MODULE_DIR/t3-instances.json" "$TOURIKOS_HOME/.t3/userdata/settings.json"
@@ -132,6 +133,13 @@ JSON
   said=$(merge_instances "$tmp/settings.json")
   [[ $said == $'provider instances\nremoved the provider instances claudeNoWorld' ]] || { echo "the merge said: $said"; return 1; }
   [[ -z $(merge_instances "$tmp/settings.json") ]] || { echo "a second merge changed the file"; return 1; }
+  as_user tee "$tmp/settings-t3.json" >/dev/null <<'JSON'
+{"providerInstances": {
+  "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": "/usr/local/lib/tourikos/world/bin/claude"}},
+  "codex": {"driver": "codex", "environment": [{"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1", "sensitive": false}]}}}
+JSON
+  said=$(merge_instances "$tmp/settings-t3.json")
+  [[ -z $said ]] || { echo "T3's own \"sensitive\": false made the merge say: $said"; return 1; }
   python3 -I -c '
 import json, sys
 instances = json.load(open(sys.argv[1]))["providerInstances"]
@@ -500,14 +508,24 @@ sys.exit(0 if first and lines[-1] == first.group(1) and "\n".join(lines[1:-1]) =
 ' "$output" "$ORIGINAL"
 }
 assert "codex-hook rewrites a full-access shell call into thread, with the command unchanged" hook_rewrites
+printf '%s\n' '{"type":"turn_context","payload":{"sandbox_policy":{"type":"danger-full-access"}}}' >"$tmp/transcript-full"
+printf '%s\n' '{"type":"turn_context","payload":{"sandbox_policy":{"type":"danger-full-access"}}}' \
+  '{"type":"turn_context","payload":{"sandbox_policy":{"type":"workspace-write"}}}' >"$tmp/transcript-sandboxed"
+rewrite_in_mode_default() {
+  hook_input check-hook true permission_mode=default transcript_path="$1" | codex_hook | rewrite_of
+}
+assert_match "codex-hook rewrites a shell call in mode default when the turn's sandbox is danger-full-access, as T3 0.1.13 runs it" \
+  '^exec /usr/local/lib/tourikos/world/thread check-hook ' rewrite_in_mode_default "$tmp/transcript-full"
 hook_input check-hook true >"$tmp/hook-input"
 hook_input check-hook true permission_mode=default >"$tmp/hook-default"
+hook_input check-hook true permission_mode=default transcript_path="$tmp/transcript-sandboxed" >"$tmp/hook-sandboxed"
 hook_input check-hook true tool_name=apply_patch >"$tmp/hook-patch"
 hook_leaves_alone() {
   local case output failed=()
   for case in "hook-input -u TOURIKOS_WORLD_PER_THREAD -u TOURIKOS_WORLD_ID" \
     "hook-input TOURIKOS_WORLD_PER_THREAD=1 TOURIKOS_WORLD_ID=0badc0de" \
     "hook-default -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1" \
+    "hook-sandboxed -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1" \
     "hook-patch -u TOURIKOS_WORLD_ID TOURIKOS_WORLD_PER_THREAD=1"; do
     set -- $case
     output=$(env "${@:2}" "$LIB/world/codex-hook" <"$tmp/$1" 2>&1)
@@ -731,6 +749,7 @@ for name, instance in instances.items():
                    DISABLE_AUTOUPDATER="1")
     else:
         port = serve if name == "codexServe" else openai
+        instance.setdefault("config", {})["customModels"] = ["tourikos-stub"]
         instance.setdefault("config", {})["launchArgs"] = (
             "-c model_provider=stub -c model_providers.stub.name=stub "
             f"-c model_providers.stub.base_url=http://{host}:{port}/v1 -c model_providers.stub.wire_api=responses")

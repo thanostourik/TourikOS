@@ -23,6 +23,7 @@ table inet tourikos_gate {
     ip daddr 127.0.0.0/8 accept
     ip6 daddr ::1 accept
     meta l4proto tcp redirect to :15001
+    @UDP@
     meta l4proto udp redirect to :1
   }
 
@@ -40,6 +41,7 @@ table inet tourikos_gate {
     ip daddr 127.0.0.0/8 accept
     ip6 daddr ::1 accept
     ct direction reply tcp sport @listen_ports accept
+    @UDP@
     reject with icmpx admin-prohibited
   }
 

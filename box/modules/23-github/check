@@ -122,18 +122,6 @@ refused() {
   [[ $output == *"terminal prompts disabled"* ]] || { printf '%s\n' "$output"; return 1; }
 }
 
-ssh_remote_login() {
-  local trace status=0 header
-  trace=$(probe "$tmp" env GIT_TRACE_CURL=1 GIT_TRACE_REDACT=0 \
-    git ls-remote "git@github.com:$BETA/tourikos-check-nonexistent.git" 2>&1) || status=$?
-  if [[ $status -ne 128 ]]; then
-    printf 'git exited %s, not 128\n%s\n' "$status" "$trace"
-    return 1
-  fi
-  header=$(grep -m1 'Send header: Authorization: Basic ' <<<"$trace") || { printf '%s\n' "$trace"; return 1; }
-  base64 -d <<<"${header##* }"
-}
-
 secret_kept() {
   [[ -f $SECRETS/github-$BETA.json && $(placeholder_of "github-$BETA") == "$beta" &&
     $(cat "$VALUES/github-$BETA") == "fake-beta-$$" ]]
@@ -226,8 +214,8 @@ assert_match "git reads the owner in lowercase" "password=$beta\$" \
   credential_for Tourikos-Check-Beta/spring-api.git
 assert "git gets no credential for an owner without a secret, and fails at once" refused octocat/hello-world.git
 assert "git gets no credential for a path that climbs out of the store" refused ../../etc/x
-assert_match "an SSH remote is rewritten to HTTPS and sent with the owner's placeholder" \
-  "^x-access-token:$beta\$" ssh_remote_login
+assert_match "an SSH remote stays an SSH remote" "^git@github\.com:$BETA/x\.git\$" \
+  probe "$tmp" git ls-remote --get-url "git@github.com:$BETA/x.git"
 assert "git's erase after a rejected credential keeps the owner's secret" secret_kept
 assert "a push with no credential fails at once with GIT_TERMINAL_PROMPT=0" push_without_token
 

@@ -661,6 +661,7 @@ instances["claudeAgent"]["environment"] = instances["claudeAgent"].get("environm
     {"name": key, "value": value} for key, value in {
         "ANTHROPIC_BASE_URL": f"http://host.docker.internal:{anthropic}", "ANTHROPIC_API_KEY": "tourikos-check",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}.items()]
+instances["codex"].setdefault("config", {})["customModels"] = ["tourikos-stub"]
 instances["codex"].setdefault("config", {})["launchArgs"] = (
     "-c model_provider=stub -c model_providers.stub.name=stub "
     f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")

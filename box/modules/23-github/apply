@@ -40,6 +40,6 @@ ensure_file /usr/local/bin/gh 755 root <"$MODULE_DIR/gh"
 
 ensure_git_config credential.https://github.com.helper tourikos
 ensure_git_config credential.https://github.com.useHttpPath true
-ensure_git_config url.https://github.com/.insteadOf git@github.com: ssh://git@github.com/
+ensure_git_config url.https://github.com/.insteadOf
 
 ensure_instructions

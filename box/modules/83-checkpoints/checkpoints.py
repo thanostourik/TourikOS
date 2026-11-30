@@ -84,7 +84,10 @@ def head(top):
 
 
 def first_line(prompt):
-    return next((line.strip() for line in prompt.splitlines() if line.strip()), "")[:72]
+    lines = [line.strip() for line in prompt.splitlines() if line.strip()]
+    if lines and lines[0].startswith("[T3 Code: ") and lines[0].endswith("]"):
+        lines.pop(0)
+    return next(iter(lines), "")[:72]
 
 
 def capture(harness):

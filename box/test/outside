@@ -35,7 +35,7 @@ up adds 198.51.100.1 and 2001:db8::1 to a dummy interface, the names open.test, 
 closed.test, secret.test, and git.test to /etc/hosts, a test CA to the system store, and one server:
   ports 80 and 443   GET /echo, GET /redirect, GET /bytes/<n>, POST /sink, GET /upgrade, GET /reset, for every name
   port 8443          the same over a certificate no CA signed
-  port 2525          a line protocol whose server speaks first
+  port 2525          a line protocol whose server speaks first, and over UDP an echo
   git.test           a Git server; a push needs the token in OUTSIDE_GIT_TOKEN (default outside-git-token)"""
 
 
@@ -280,6 +280,12 @@ class Lines(socketserver.StreamRequestHandler):
             self.wfile.write(b"250 " + line.strip() + b"\r\n")
 
 
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sender = self.request
+        sender.sendto(data, self.client_address)
+
+
 def server(kind, handler, address, port, certificate=None):
     class Server(kind):
         address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
@@ -302,6 +308,7 @@ def serve():
         server(http.server.ThreadingHTTPServer, Handler, address, 443, "server")
         server(http.server.ThreadingHTTPServer, Handler, address, 8443, "unsigned")
         server(socketserver.ThreadingTCPServer, Lines, address, 2525)
+        server(socketserver.ThreadingUDPServer, Echo, address, 2525)
     threading.Event().wait()
 
 

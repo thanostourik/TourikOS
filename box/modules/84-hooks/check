@@ -385,7 +385,7 @@ claude = {"driver": "claudeAgent", "environment": [
     {"name": "ANTHROPIC_API_KEY", "value": "tourikos-check"},
     {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
     {"name": "DISABLE_AUTOUPDATER", "value": "1"}]}
-codex = {"driver": "codex", "config": {"launchArgs": (
+codex = {"driver": "codex", "config": {"customModels": ["tourikos-stub"], "launchArgs": (
     "-c model_provider=stub -c model_providers.stub.name=stub "
     f"-c model_providers.stub.base_url=http://127.0.0.1:{openai}/v1 -c model_providers.stub.wire_api=responses")}}
 if worlds == "yes":
