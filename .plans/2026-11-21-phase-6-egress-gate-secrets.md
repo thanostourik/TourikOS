@@ -763,8 +763,9 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
   ([coding-machine plan](2026-11-23-coding-machine.md), step 16).
 - **A real tailnet and your devices.** Done on 2026-11-29 for the phone: the preview's URL opened
   there with no operator, and a world's attempt to reach the laptop failed
-  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). Left: the preview's URL on the
-  laptop.
+  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). The laptop opened a preview's
+  URL, the desktop screen stream's, on 2026-11-30
+  ([coding-machine plan](2026-11-23-coding-machine.md), step 20).
 - **Your servers.** Done on 2026-11-30: nothing to set up per server. Agents use the user's own
   keys and `~/.ssh/config`, as on any machine, and in audit mode a server needs no `tcp` rule. The
   user named no server. `ssh` from a world logs in to `github.com` with the user's key loaded by

@@ -230,7 +230,8 @@ usage_errors_exit_2() {
   exits_with 2 preview && exits_with 2 preview web && exits_with 2 preview 0 && exits_with 2 preview 70000 &&
     exits_with 2 preview close && exits_with 2 preview close web && exits_with 2 preview list 3000 &&
     exits_with 2 preview --port 3000 && exits_with 2 preview 3000 / extra && exits_with 2 preview ² &&
-    exits_with 2 preview close ³ && exits_with 0 preview --help
+    exits_with 2 preview close ³ && exits_with 2 preview --tcp 3000 && exits_with 2 preview --tcp vnc 3000 / &&
+    exits_with 2 preview --tcp VNC 3000 && exits_with 0 preview --help
 }
 
 sentence_in_always_on_text() {
@@ -405,7 +406,7 @@ tunnel_address() {
   local png renamed=box-1.tail1234.ts.net
   png=$(fact "$meet/a/facts" evidence)/preview-3000.png
   [[ $(out_of a published) == "https://$NAME:$pa/"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/" && -s $png &&
-    $(out_of a published-path) == "https://$NAME:$pa/admin?tab=2"$'\n'"qr: $png"$'\n'"local: http://127.0.0.1:$pa/admin?tab=2" ]] ||
+    $(out_of a published-path) == "https://$NAME:$pa/admin?tab=2"$'\n'"qr: ${png%.png}-admin.png"$'\n'"local: http://127.0.0.1:$pa/admin?tab=2" ]] ||
     { out_of a published; out_of a published.err; out_of a published-path; return 1; }
   [[ $(state_file "$pa") == *"\"url\": \"https://$NAME:$pa/\"}" &&
     $(out_of a published-list) == "3000 https://$NAME:$pa/"$'\n'"3001 http://127.0.0.1:$praw/"* ]] ||
@@ -438,8 +439,9 @@ qr_kept_and_drawn() {
 
 qr_reads_back() {
   [[ $(zbarimg -q --raw "$meet/a/qr.png") == "https://$NAME:$pa/" &&
-    $(zbarimg -q --raw "$meet/a/qr-path.png") == "https://$NAME:$pa/admin?tab=2" ]] ||
-    { zbarimg --raw "$meet/a/qr.png" "$meet/a/qr-path.png"; return 1; }
+    $(zbarimg -q --raw "$meet/a/qr-path.png") == "https://$NAME:$pa/admin?tab=2" &&
+    $(zbarimg -q --raw "$meet/a/qr-after-path.png") == "https://$NAME:$pa/" ]] ||
+    { zbarimg --raw "$meet/a/qr.png" "$meet/a/qr-path.png" "$meet/a/qr-after-path.png"; return 1; }
 }
 
 world_gone() {
@@ -599,7 +601,8 @@ if [ "$side" = a ]; then
   run published-qr tourikos-preview --qr 3000
   stat -c %i "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" > "$out/inode-2"
   run published-path tourikos-preview 3000 "/admin?tab=2"
-  cp "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" "$out/qr-path.png"
+  cp "$TOURIKOS_EVIDENCE_DIR/preview-3000-admin.png" "$out/qr-path.png"
+  cp "$TOURIKOS_EVIDENCE_DIR/preview-3000.png" "$out/qr-after-path.png"
   run published-list tourikos-preview list
   run published-raw tourikos-preview 3001
   : > "$meet/../tunnel-close-fails"
@@ -750,7 +753,7 @@ assert "a second call leaves the PNG's inode alone, and --qr also draws the code
 assert "tourikos-preview takes $(ms "$(out_of a preview.us)") ms (median of 21 calls in a world, each with the tunnel's address and the QR code; the call that opened the preview took $(out_of a first.ms) ms)" \
   preview_is_fast
 if command -v zbarimg >/dev/null; then
-  assert "zbarimg reads the first line's URL back from the PNG, with and without a path" qr_reads_back
+  assert "zbarimg reads the first line's URL back from the PNG, with and without a path, and a URL with a path keeps a PNG of its own" qr_reads_back
 else
   skip "zbarimg reads the first line's URL back from the PNG" 'needs zbar-tools: apt install zbar-tools'
 fi

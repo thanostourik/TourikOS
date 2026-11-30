@@ -111,15 +111,17 @@ If the app exits with a sandbox error, add `--no-sandbox`: your world is the san
 ## Let the human watch
 
 `tourikos-screen` prints a URL that shows this display live in the human's browser, on their laptop
-or phone. Their clicks and keys arrive in your apps.
+or phone, and a URL that opens the display in the AVNC app on their Android phone, with touchpad
+controls. Their clicks, taps, and keys arrive in your apps.
 
 ```bash
 tourikos-screen
 ```
 
-- The output is `tourikos-preview`'s: the URL on the first line, then `qr:` and `local:` lines, or a
-  `note:`. Hand them over as the `human-preview` skill says.
-- The same call again prints the same URL. The stream is the job `screen`: it ends with your world,
+- The output is `tourikos-preview`'s, twice: the browser's URL, then the AVNC URL, each followed by
+  `qr:` and `local:` lines, or a `note:`. Hand both over as the `human-preview` skill says. On a
+  phone, the AVNC QR code opens AVNC, connected; without AVNC, its page links to the Play Store.
+- The same call again prints the same URLs. The stream is the job `screen`: it ends with your world,
   or with `tourikos-job stop screen`.
 - The human shares your pointer and your keyboard focus. After they clicked, activate your window
   again before you type.

@@ -41,6 +41,7 @@ OWN_ADDRESS = re.compile(rf"http://(localhost|127\.0\.0\.1|\[::1\]):(\d+){AUTHOR
                          rf"http%3A%2F%2F(localhost|127\.0\.0\.1|%5B%3A%3A1%5D)%3A(\d+){AUTHORITY_END}", re.IGNORECASE)
 COOKIE_DOMAIN = re.compile(r";\s*domain=\.?localhost(?=\s*(;|$))", re.IGNORECASE)
 USAGE = """usage: tourikos-preview [--qr] <port> [path]   give a port of this world a URL a human can open
+       tourikos-preview [--qr] --tcp <scheme> <port>   the same for a port that speaks no HTTP, as <scheme>://host:port
        tourikos-preview list                  this world's previews, as lines of <port> <URL>
        tourikos-preview close <port>          end one
 --qr: also draw the URL's QR code in the terminal
@@ -170,9 +171,10 @@ class World:
 
 
 class Preview:
-    def __init__(self, world, inner_port, port, url, listening):
-        self.world, self.inner_port, self.port, self.url, self.listening = world, inner_port, port, url, listening
-        self.local = f"http://127.0.0.1:{port}"
+    def __init__(self, world, inner_port, port, tcp, url, listening):
+        self.world, self.inner_port, self.port, self.tcp, self.url = world, inner_port, port, tcp, url
+        self.listening = listening
+        self.local = f"{'tcp' if tcp else 'http'}://127.0.0.1:{port}"
         self.closed = False
         self.carries = set()
         self.tunnel_calls = asyncio.Lock()
@@ -181,9 +183,12 @@ class Preview:
         path = f"{STATE}/{self.port}.json"
         with open(path + ".tmp", "w", encoding="utf-8") as file:
             json.dump({"world": self.world.name, "holder": self.world.holder, "inner_port": self.inner_port,
-                       "preview_port": self.port, "url": self.url + "/"}, file)
+                       "preview_port": self.port, "url": self.shown(), **({"tcp": True} if self.tcp else {})}, file)
             file.write("\n")
         os.replace(path + ".tmp", path)
+
+    def shown(self):
+        return self.url if self.tcp else self.url + "/"
 
 
 def holder_of(name):
@@ -575,6 +580,7 @@ class Gateway:
             with open(path, encoding="utf-8") as file:
                 saved = json.load(file)
             inner_port, port, url = saved["inner_port"], saved["preview_port"], saved["url"].rstrip("/")
+            tcp = saved.get("tcp", False)
             listening = socket.create_server(("127.0.0.1", port))
             world = self.world(saved["world"])
         except (OSError, ValueError, KeyError):
@@ -584,9 +590,9 @@ class Gateway:
                 listening.close()
             os.unlink(path)
             return
-        self.listen(Preview(world, inner_port, port, url, listening))
+        self.listen(Preview(world, inner_port, port, tcp, url, listening))
 
-    def open(self, world_name, inner_port):
+    def open(self, world_name, inner_port, tcp):
         world = self.world(world_name)
         if world is None:
             raise Failure(f"the world {world_name} has ended")
@@ -605,7 +611,7 @@ class Gateway:
                 continue
             with open(f"{STATE}/last", "w", encoding="utf-8") as file:
                 file.write(f"{port}\n")
-            preview = Preview(world, inner_port, port, f"http://127.0.0.1:{port}", listening)
+            preview = Preview(world, inner_port, port, tcp, f"{'tcp' if tcp else 'http'}://127.0.0.1:{port}", listening)
             self.listen(preview)
             preview.save()
             return preview
@@ -636,7 +642,7 @@ class Gateway:
                 print(f"preview-tunnel close {preview.port} exited {result[0]}: {result[2]}",
                       file=sys.stderr, flush=True)
                 if preview.url != preview.local:
-                    left.append(f"{preview.url}/: {result[2] or f'preview-tunnel close exited {result[0]}'}")
+                    left.append(f"{preview.shown()}: {result[2] or f'preview-tunnel close exited {result[0]}'}")
         return left
 
     # Asked at every call, also for a published preview: a logout of the tunnel removes its address,
@@ -646,10 +652,10 @@ class Gateway:
         async with preview.tunnel_calls:
             if not preview.closed:
                 url = preview.local
-                result = await tunnel("open", str(preview.port))
+                result = await tunnel("open", *(["--tcp"] if preview.tcp else []), str(preview.port))
                 if result is None:
                     note = "the box has no tunnel, so this address opens only on the box itself"
-                elif result[0] or not re.fullmatch(r"https?://[^/\s]+", result[1]):
+                elif result[0] or not re.fullmatch(r"tcp://[^/\s]+" if preview.tcp else r"https?://[^/\s]+", result[1]):
                     note = (f"{result[2] or f'preview-tunnel open exited {result[0]}'}; "
                             "until then this address opens only on the box itself")
                 else:
@@ -664,13 +670,17 @@ class Gateway:
     async def answer(self, world_name, request):
         mine = {preview.inner_port: preview for preview in self.previews.values() if preview.world.name == world_name}
         if request["op"] == "list":
-            return {"previews": [[port, mine[port].url + "/"] for port in sorted(mine)]}
+            return {"previews": [[port, mine[port].shown()] for port in sorted(mine)]}
         preview = mine.get(request["port"])
         if request["op"] == "close":
             closing = [preview] if preview else []
             self.close(closing)
             return {"closed": bool(preview), "left": await self.unpublish(closing)}
-        preview = preview or self.open(world_name, request["port"])
+        tcp = request.get("tcp", False)
+        if preview and preview.tcp != tcp:
+            raise Failure(f"port {preview.inner_port} has a preview {'without' if tcp else 'with'} --tcp; "
+                          f"tourikos-preview close {preview.inner_port} ends it")
+        preview = preview or self.open(world_name, request["port"], tcp)
         note = await self.publish(preview)
         return {"url": preview.url, "local": preview.local, "note": note}
 
@@ -734,9 +744,10 @@ def port_in(word):
     return int(word)
 
 
-def qr_file(url, port):
+def qr_file(url, port, page):
     folder = os.environ.get("TOURIKOS_EVIDENCE_DIR") or os.path.expanduser(HOST_EVIDENCE)
-    path = os.path.join(folder, f"preview-{port}.png")
+    name = "-".join([f"preview-{port}", *re.findall(r"[A-Za-z0-9]+", page.split("?")[0])])
+    path = os.path.join(folder, f"{name}.png")
     drawn = f"{path}.{os.getpid()}"
     try:
         os.makedirs(folder, exist_ok=True)
@@ -777,22 +788,28 @@ def preview(args):
         return 0
     draw = args[:1] == ["--qr"]
     words = args[1:] if draw else args
-    if not 1 <= len(words) <= 2 or words[0].startswith("-"):
+    scheme = None
+    if words[:1] == ["--tcp"]:
+        if len(words) != 3 or not re.fullmatch(r"[a-z][a-z0-9+.-]*", words[1]):
+            raise Usage("")
+        scheme, words = words[1], words[2:]
+    if not 1 <= len(words) <= (1 if scheme else 2) or words[0].startswith("-"):
         raise Usage("")
     port = port_in(words[0])
     path = "/" + words[1].lstrip("/") if len(words) == 2 else "/"
-    reply = ask({"op": "open", "port": port})
-    url = reply["url"] + path
+    reply = ask({"op": "open", "port": port, "tcp": bool(scheme)})
+    shown = (lambda address: scheme + address.removeprefix("tcp")) if scheme else (lambda address: address + path)
+    url = shown(reply["url"])
     print(url, flush=True)
     if reply["note"]:
         print(f"note: {reply['note']}")
         return 0
     try:
-        print(f"qr: {qr_file(url, port)}")
+        print(f"qr: {qr_file(url, port, path)}")
     except Failure as failure:
         print(f"note: no QR code: {failure}")
         draw = False
-    print(f"local: {reply['local']}{path}", flush=True)
+    print(f"local: {shown(reply['local'])}", flush=True)
     if draw:
         os.execvp("qrencode", ["qrencode", "-t", "ANSIUTF8", url])
     return 0

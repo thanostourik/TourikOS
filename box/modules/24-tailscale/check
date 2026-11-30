@@ -263,6 +263,18 @@ open_lines() {
   assert "$label: a second open prints the same line" is "$again" "$url"
   assert "$label: tailscale serve holds that entry and no other new one" entry_holds
   assert_match "$label: the box itself fetches the page by that URL" "^$marker\$" curl -fsS -m 60 "$url/"
+  tcp_port=${others%% *}
+  tcp_url=$(as_user "$tunnel" open --tcp "$tcp_port" 2>&1) || true
+  assert_match "$label: open --tcp prints a tcp address, $tcp_url" "^tcp://$name:$tcp_port\$" echo "$tcp_url"
+  assert "$label: tailscale serve forwards that port's TCP to 127.0.0.1, and close removes it" tcp_forwarded
+}
+
+tcp_forwarded() {
+  local forward
+  forward=$(tailscale serve status --json |
+    python3 -I -c 'import json, sys; print(json.load(sys.stdin)["TCP"][sys.argv[1]].get("TCPForward"))' "$tcp_port")
+  [[ $forward == "127.0.0.1:$tcp_port" ]] || { echo "forward: $forward"; return 1; }
+  tunnel_gives 0 "" "" close "$tcp_port" && ports_are $before "$first"
 }
 
 entry_holds() {

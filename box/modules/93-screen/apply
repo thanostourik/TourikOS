@@ -6,6 +6,22 @@ source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 [[ -x /usr/local/bin/tourikos-preview ]] || die "needs 87-previews: tourikos-preview gives the stream its URL"
 command -v xdotool >/dev/null || die "needs 90-desktop: tourikos-screen finds the display and scrcpy's window with xdotool"
 
+WEB=/usr/local/lib/tourikos/screen-web
+
 # not a stray setting: scrcpy recommends Ubuntu's adb, and one run of that version kills a world's adb server
 APT_CONFIG=$MODULE_DIR/apt.conf ensure_packages x11vnc websockify novnc scrcpy
 ensure_file /usr/local/bin/tourikos-screen 755 root <"$MODULE_DIR/tourikos-screen"
+
+ensure_dir /usr/local/lib/tourikos 755 root
+ensure_dir "$WEB" 755 root
+for entry in app core vendor defaults.json mandatory.json package.json; do
+  ensure_link "$WEB/$entry" "/usr/share/novnc/$entry"
+done
+ensure_file "$WEB/zoom.js" 644 root <"$MODULE_DIR/zoom.js"
+ensure_file "$WEB/app.html" 644 root <"$MODULE_DIR/app.html"
+# the viewport line changes here, not in zoom.js: Chrome ignores a viewport changed after the page loaded
+page=$(sed -e 's|, maximum-scale=1.0, user-scalable=no">$|">|' -e 's|^<head>$|<head>\n    <script type="module" src="zoom.js"></script>|' \
+  /usr/share/novnc/vnc.html)
+[[ $page == *'src="zoom.js"'* && $page != *user-scalable=no* ]] ||
+  die "noVNC's vnc.html changed: zoom.js needs its <head> line, and its viewport line ending in user-scalable=no"
+ensure_file "$WEB/vnc.html" 644 root <<<"$page"

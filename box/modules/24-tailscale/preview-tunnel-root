@@ -10,6 +10,7 @@ SECONDS = 9
 STARTING_SECONDS = 5
 STARTED = time.monotonic()
 USAGE = """usage: preview-tunnel open <preview port>
+       preview-tunnel open --tcp <preview port>
        preview-tunnel close <preview port>
        preview-tunnel sync [preview port...]
 a preview port is 14000 to 14999
@@ -93,6 +94,20 @@ def open_port(port):
     print(f"{scheme}://{name}:{port}")
 
 
+def forwards(port, target):
+    return read("serve", "status").get("TCP", {}).get(str(port), {}).get("TCPForward") == target
+
+
+def open_tcp(port):
+    name, _ = tunnel()
+    target = f"127.0.0.1:{port}"
+    if not forwards(port, target):
+        said = tailscale("serve", "--bg", "--yes", f"--tcp={port}", f"tcp://{target}")
+        if not forwards(port, target):
+            raise Failure(f"tailscale serve didn't forward port {port}: {one_line(said.stdout + said.stderr)}")
+    print(f"tcp://{name}:{port}")
+
+
 def close(port):
     handler = entries().get(port)
     if handler:
@@ -127,6 +142,8 @@ def main(arguments):
         match arguments:
             case ["open", word]:
                 action, argument = open_port, preview_port(word)
+            case ["open", "--tcp", word]:
+                action, argument = open_tcp, preview_port(word)
             case ["close", word]:
                 action, argument = close, preview_port(word)
             case ["sync", *words]:

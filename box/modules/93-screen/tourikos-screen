@@ -2,12 +2,13 @@
 set -euo pipefail
 
 PAGE='/vnc.html?autoconnect=1&resize=scale&reconnect=1'
-USAGE="usage: tourikos-screen            a URL that shows this world's display live, and takes mouse and keyboard input
+USAGE="usage: tourikos-screen            a URL that shows this world's display live, and takes mouse and keyboard input,
+                           then a URL that opens the display in the AVNC app on an Android phone
        tourikos-screen android    a URL that shows only the Android emulator's screen; a click or a touch is a tap"
 
 DISPLAY_STREAM='
 x11vnc -display "$DISPLAY" "${@:3}" &
-websockify --web /usr/share/novnc --unix-target "$1" "127.0.0.1:$2" &
+websockify --web /usr/local/lib/tourikos/screen-web --unix-target "$1" "127.0.0.1:$2" &
 wait -n
 '
 ANDROID_STREAM='
@@ -25,7 +26,7 @@ fail() {
 }
 
 case $#:${1:-} in
-  0:) name=screen port=6080 ;;
+  0:) name=screen port=6080 vnc_port=5900 ;;
   1:android) name=screen-android port=6081 ;;
   1:--help)
     echo "$USAGE"
@@ -40,20 +41,27 @@ esac
 geometry=$(xdotool getdisplaygeometry 2>/dev/null) && [[ -d ${TOURIKOS_WORLD_DIR:-} ]] ||
   fail "there is no display here: run it inside a world"
 socket=$TOURIKOS_WORLD_DIR/$name.sock
-vnc=(-unixsock "$socket" -rfbport 0 -rfbportv6 0 -forever -shared -nopw -always_inject -xd_area 0 -wait 5 -defer 0 -quiet)
+vnc=(-unixsock "$socket" -forever -shared -nopw -always_inject -xd_area 0 -wait 5 -defer 0 -quiet)
 
 if ! tourikos-job list | awk -v name="$name" '$2 == name && $3 == "running" { found = 1 } END { exit !found }'; then
   rm -f "$socket"
   if [[ $name == screen ]]; then
-    tourikos-job start --name "$name" -- bash -c "$DISPLAY_STREAM" "$name" "$socket" "$port" "${vnc[@]}" >/dev/null
+    tourikos-job start --name "$name" -- bash -c "$DISPLAY_STREAM" "$name" "$socket" "$port" "${vnc[@]}" \
+      -rfbport "$vnc_port" -listen 127.0.0.1 -noipv6 -rfbportv6 -1 >/dev/null
   else
     export ADB=/usr/local/bin/adb
     [[ $("$ADB" get-state 2>/dev/null) == device ]] ||
       fail "no emulator is online: start it with the Start block of the android-emulator skill, then run this again"
     tourikos-job start --name "$name" -- bash -c "$ANDROID_STREAM" "$name" "$socket" "$port" "${geometry#* }" "${vnc[@]}" \
-      >/dev/null
+      -rfbport 0 -rfbportv6 0 >/dev/null
   fi
   tourikos-wait --job "$name" file "$socket" >/dev/null
   tourikos-wait --job "$name" port "$port" >/dev/null
+fi
+if [[ $name == screen ]]; then
+  tourikos-wait --job "$name" port "$vnc_port" >/dev/null
+  tourikos-preview "$port" "$PAGE"
+  vnc=$(tourikos-preview --tcp vnc "$vnc_port" | sed -n 1p)
+  exec tourikos-preview "$port" "/app.html?port=${vnc##*:}"
 fi
 exec tourikos-preview "$port" "$PAGE"

@@ -148,6 +148,9 @@ run port-before tourikos-wait --timeout 0 port 6080
 stage call
 run first tourikos-screen
 run preview tourikos-preview 6080 "$page"
+run preview-vnc tourikos-preview --tcp vnc 5900
+vnc=$(sed -n 1p "$out/preview-vnc")
+run preview-app tourikos-preview 6080 "/app.html?port=${vnc##*:}"
 ss -ltnxpH 2>/dev/null | grep -E '"(x11vnc|websockify)"' | awk '{ print $1, $5 }' | sort >"$out/listeners"
 tourikos-job list >"$out/jobs-1"
 : >"$meet/up"
@@ -510,12 +513,31 @@ nothing_before() {
 }
 
 prints_url() {
+  local vnc
+  vnc=$(loopback_url d/preview-vnc)
   [[ $(out_of d/first.exit) == 0 && $(loopback_url d/first) =~ ^http://127\.0\.0\.1:14[0-9]{3}/vnc\.html\?autoconnect=1\&resize=scale\&reconnect=1$ &&
-    $(out_of d/first) == "$(out_of d/preview)" ]] || { out_of d/first; out_of d/first.err; out_of d/preview; return 1; }
+    $vnc =~ ^vnc://127\.0\.0\.1:14[0-9]{3}$ &&
+    $(loopback_url d/preview-app) =~ ^http://127\.0\.0\.1:14[0-9]{3}/app\.html\?port=${vnc##*:}$ &&
+    $(out_of d/first) == "$(out_of d/preview)"$'\n'"$(out_of d/preview-app)" ]] ||
+    { out_of d/first; out_of d/first.err; out_of d/preview; out_of d/preview-vnc; out_of d/preview-app; return 1; }
+}
+
+app_page_served() {
+  local page
+  page=$(curl -fsS --max-time 5 "$(loopback_url d/preview-app)" 2>&1) || { echo "$page"; return 1; }
+  [[ $page == *'intent://${address}#Intent;scheme=vnc;package=com.gaurav.avnc;'* ]] || { echo "$page"; return 1; }
+}
+
+vnc_answers() {
+  local port greeting
+  port=$(loopback_url d/preview-vnc)
+  port=${port##*:}
+  greeting=$(exec 3<>"/dev/tcp/127.0.0.1/$port" && timeout 5 head -c 12 <&3) || true
+  [[ $greeting == 'RFB 003.008' ]] || { echo "port ${port:-?} greeted with: $greeting"; return 1; }
 }
 
 listens_privately() {
-  [[ $(out_of d/listeners) == "tcp 127.0.0.1:6080"$'\n'"u_str /tmp/tourikos-worlds/$(fact d/facts world)/screen.sock" ]] ||
+  [[ $(out_of d/listeners) == "tcp 127.0.0.1:5900"$'\n'"tcp 127.0.0.1:6080"$'\n'"u_str /tmp/tourikos-worlds/$(fact d/facts world)/screen.sock" ]] ||
     { out_of d/listeners; return 1; }
   grep -qE '^[0-9]+ +screen +running ' "$meet/d/jobs-1" || { out_of d/jobs-1; return 1; }
   [[ $(awk '{ print $2 }' <<<"$streaming" | sort | paste -sd ' ') == 'websockify x11vnc' ]] || { echo "$streaming"; return 1; }
@@ -542,6 +564,8 @@ phone_fits_and_taps() {
   viewport=$(fact page-phone-open viewport)
   [[ $viewport =~ ^[0-9]+$ && $viewport -lt 500 && $width == "$viewport" && $((height * 1280 / 800 - width)) -ge -2 &&
     $((height * 1280 / 800 - width)) -le 2 ]] || { cat "$meet/page-phone-open"; return 1; }
+  [[ $(fact page-phone-tapped viewport) == 'width=device-width, initial-scale=1.0' && $(fact page-phone-tapped touch) == manipulation ]] ||
+    { cat "$meet/page-phone-tapped"; return 1; }
   [[ $(fact d/state-3 label) == 'Hello, phone' ]] || { out_of d/state-3; cat "$meet/page-phone-tapped"; return 1; }
 }
 
@@ -642,9 +666,11 @@ url=$(loopback_url d/first)
 port_d=$(sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p' <<<"$url")
 command_ms=$(out_of d/first.ms)
 assert "in a world, nothing of the stream runs before the call: no x11vnc, websockify, or scrcpy, and port 6080 is closed" nothing_before
-assert "tourikos-screen prints the URL of noVNC's page, and exactly what tourikos-preview prints for port 6080, in ${command_ms:-?} ms" prints_url
-assert "x11vnc listens only on a Unix socket in the world folder, websockify only on the world's 127.0.0.1:6080, and the stream is the job screen" \
+assert "tourikos-screen prints the URL of noVNC's page and the URL of a page that opens AVNC at the vnc:// address of port 5900, exactly what tourikos-preview prints for those, in ${command_ms:-?} ms" prints_url
+assert "x11vnc listens only on a Unix socket in the world folder and the world's 127.0.0.1:5900, websockify only on the world's 127.0.0.1:6080, and the stream is the job screen" \
   listens_privately
+assert "a VNC app at the vnc:// address's local port gets x11vnc's greeting through the gateway" vnc_answers
+assert "the AVNC page's URL serves the page that opens AVNC" app_page_served
 
 if [[ $browser == yes ]]; then
   open_browser "$desk"
@@ -678,12 +704,13 @@ if [[ $browser == yes ]]; then
   page "$phone" "
   await page.touchscreen.tap(...await point($(fact d/facts button | tr ' ' ,)));
   await page.waitForTimeout(700);
-  return { tapped: 1 };" >"$meet/page-phone-tapped" 2>&1 || true
+  return { tapped: 1, ...(await page.evaluate(() => ({ viewport: document.querySelector('meta[name=viewport]').content,
+                                                      touch: getComputedStyle(document.body).touchAction }))) };" >"$meet/page-phone-tapped" 2>&1 || true
   go tapped
   wait_for 30 moving || true
   page "$desk" "$FRAMES" >"$meet/page-desk-frames" 2>&1 || true
   wait_for 30 measured || true
-  assert "at a phone's viewport, $(fact page-phone-open viewport) points wide with touch, the picture fits the width at $(fact page-phone-open width)x$(fact page-phone-open height), and a tap presses the button" \
+  assert "at a phone's viewport, $(fact page-phone-open viewport) points wide with touch, the picture fits the width at $(fact page-phone-open width)x$(fact page-phone-open height), the page lets the browser zoom (viewport $(fact page-phone-tapped viewport), touch-action $(fact page-phone-tapped touch)), and a tap presses the button" \
     phone_fits_and_taps
   assert "while a bar moves on the display, $(fact page-desk-frames updates) updates per second reach the page (limit $FRAMES_LIMIT), each repainting $(fact page-desk-frames share)% of the picture" \
     enough_frames
