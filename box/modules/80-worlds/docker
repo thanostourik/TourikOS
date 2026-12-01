@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Docker and runc skip AppArmor when this is set; the world's root can't load or read profiles
+export container=tourikos-world
+stores=$HOME/.local/share/tourikos/docker
+worktree=$(git rev-parse --show-toplevel 2> /dev/null || pwd)
+
+take() {
+  mkdir -p "$1"
+  exec 9>> "$1/lock"
+  if flock -n 9; then
+    store=$1
+  else
+    exec 9>&-
+    return 1
+  fi
+}
+
+store=
+for folder in "$stores"/*/; do
+  if [[ $(cat "$folder/worktree" 2> /dev/null) == "$worktree" ]] && take "${folder%/}"; then break; fi
+done
+number=1
+until [[ -n $store ]]; do
+  take "$stores/$number" || number=$((number + 1))
+done
+printf '%s\n' "$worktree" > "$store/worktree"
+echo "tourikos: store $store, for $worktree"
+
+mkdir -p "$TOURIKOS_WORLD_DIR/docker"
+exec dockerd -H fd:// --data-root "$store/data" --exec-root "$TOURIKOS_WORLD_DIR/docker" \
+  --pidfile "$TOURIKOS_WORLD_DIR/docker/dockerd.pid" --config-file /usr/local/lib/tourikos/world/daemon.json \
+  --cgroup-parent "tourikos-containers-$TOURIKOS_WORLD_ID.slice"

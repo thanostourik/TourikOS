@@ -4,5 +4,6 @@
   `localhost`: any port is free; T3's preview tools can't open it, `playwright-cli` can; a human
   needs `tourikos-preview <port>`.
   `tourikos-world <command>` starts one by hand.
-- In a world, a container's published port is at `host.docker.internal`.
+- Docker is this session's own, as on a PC: published ports answer on `localhost`; containers reach
+  your servers on `0.0.0.0` or the gateway (`host-gateway`), not on `127.0.0.1` alone.
 - A command over `$TOURIKOS_WORLD_MEMORY_MAX` of memory dies (exit 137).

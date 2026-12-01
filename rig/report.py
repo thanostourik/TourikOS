@@ -13,7 +13,7 @@ REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone")
 BASELINE_TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-                  "start-desktop", "browser", "db-clone", "merge")
+                  "start-desktop", "browser", "db-clone", "merge", "stack")
 FS_TASKS = ("clone", "install-cold", "install-warm", "build", "git-status", "db-clone")
 VARIANT_TASKS = (("eatmydata", "install-warm"), ("pg-nosync", "db-clone"), ("pg-nosync", "start"),
                  ("tmpfs-out", "build"))

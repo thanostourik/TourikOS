@@ -30,13 +30,14 @@ FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
 TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
-         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check", "preview", "gate")
-EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check", "preview", "gate"}
+         "start-desktop", "browser", "db-clone", "merge", "worktree", "edit-check", "preview", "gate", "stack")
+EXT4_ONLY = {"typecheck", "test", "start", "start-desktop", "browser", "merge", "edit-check", "preview", "gate",
+             "stack"}
 SINGLE_ELSEWHERE = {"install-cold", "build"}
 COLD = {"clone", "install-cold"}
 PROVIDES = {"install-cold": "installed", "install-warm": "installed", "build": "built"}
 NEEDS = {"clone": (), "install-cold": (), "merge": (), "install-warm": ("installed",), "build": ("installed",),
-         "edit-check": ("installed",), "preview": ("installed",), "gate": ()}
+         "edit-check": ("installed",), "preview": ("installed",), "gate": (), "stack": ()}
 REPS = 3
 FAST_SECONDS = 2.0
 FAST_REPS = 10
@@ -74,6 +75,8 @@ WORLD = Path("/usr/local/bin/tourikos-world")
 PREVIEW = Path("/usr/local/bin/tourikos-preview")
 PREVIEW_DRIVE = Path(__file__).resolve().parent / "preview.py"
 GATE_DRIVE = Path(__file__).resolve().parent / "gate.py"
+STACK_DRIVE = Path(__file__).resolve().parent / "stack.py"
+STACK_NUMBERS = ("up_seconds", "callback_seconds", "random_seconds", "down_seconds", "total_seconds")
 GATE_NUMBERS = ("gate_memory", "gate_direct_seconds", "gate_passed_seconds", "gate_decrypted_seconds", "gate_direct_rate",
                 "gate_passed_rate", "gate_decrypted_rate", "gate_install_seconds", "gate_install_unloaded_seconds",
                 "gate_clone_seconds", "gate_clone_unloaded_seconds")
@@ -153,6 +156,8 @@ def steps(repo, fs, everywhere=False, box=False):
         found.append(("preview", None, "stock"))
     if box and "gate" in profile:
         found.append(("gate", None, "stock"))
+    if "stack" in profile:
+        found.append(("stack", None, "stock"))
     if postgres and "start" in tasks:
         found.append(("start", None, "pg-nosync"))
     found.append(("build", None, "tmpfs-out"))
@@ -646,6 +651,8 @@ class Bench:
             return self.preview(variant)
         if task == "gate":
             return self.gate(variant)
+        if task == "stack":
+            return self.stack(variant)
         spec = self.spec(task)
         fact = PROVIDES.get(task)
         self.state.discard(fact)
@@ -859,6 +866,21 @@ class Bench:
             self.state.add("installed")
         return {**context, **result}
 
+    def stack(self, variant):
+        spec = {"image": POSTGRES_IMAGE, "world": self.run.args.box}
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(STACK_DRIVE))} {shlex.quote(json.dumps(spec))}"
+        sh("sync")
+        context = {"load": os.getloadavg()[0], "pressure": pressure(), "started_at": now_iso()}
+        bus = {name: os.environ[name] for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if name in os.environ}
+        result = self.run.measure(command, self.base, self.env(bus, variant))
+        found = dict(re.findall(r"^rig-stack (\S+) (\S+)$", (self.run.dir / result["log"]).read_text(errors="replace"), re.M))
+        result.update({f"stack_{name}": float(found[name]) for name in STACK_NUMBERS if name in found},
+                      rep_seconds=result["seconds"])
+        result["ok"] = result["exit_code"] == 0 and all(name in found for name in STACK_NUMBERS)
+        if result["ok"]:
+            result["seconds"] = float(found["total_seconds"])
+        return {**context, **result}
+
     def hook_outcome(self, wt, log):
         lines = [line for line in (self.run.dir / log).read_text(errors="replace").splitlines()
                  if line.startswith("tourikos: ")]
@@ -943,6 +965,11 @@ def prerequisites(args, items):
         missing.append("80-worlds and 87-previews for the preview task")
     if any(item["task"] == "gate" for item in items) and not (shutil.which("tourikos-gate") and shutil.which("tourikos-secret")):
         missing.append("25-gate and 26-secrets for the gate task")
+    if any(item["task"] == "stack" for item in items):
+        if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
+            missing.append("docker compose for the stack task")
+        if args.box and not os.access(WORLD, os.X_OK):
+            missing.append("80-worlds for the stack task")
     if any(item["task"] == "browser" for item in items):
         if not os.access(CHROME, os.X_OK):
             missing.append("Google Chrome for the browser task (rig/setup.sh, or 91-browser on a box)")

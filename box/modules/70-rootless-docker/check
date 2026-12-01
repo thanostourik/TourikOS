@@ -35,6 +35,9 @@ assert "the box user isn't in the docker group" bash -c "! id -nG $TOURIKOS_USER
 assert "the rootless daemon is enabled and running, and lingering is on" bash -c \
   "test -e /var/lib/systemd/linger/$TOURIKOS_USER && runuser -u $TOURIKOS_USER -- env XDG_RUNTIME_DIR=/run/user/$TOURIKOS_UID systemctl --user is-enabled --quiet docker.service && runuser -u $TOURIKOS_USER -- env XDG_RUNTIME_DIR=/run/user/$TOURIKOS_UID systemctl --user is-active --quiet docker.service"
 assert_match "the standard socket path leads to the user's daemon" "^/run/user/$TOURIKOS_UID/docker\.sock$" readlink /run/docker.sock
+assert_match "the daemon's socket is in a folder of its own, which a world mounts its own daemon's socket over" \
+  "^tourikos-docker/docker\.sock socket$" \
+  bash -c "echo \"\$(readlink /run/user/$TOURIKOS_UID/docker.sock) \$(stat -c %F /run/user/$TOURIKOS_UID/tourikos-docker/docker.sock)\""
 assert_match "an agent's docker is rootless, with its data in the user's home" \
   "^name=rootless $TOURIKOS_HOME/\.local/share/docker\$" \
   run_as_agent notty "docker info -f '{{range .SecurityOptions}}{{if eq . \"name=rootless\"}}{{.}}{{end}}{{end}} {{.DockerRootDir}}'"

@@ -6,7 +6,9 @@ Requires=dbus.socket
 [Service]
 Environment=PATH=/usr/share/docker.io/contrib:/sbin:/usr/sbin:/usr/local/bin:/usr/bin:/bin
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false
-ExecStart=/usr/share/docker.io/contrib/dockerd-rootless.sh
+ExecStartPre=/usr/bin/mkdir -p %t/tourikos-docker
+ExecStartPre=/usr/bin/ln -sfn tourikos-docker/docker.sock %t/docker.sock
+ExecStart=/usr/share/docker.io/contrib/dockerd-rootless.sh -H unix://%t/tourikos-docker/docker.sock
 ExecReload=/bin/kill -s HUP $MAINPID
 TimeoutSec=0
 RestartSec=2

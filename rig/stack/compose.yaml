@@ -1,0 +1,12 @@
+services:
+  web:
+    image: ${RIG_STACK_IMAGE}
+    command: ["sh", "-c", 'while true; do printf "HTTP/1.0 200 OK\r\n\r\nrig-stack-web" | nc -l -p 80; done']
+    ports:
+      - "127.0.0.1:${RIG_STACK_PORT}:80"
+      - "${RIG_STACK_GATEWAY}:${RIG_STACK_PORT}:80"
+  caller:
+    image: ${RIG_STACK_IMAGE}
+    profiles: [caller]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    command: ["sh", "-c", "wget -T 5 -qO- http://${RIG_STACK_GATEWAY}:${RIG_STACK_STUB}/ && wget -T 5 -qO- http://host.docker.internal:${RIG_STACK_STUB}/"]
