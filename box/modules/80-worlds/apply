@@ -22,10 +22,13 @@ ensure_file "$LIB/world/thread" 755 root <"$MODULE_DIR/thread"
 ensure_file "$LIB/world/docker" 755 root <"$MODULE_DIR/docker"
 ensure_file "$LIB/world/daemon.json" 644 root <"$MODULE_DIR/daemon.json"
 ensure_link /usr/local/bin/tourikos-world "$LIB/world/enter"
-ensure_file /etc/tmpfiles.d/tourikos-worlds.conf 644 root <<<'d /run/containerd 0755 root root -'
-if [[ ! -d /run/containerd ]]; then
+ensure_file /etc/tmpfiles.d/tourikos-worlds.conf 644 root <<'EOF'
+d /run/containerd 0755 root root -
+d /run/docker 0700 root root -
+EOF
+if [[ ! -d /run/containerd || ! -d /run/docker ]]; then
   systemd-tmpfiles --create /etc/tmpfiles.d/tourikos-worlds.conf
-  note "made /run/containerd, which each world covers with its own"
+  note "made /run/containerd and /run/docker, which each world covers with its own"
 fi
 ensure_dir /etc/codex 755 root
 ensure_file /etc/codex/managed_config.toml 644 root <"$MODULE_DIR/managed_config.toml"

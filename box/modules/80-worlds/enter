@@ -55,8 +55,10 @@ if [[ ${1:-} == --inside ]]; then
   mount --bind "$dir/avd" "/run/user/$uid/avd"
   mount --bind "$dir/playwright" "$HOME/.cache/ms-playwright/daemon"
   mount --bind "$dir/playwright-b" "$HOME/.cache/ms-playwright/b"
-  # containerd puts its shims' sockets in /run/containerd, whatever its config says
+  # containerd puts its shims' sockets in /run/containerd, and Docker looks for plugins in /run/docker, whatever
+  # their configs say
   mount -t tmpfs -o mode=0711 tmpfs /run/containerd
+  mount -t tmpfs -o mode=0700 tmpfs /run/docker
   mkdir -p "/run/user/$uid/tourikos-docker"
   mount --bind "$dir/docker-socket" "/run/user/$uid/tourikos-docker"
   systemd-socket-activate -l "$dir/docker-socket/docker.sock" -E "TOURIKOS_WORLD_ID=$TOURIKOS_WORLD_ID" \
