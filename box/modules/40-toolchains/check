@@ -68,6 +68,11 @@ everywhere "php finds a syntax error and accepts good code" 'No syntax errors de
 everywhere "psql 18 runs and pg_isready reports no server" '^psql \(PostgreSQL\) 18\..*; pg_isready exit 2$' \
   'v=$(psql --version); pg_isready -h 127.0.0.1 -p 1 >/dev/null; echo "$v; pg_isready exit $?"'
 
+everywhere "jq reads a field from JSON" '^1$' "echo '{\"a\": 1}' | jq .a"
+
+everywhere "tee and timeout are GNU's" '^tee \(GNU coreutils\) .*; timeout \(GNU coreutils\) ' \
+  'echo "$(tee --version | head -n 1); $(timeout --version | head -n 1)"'
+
 everywhere "xvfb-run starts a display" '^display :' \
   "xvfb-run -a sh -c 'test -n \"\$DISPLAY\" && echo \"display \$DISPLAY\"'"
 

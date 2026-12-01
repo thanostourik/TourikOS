@@ -126,8 +126,20 @@ assert_match "a world started outside a worktree serves each client its own work
 if [[ $(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null) == 0 ]]; then
   assert_match "the listener answers on [::1] too" '^1$' \
     in_world -C "$long/wt1" bash -c "$LISTENER psql -h ::1 -XAtc 'select 1'"
+  as_user tee "$dir/ipv6-socket.py" >/dev/null <<'PY'
+import socket, struct
+client = socket.socket(socket.AF_INET6)
+client.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+client.connect(("::ffff:127.0.0.1", 5432))
+startup = struct.pack("!i", 196608) + b"user\0postgres\0database\0postgres\0\0"
+client.sendall(struct.pack("!i", len(startup) + 4) + startup)
+print("refused" if client.recv(1) == b"E" else "served")
+PY
+  assert_match "a client that reaches 127.0.0.1 from an IPv6 socket, as Java does, is served" '^served$' \
+    in_world -C "$long/wt1" bash -c "$LISTENER python3 -I $dir/ipv6-socket.py"
 else
   skip "the listener answers on [::1] too" "IPv6 is off on the box's loopback"
+  skip "a client that reaches 127.0.0.1 from an IPv6 socket, as Java does, is served" "IPv6 is off on the box's loopback"
 fi
 
 shared_server() {

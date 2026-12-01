@@ -6,16 +6,23 @@ import subprocess
 import sys
 
 DEV_POSTGRES = sys.argv[1]
+IPV4_MAPPED = "0000000000000000FFFF0000"
 servers = {}
+
+
+def over_ipv4(address):
+    return len(address) == 13 or address.startswith(IPV4_MAPPED)
 
 
 def socket_inode(port, family):
     local, remote = f":{port:04X}", ":1538"
-    table = "/proc/self/net/tcp6" if family == socket.AF_INET6 else "/proc/self/net/tcp"
-    with open(table) as file:
-        for row in (line.split() for line in file.readlines()[1:]):
-            if row[1].endswith(local) and row[2].endswith(remote):
-                return row[9]
+    # a client on 127.0.0.1 may hold an IPv6 socket, as Java does: its row is in tcp6, at an IPv4-mapped address
+    for table in filter(os.path.exists, ("/proc/self/net/tcp", "/proc/self/net/tcp6")):
+        with open(table) as file:
+            for row in (line.split() for line in file.readlines()[1:]):
+                if (row[1].endswith(local) and row[2].endswith(remote)
+                        and over_ipv4(row[1]) == (family == socket.AF_INET)):
+                    return row[9]
     return None
 
 

@@ -175,6 +175,20 @@ ensure_packages() {
   changed "apt install ${wanted[*]}"
 }
 
+ensure_package_replacing() {
+  local package=$1 replaced=$2 installed
+  installed=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+  if [[ $installed == installed ]]; then
+    CHANGED=no
+    return 0
+  fi
+  if [[ $_APT_LISTS != fresh ]]; then
+    _apt_update
+  fi
+  _apt_get install -y --allow-remove-essential "$package" "$replaced-"
+  changed "apt install $package, replacing $replaced"
+}
+
 _unquote() {
   local value=$1
   if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
