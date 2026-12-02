@@ -7,4 +7,6 @@ ensure_dir "$LIB" 755 root
 ensure_file "$LIB/jobs.py" 644 root <"$MODULE_DIR/jobs.py"
 ensure_file /usr/local/bin/tourikos-job 755 root <"$MODULE_DIR/tourikos-job"
 ensure_file /usr/local/bin/tourikos-wait 755 root <"$MODULE_DIR/tourikos-wait"
+ensure_file /usr/local/bin/pkill 755 root <"$MODULE_DIR/ignore-ancestors"
+ensure_file /usr/local/bin/pgrep 755 root <"$MODULE_DIR/ignore-ancestors"
 ensure_skill "$MODULE_DIR/run-and-verify"

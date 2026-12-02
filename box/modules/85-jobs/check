@@ -35,6 +35,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+assert_in_shells "bare notty pty" "pkill -f and pgrep -f skip the shell that runs them" '^pgrep 1, pkill 0, shell alive$' \
+  'n=73$$; bash -c "sleep $n & count=\$(pgrep -fc \"sleep $n\"); pkill -f \"sleep $n\"; status=\$?; wait; echo \"pgrep \$count, pkill \$status, shell alive\""'
+
 {
   started=$(_now) status=0
   as_user tourikos-wait file "$tmp/never" >"$tmp/default" 2>&1 || status=$?

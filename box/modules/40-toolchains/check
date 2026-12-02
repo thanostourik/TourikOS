@@ -70,6 +70,8 @@ everywhere "psql 18 runs and pg_isready reports no server" '^psql \(PostgreSQL\)
 
 everywhere "jq reads a field from JSON" '^1$' "echo '{\"a\": 1}' | jq .a"
 
+everywhere "file names a file's type" '^POSIX shell script' "printf '#!/bin/sh\\n' >s && file -b s"
+
 everywhere "tee and timeout are GNU's" '^tee \(GNU coreutils\) .*; timeout \(GNU coreutils\) ' \
   'echo "$(tee --version | head -n 1); $(timeout --version | head -n 1)"'
 

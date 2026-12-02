@@ -16,7 +16,7 @@ COREPACK_HOME=/opt/corepack
 DOWNLOADS=/var/tmp/tourikos-toolchains
 
 APT_PACKAGES=(
-  openjdk-21-jdk-headless python3-venv php-cli postgresql-client jq
+  openjdk-21-jdk-headless python3-venv php-cli postgresql-client jq file
   xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1 libxtst6
 )
 

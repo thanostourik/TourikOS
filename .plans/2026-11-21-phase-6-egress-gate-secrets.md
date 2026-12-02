@@ -1,6 +1,6 @@
 # Phase 6: Egress gate and secrets
 
-Status: in progress. Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
+Status: done on 2026-12-02. What the coding machine and real sessions proved is in [2026-11-23-coding-machine.md](2026-11-23-coding-machine.md). Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
 worlds ([phase file](2026-11-02-phase-2-worktrees-worlds.md)), Phase 1's GitHub tokens
 (`23-github`), and Phase 5's tunnel ([phase file](2026-11-20-phase-5-human-previews.md)). There is
 no coding machine, so every step is built and checked in test VMs (Running the steps in parallel,
@@ -772,7 +772,9 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
   `ssh-add` ([coding-machine plan](2026-11-23-coding-machine.md), step 17).
 - **Real sessions.** The box runs in audit mode (Decision, 2026-11-29). The log shows which hosts
   the agents reach; the miner's `refused by the gate` cause stays near zero unless enforce is
-  turned on.
+  turned on. Done on 2026-12-02: the after-set's 68 sessions have 0 calls of `refused by the
+  gate` ([before-and-after plan](2026-10-31-phase-1-before-after.md), Results, Comparison). The
+  open questions below that wait for real use stay open: the window was too short to answer them.
 
 ## Open questions
 
