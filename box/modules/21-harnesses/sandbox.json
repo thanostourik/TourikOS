@@ -1,0 +1,5 @@
+{
+  "sandbox": {
+    "bwrapPath": "/usr/local/lib/tourikos/bwrap"
+  }
+}

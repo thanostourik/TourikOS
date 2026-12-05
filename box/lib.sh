@@ -99,6 +99,17 @@ ensure_file() {
   _install_file "$staged" "$path" "$mode" "$ids" "$path"
 }
 
+ensure_copy() {
+  local source=$1 path=$2 any=no
+  ensure_file "$path" 755 root <"$source"
+  if [[ $CHANGED == yes ]]; then any=yes; fi
+  ensure_file "/etc/apt/apt.conf.d/90tourikos-${path##*/}" 644 root <<EOF
+DPkg::Post-Invoke { "if [ -e $source ] && ! cmp -s $source $path; then install -m 755 $source $path.new && mv -fT $path.new $path; fi"; };
+EOF
+  if [[ $CHANGED == yes ]]; then any=yes; fi
+  CHANGED=$any
+}
+
 ensure_dir() {
   local path=${1%/} mode=$2 ids
   ids=$(_ids "$3")

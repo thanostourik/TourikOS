@@ -155,6 +155,8 @@ host_net=$(in_user_manager readlink /proc/self/ns/net)
 assert_match "passt, xvfb, dbus-daemon, and gnu-coreutils are installed" $'^(install ok installed\n){3}install ok installed$' \
   dpkg-query -W -f='${Status}\n' passt xvfb dbus-daemon gnu-coreutils
 assert "the unshare copy has the bytes of /usr/bin/unshare" cmp /usr/bin/unshare "$LIB/unshare"
+assert_match "apt copies a new unshare after it installs packages" \
+  'cmp -s /usr/bin/unshare /usr/local/lib/tourikos/unshare' apt-config dump DPkg::Post-Invoke
 assert "AppArmor has the profile tourikos-unshare loaded" \
   grep -qx 'tourikos-unshare (unconfined)' /sys/kernel/security/apparmor/profiles
 assert_match "Ubuntu's restriction on user namespaces stays on" '^1$' \

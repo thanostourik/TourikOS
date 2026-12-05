@@ -2,6 +2,7 @@
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
 bin=$TOURIKOS_HOME/.local/bin
+LIB=/usr/local/lib/tourikos
 tmp=$(user_tmpdir)
 as_user mkdir "$tmp/claude" "$tmp/codex" "$tmp/workspace"
 
@@ -33,6 +34,14 @@ read_only_sandbox() {
   [[ $output == *"Read-only file system"* ]] || { printf '%s\n' "$output"; return 1; }
 }
 
+claude_sandbox() {
+  as_user mkdir "$tmp/claude-sandbox"
+  as_user tee "$tmp/claude-sandbox/settings.json" >/dev/null <<'EOF'
+{"sandbox": {"enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false}}
+EOF
+  claude_probe "$tmp/claude-sandbox" "$1" "$tmp/stub-sandbox.log"
+}
+
 assert "claude resolves into ~/.local/share/claude/versions/" \
   resolves_into "$bin/claude" "$TOURIKOS_HOME/.local/share/claude/versions"
 assert_match "claude --version" '\(Claude Code\)' as_user "$bin/claude" --version
@@ -47,6 +56,14 @@ assert "no installer added PATH lines to a shell startup file" prints_nothing \
   "$TOURIKOS_HOME/.bash_profile" --no-messages
 assert_match "Claude Code runs a tool call against the stub" 'harness-ok' \
   claude_probe "$tmp/claude" 'echo harness-ok' "$tmp/stub.log"
+assert "the bwrap copy has the bytes of /usr/bin/bwrap" cmp /usr/bin/bwrap "$LIB/bwrap"
+assert_match "apt copies a new bwrap after it installs packages" 'cmp -s /usr/bin/bwrap /usr/local/lib/tourikos/bwrap' \
+  apt-config dump DPkg::Post-Invoke
+assert "AppArmor has the profile tourikos-bwrap loaded" \
+  grep -qx 'tourikos-bwrap (unconfined)' /sys/kernel/security/apparmor/profiles
+assert_match "Claude Code's sandbox runs a command through the bwrap copy, read-only outside its folder" \
+  'sandbox-ok.*tourikos-bwrap \(unconfined\).*Read-only file system' \
+  claude_sandbox 'echo sandbox-ok; cat /proc/self/attr/current; echo; echo x > /etc/tourikos-probe || true'
 assert "Codex loads its config and builds a prompt with a developer message" holds_developer_message
 assert "codex sandbox runs a command" in_sandbox -- true
 assert "the default sandbox is read-only" read_only_sandbox

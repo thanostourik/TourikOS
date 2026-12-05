@@ -5,6 +5,7 @@ CLAUDE_VERSION=2.1.314
 CODEX_VERSION=0.166.0
 
 bin=$TOURIKOS_HOME/.local/bin
+LIB=/usr/local/lib/tourikos
 
 if ! as_user "$bin/claude" --version >/dev/null 2>&1; then
   as_user bash -c "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s $CLAUDE_VERSION" >&2
@@ -27,6 +28,17 @@ exec "$bin/$tool" "\$@"
 WRAPPER
 done
 
-ensure_packages bubblewrap
+ensure_packages bubblewrap socat
+
+ensure_dir "$LIB" 755 root
+ensure_copy /usr/bin/bwrap "$LIB/bwrap"
+ensure_file /etc/apparmor.d/tourikos-bwrap 644 root <"$MODULE_DIR/apparmor"
+if [[ $CHANGED == yes ]] || ! grep -qx 'tourikos-bwrap (unconfined)' /sys/kernel/security/apparmor/profiles; then
+  apparmor_parser -r /etc/apparmor.d/tourikos-bwrap
+  changed "loaded the AppArmor profile tourikos-bwrap"
+fi
+ensure_dir /etc/claude-code 755 root
+ensure_dir /etc/claude-code/managed-settings.d 755 root
+ensure_file /etc/claude-code/managed-settings.d/tourikos-sandbox.json 644 root <"$MODULE_DIR/sandbox.json"
 
 ensure_instructions
