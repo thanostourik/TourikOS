@@ -59,8 +59,8 @@ if [[ ${1:-} == --inside ]]; then
   # their configs say
   mount -t tmpfs -o mode=0711 tmpfs /run/containerd
   mount -t tmpfs -o mode=0700 tmpfs /run/docker
-  mkdir -p "/run/user/$uid/tourikos-docker"
-  mount --bind "$dir/docker-socket" "/run/user/$uid/tourikos-docker"
+  mkdir -p "$HOME/.docker/run"
+  mount --bind "$dir/docker-socket" "$HOME/.docker/run"
   systemd-socket-activate -l "$dir/docker-socket/docker.sock" -E "TOURIKOS_WORLD_ID=$TOURIKOS_WORLD_ID" \
     -E "TOURIKOS_WORLD_DIR=$dir" -E "XDG_RUNTIME_DIR=/run/user/$uid" \
     -E "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
