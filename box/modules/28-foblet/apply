@@ -22,12 +22,14 @@ footprint() {
   } | sha256sum
 }
 
-ensure_packages git curl openssl
+write_config() {
+  ensure_dir /etc/foblet 755 root
+  if [[ ! -e $CONFIG ]]; then
+    ensure_file "$CONFIG" 644 root < <(sed "s/@USER@/$TOURIKOS_USER/" "$MODULE_DIR/foblet.toml")
+  fi
+}
 
-ensure_dir /etc/foblet 755 root
-if [[ ! -e $CONFIG ]]; then
-  ensure_file "$CONFIG" 644 root < <(sed "s/@USER@/$TOURIKOS_USER/" "$MODULE_DIR/foblet.toml")
-fi
+ensure_packages git curl openssl
 
 # a service that just started has not heard from Passbolt yet: each status waits 5 s for it, and
 # foblet itself gives it 30 s
@@ -40,7 +42,7 @@ if [[ ! -e $BINARY ]]; then
     python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])') ||
     die "can't ask GitHub for foblet's latest release"
   download=$(mktemp -d)
-  curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 --output-dir "$download" --remote-name-all \
+  curl -fsSL --fail-early --retry 3 --connect-timeout 30 --max-time 300 --output-dir "$download" --remote-name-all \
     "$RELEASES/download/$tag/$program" "$RELEASES/download/$tag/SHA256SUMS" "$RELEASES/download/$tag/SHA256SUMS.sig" ||
     die "can't download foblet $tag"
   openssl pkeyutl -verify -pubin -inkey "$MODULE_DIR/release-key.pem" -rawin \
@@ -51,10 +53,12 @@ if [[ ! -e $BINARY ]]; then
   chmod 755 "$download/$program"
   [[ $("$download/$program" version) == "$tag" ]] ||
     die "foblet $tag: $program doesn't say it is $tag, so foblet was not installed"
+  write_config
   "$download/$program" install --user "$TOURIKOS_USER"
   changed "foblet $tag, installed from its release"
   tries=6
 else
+  write_config
   before=$(footprint)
   "$BINARY" install --user "$TOURIKOS_USER"
   if [[ $(footprint) != "$before" ]]; then

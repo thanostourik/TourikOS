@@ -206,7 +206,9 @@ Files in the module: `apply`, `check`, `release-key.pem` (foblet's public releas
 
 1. `ensure_packages git curl openssl`.
 2. **The config.** `ensure_dir /etc/foblet 755 root`. When `/etc/foblet/foblet.toml` is missing,
-   `apply` writes it, root's, mode 644, before `foblet install` would write its own:
+   `apply` writes it, root's, mode 644, right before `foblet install` would write its own. On a box
+   without foblet that is after the release passed its checks, so a failed download or check leaves
+   no config:
 
    ```toml
    user = "<box user>"
@@ -220,7 +222,7 @@ Files in the module: `apply`, `check`, `release-key.pem` (foblet's public releas
 3. **The release, only when `/usr/local/bin/foblet` is missing** (Decisions 6 and 7):
    - The tag of the latest release, from `api.github.com/repos/thanostourik/foblet/releases/latest`.
    - Into a new root-only temp folder: `foblet-linux-amd64` or `-arm64`, `SHA256SUMS` and
-     `SHA256SUMS.sig`, all from that tag.
+     `SHA256SUMS.sig`, all from that tag. A failed download of any of them stops the module.
    - `openssl pkeyutl -verify` with `release-key.pem`; then the program's line of `SHA256SUMS`
      through `sha256sum --check`; then the program's `version` must print the tag. A failed check
      stops the module with an error that names it, and nothing is installed.
@@ -590,3 +592,32 @@ branch run as root for a box user `thanos`:
 
 Not run: the module on the coding machine, which keeps its `88b1d28` service until foblet's step
 7, and the test VMs' full install.
+
+### Every failed download stops the install, 2026-12-06
+
+The three release files came in one `curl` call, which reports only the last transfer's result.
+A missing program or `SHA256SUMS` went unnoticed, and a later check stopped the install with the
+wrong reason. `curl --fail-early` now stops at the first failed transfer, as the desktop repo's
+install does. And the config was written before the download, so a failed install left
+`/etc/foblet/foblet.toml` on a box without foblet. It is now written right before `foblet install`.
+
+Proof in a throwaway systemd container (Ubuntu 26.04) with a copy of `apply` pointed at a local
+stand-in for GitHub that serves the real `v0.1.0` files. Every failure exits 1. On `main` each
+leaves `/etc/foblet/foblet.toml`. With this fix none leaves `/etc/foblet`, a program, a `foblet`
+user, a unit, or a temp folder:
+
+```text
+case                       main                                                 this fix
+no foblet-linux-amd64      foblet-linux-amd64 doesn't match SHA256SUMS          can't download foblet v0.1.0
+no SHA256SUMS              SHA256SUMS is not signed with release-key.pem        can't download foblet v0.1.0
+no SHA256SUMS.sig          can't download foblet v0.1.0                         can't download foblet v0.1.0
+one byte of the program    -                                                    foblet-linux-amd64 doesn't match SHA256SUMS
+release host refuses       -                                                    can't download foblet v0.1.0
+stand-in stopped           -                                                    can't ask GitHub for foblet's latest release
+genuine v0.1.0             -                                                    changed: foblet v0.1.0, installed from its release
+```
+
+The genuine install writes the config first, root's, mode 644, and foblet keeps it. The program
+has the `SHA256SUMS` checksum, and the service is active. A second run changes nothing. With
+foblet installed and the config deleted, the next run writes it again. The container and its image
+were removed.
