@@ -1,6 +1,6 @@
 # Phase 6: Egress gate and secrets
 
-Status: done on 2026-12-02. What the coding machine and real sessions proved is in [2026-11-23-coding-machine.md](2026-11-23-coding-machine.md). Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
+Status: in progress. Steps 1 to 6 were done on 2026-12-02; step 7, foblet, was added on 2026-12-04. What the coding machine and real sessions proved is in [2026-11-23-coding-machine.md](2026-11-23-coding-machine.md). Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
 worlds ([phase file](2026-11-02-phase-2-worktrees-worlds.md)), Phase 1's GitHub tokens
 (`23-github`), and Phase 5's tunnel ([phase file](2026-11-20-phase-5-human-previews.md)). There is
 no coding machine, so every step is built and checked in test VMs (Running the steps in parallel,
@@ -54,6 +54,25 @@ same steps as any Linux machine, so that anyone can follow a project's own instr
   HTTPS remote still gets an owner's placeholder if a human stores one.
 - **What it gives up:** an agent can read the SSH key and the `gh` login, and use every key loaded
   with `ssh-add`, as on the user's laptop.
+
+## Decision, 2026-12-04: credentials move to foblet
+
+The 2026-11-30 decision gave up one thing: an agent can read the SSH key. It also left every
+passphrase and service login waiting for a human after a reboot. The user is building foblet for
+that, a tool of its own that any Linux machine installs the same way (`thanostourik/foblet`). It
+runs as its own user, holds the credentials, signs for `ssh` and `git`, and forwards requests to
+services such as Jira with the login added. The box user's programs use the credentials and can't
+read them.
+
+- **The box installs foblet with a module, `28-foblet`** (step 7). The module does little more than
+  run foblet's own `install` and `apply`, in keeping with the 2026-11-30 decision.
+- **`foblet apply` tells `ssh`, `git`, and commit signing where the key is**, in their own config
+  files. `27-ssh-keys` stays as it is: `SSH_AUTH_SOCK` still names Ubuntu's key agent, which foblet
+  doesn't use.
+- **A world forwards the ports of foblet's local addresses** to the host's loopback, as it does
+  T3's port. Since 2026-12-06 only git servers have one: Jira and other services go through
+  foblet's socket files, which a world reaches without a forward.
+- **Unchanged:** the gate in audit mode, `tourikos-secret`, the swap, and `gh`'s own login.
 
 ## Goal
 
@@ -538,6 +557,19 @@ Every module follows Phase 1's pattern: `apply` and `check`, idempotent, and `bo
      run, every check of every module passing, after a reboot too. The VMs are then saved as
      `phase6`.
    - Then Results, the roadmap's status and targets, and the status lines here.
+7. **foblet.** Status: in progress. Plan: `2026-12-04-phase-6-foblet.md`. Modules `28-foblet`
+   (new), `80-worlds` (the launcher), `27-ssh-keys` (its check). Added on 2026-12-04 (Decision).
+   - One proof first, for foblet's own plan: a world reaches a signer socket and a local address
+     that belong to another user. Done on 2026-12-04: the socket is reachable today, and a local
+     address needs the launcher's forward.
+   - Then the module, which installs foblet's latest release when foblet is missing, after checking
+     its signature, checksum and version, writes its first config, and runs `foblet install` and
+     `foblet apply`. Until 2026-12-06 it built foblet from a pinned commit.
+   - Done when its check shows: the service runs as its own user from a release; the box
+     user can't read its store or its memory; the signer answers the box user from a shell and a
+     world, and refuses another account; `ssh` and commit signing use the signer; and a world
+     reaches every local address the config names. And when foblet's own "Done when" list passes
+     on the coding machine after a reboot.
 
 ## Running the steps in parallel
 

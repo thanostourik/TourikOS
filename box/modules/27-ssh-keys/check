@@ -10,6 +10,8 @@ tmp=$(user_tmpdir)
 known=$tmp/known_hosts
 server=$SERVER_USER@$ADDRESS
 gate_rule=no
+agent_option=
+if [[ -e /etc/ssh/ssh_config.d/50-foblet.conf ]]; then agent_option="-o IdentityAgent=$SOCKET"; fi
 mode_before=
 
 agent() {
@@ -114,24 +116,24 @@ fi
 
 shell_login() {
   local output
-  output=$(in_user_manager ssh -o UserKnownHostsFile="$known" "$server" whoami 2>"$tmp/login")
+  output=$(in_user_manager ssh $agent_option -o UserKnownHostsFile="$known" "$server" whoami 2>"$tmp/login")
   [[ $output == "$SERVER_USER" ]] && ssh-keygen -F "$ADDRESS" -f "$known" | grep -q ' ssh-' ||
     { echo "$output"; cat "$tmp/login" "$known" 2>&1; return 1; }
 }
 assert "a login from a shell uses the agent's key, accepts the new host without asking, and remembers it" shell_login
 assert_match "a login from a world uses the agent's key" "^$SERVER_USER\$" \
-  in_world ssh -o UserKnownHostsFile="$known" "$server" whoami
+  in_world ssh $agent_option -o UserKnownHostsFile="$known" "$server" whoami
 SCP_GIT='
-o="-o UserKnownHostsFile=$1"
+o="$4 -o UserKnownHostsFile=$1"
 head -c 4096 /dev/urandom > "$3/sent"
 scp $o "$3/sent" "$2:copy" && scp $o "$2:copy" "$3/back" && cmp "$3/sent" "$3/back" && echo scp=same
 GIT_SSH_COMMAND="ssh $o" git ls-remote "$2:repo.git" && echo git=ok
 '
 assert_match "scp copies a file there and back in a world, and git ls-remote over SSH works there" \
-  $'^scp=same\ngit=ok$' in_world bash -c "$SCP_GIT" _ "$known" "$server" "$tmp"
+  $'^scp=same\ngit=ok$' in_world bash -c "$SCP_GIT" _ "$known" "$server" "$tmp" "$agent_option"
 if [[ $gate_rule == yes ]]; then
   assert_match "with the gate and the rule tcp $ADDRESS:22, a login from a world succeeds" "^$SERVER_USER\$" \
-    in_world ssh -o UserKnownHostsFile="$known" "$server" whoami
+    in_world ssh $agent_option -o UserKnownHostsFile="$known" "$server" whoami
 else
   skip "with the gate and the tcp rule, a login from a world succeeds" "no gate: $GATE is missing"
 fi
@@ -150,7 +152,7 @@ assert "ssh to a host with a changed key fails without asking, within 5 s" chang
 removed() {
   local output
   agent ssh-add -q -d - <"$secret/key.pub" || return
-  output=$(in_user_manager ssh -o UserKnownHostsFile="$known" "$server" true 2>&1) || true
+  output=$(in_user_manager ssh $agent_option -o UserKnownHostsFile="$known" "$server" true 2>&1) || true
   [[ $output == *"Permission denied (publickey)"* ]] || { echo "login: $output"; return 1; }
 }
 assert "ssh-add -d takes the key out again, and a login fails at once" removed

@@ -1,0 +1,5 @@
+user = "@USER@"
+
+[ssh]
+keys = ["ssh-key"]
+sign_commits = true

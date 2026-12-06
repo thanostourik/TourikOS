@@ -137,11 +137,21 @@ host_loopback=169.254.1.2
 # an entry that can't be copied, such as a dangling link, is left out
 if [[ -d /etc/ssh/ssh_config.d ]]; then cp -RL /etc/ssh/ssh_config.d "$dir/ssh_config.d" 2> /dev/null || true; fi
 
-port=none
+declare -A host_ports=()
 runtime=$(cat "${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json" 2> /dev/null || true)
 if [[ $runtime =~ \"port\":[[:space:]]*([0-9]+) ]]; then
-  port=${BASH_REMATCH[1]}
+  host_ports[${BASH_REMATCH[1]}]=1
 fi
+# pasta refuses the whole list for one repeated or impossible port, and then no world starts
+if [[ -r /etc/foblet/foblet.toml ]]; then
+  while read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^port[[:space:]]*=[[:space:]]*([0-9]{1,5})[[:space:]]*(#.*)?$ ]]; then
+      port=$((10#${BASH_REMATCH[1]}))
+      if ((port >= 1 && port <= 65535)); then host_ports[$port]=1; fi
+    fi
+  done < /etc/foblet/foblet.toml
+fi
+forwarded=$(IFS=,; echo "${!host_ports[*]}")
 
 scope=(--unit="tourikos-world-$id" -p OOMPolicy=continue -p "MemoryMax=$TOURIKOS_WORLD_MEMORY_MAX"
   -p MemorySwapMax=0 -p TimeoutStopSec=10s -p Delegate=yes)
@@ -163,7 +173,7 @@ child=$!
 echo "$child" > "$dir/pid"
 if ! wait_for "$dir/ready" "$child" ||
   ! pasta --quiet --config-net --dns-forward "$dns" --map-host-loopback "$host_loopback" \
-    -t none -u none -U none -T "$port" "$child" < /dev/null >&2 ||
+    -t none -u none -U none -T "${forwarded:-none}" "$child" < /dev/null >&2 ||
   ! read -r child_cgroup < "/proc/$child/cgroup"; then
   cleanup
   exit 1

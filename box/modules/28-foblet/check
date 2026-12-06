@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+BINARY=/usr/local/bin/foblet
+CONFIG=/etc/foblet/foblet.toml
+SIGNER=/run/foblet/ssh.sock
+
+assert "foblet is installed at $BINARY" test -x "$BINARY"
+[[ -x $BINARY ]] || finish
+
+tmp=$(user_tmpdir)
+
+release() {
+  [[ $(stat -c '%U %a' "$BINARY") == "root 755" ]] || { stat -c '%U %a' "$BINARY"; return 1; }
+  "$BINARY" version 2>&1 | grep -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?' ||
+    { "$BINARY" version 2>&1; return 1; }
+}
+assert "$BINARY is root's, and a release, not a build of its own" release
+
+service_user() {
+  local shell uid
+  IFS=: read -r _ _ uid _ _ _ shell < <(getent passwd foblet)
+  [[ $uid -lt 1000 && $shell == /usr/sbin/nologin ]] || { getent passwd foblet; return 1; }
+  ! id -nG "$TOURIKOS_USER" | grep -qw foblet || { id -nG "$TOURIKOS_USER"; return 1; }
+}
+assert "foblet is a system user with no login shell, and the box user is not in its group" service_user
+
+pid=$(systemctl show -p MainPID --value foblet.service)
+service() {
+  systemctl is-enabled foblet.service
+  systemctl is-active foblet.service
+  ps -o user= -p "$pid"
+}
+assert_match "foblet.service is enabled and active, and runs as foblet" $'^enabled\nactive\nfoblet$' service
+
+config_values() {
+  python3 -I -c '
+import sys, tomllib
+config = tomllib.load(open(sys.argv[1], "rb"))
+print(config.get("user"))
+print(len(config.get("ssh", {}).get("keys", [])))
+addresses = config.get("address", {})
+print(*[address["port"] for address in addresses.values() if "port" in address])
+missing = [name for name, address in addresses.items() if "port" not in address]
+if missing:
+    sys.exit("addresses with no port: " + ", ".join(missing))
+' "$CONFIG"
+}
+config() {
+  [[ $(stat -c '%U %a' "$CONFIG") == "root 644" ]] || { stat -c '%U %a' "$CONFIG"; return 1; }
+  config_values
+}
+assert_match "$CONFIG is root's, readable by everyone, names the box user, and gives every address a port" \
+  "^$TOURIKOS_USER"$'\n' config
+keys=0
+ports=()
+{ read -r _; read -r keys; read -r -a ports; } < <(config_values 2>/dev/null || true) || true
+
+answers() {
+  local output status=0
+  output=$("$@" "$BINARY" status 2>&1) || status=$?
+  [[ $status -le 1 && $output == "user       $TOURIKOS_USER"$'\n'* ]] || { echo "exit $status: $output"; return 1; }
+}
+assert "foblet status answers the box user from a shell" answers as_user
+assert "foblet status answers in the user manager" answers in_user_manager
+assert "foblet status answers in a world" answers in_world
+
+# prints no output of a command that worked: it could hold a credential
+refused() {
+  local output
+  if output=$("$@" 2>&1); then echo "it worked: ${*: -3}"; return 1; fi
+  [[ $output == *"ermission denied"* || $output == *"not permitted"* ]] || { echo "$output"; return 1; }
+}
+assert "the box user can't list /var/lib/foblet" refused as_user ls /var/lib/foblet
+assert "nor in a world" refused in_world ls /var/lib/foblet
+assert "the box user can't read the service's environment" refused as_user cat "/proc/$pid/environ"
+assert "nor its memory" refused as_user head -c 1 "/proc/$pid/mem"
+assert "nor signal it" refused as_user kill -0 "$pid"
+
+signer() {
+  local output
+  output=$("$@" env SSH_AUTH_SOCK="$SIGNER" ssh-add -l 2>&1) || [[ $output == "The agent has no identities." ]] ||
+    { echo "$output"; return 1; }
+}
+assert "the signer answers the box user from a shell" signer as_user
+assert "the signer answers in the user manager" signer in_user_manager
+assert "the signer answers in a world" signer in_world
+refuses_others() {
+  ! signer runuser -u nobody -- >/dev/null
+}
+assert "the signer refuses another account" refuses_others
+
+listens() {
+  local sockets
+  sockets=$(ss -ltnpH "sport = :$1")
+  [[ -n $sockets ]] && ! grep -vE '^LISTEN +[0-9]+ +[0-9]+ +(127\.0\.0\.1|\[::1\]):' <<<"$sockets" &&
+    [[ $(grep -c "pid=$pid," <<<"$sockets") -eq $(wc -l <<<"$sockets") ]] || { echo "$sockets"; return 1; }
+}
+for port in "${ports[@]}"; do
+  assert "port $port listens on loopback only, in foblet's service" listens "$port"
+  # TRACE is the one request foblet answers itself, after it checked the user: nothing goes to the outside service
+  assert_match "a world reaches foblet on 127.0.0.1:$port as the box user" '^405$' \
+    in_world curl -sS -m 5 -o /dev/null -w '%{http_code}' -X TRACE "http://127.0.0.1:$port/"
+  assert_match "127.0.0.1:$port refuses another account" '^403$' \
+    runuser -u nobody -- curl -sS -m 5 -o /dev/null -w '%{http_code}' -X TRACE "http://127.0.0.1:$port/"
+done
+if [[ ${#ports[@]} -eq 0 ]]; then
+  skip "local addresses" "$CONFIG names none"
+fi
+
+if [[ $keys -eq 0 ]]; then
+  skip "ssh and git use the signer" "$CONFIG names no SSH key"
+  finish
+fi
+clean=no
+if "$BINARY" status >/dev/null 2>&1; then clean=yes; fi
+if [[ ! -e /etc/ssh/ssh_config.d/50-foblet.conf && $clean == no ]]; then
+  skip "ssh and git use the signer" "foblet status reports a problem, so foblet apply has not run"
+  finish
+fi
+
+key_agent() {
+  "$@" ssh -G tourikos-check.invalid 2>/dev/null | grep '^identityagent '
+}
+assert_match "ssh as the box user uses the signer" "^identityagent $SIGNER\$" key_agent as_user
+assert_match "ssh in a world uses the signer" "^identityagent $SIGNER\$" key_agent in_world
+
+SIGNED='
+git init -q "$1" && cd "$1" && echo "check $(cat /etc/foblet/signing-key.pub)" > ../allowed &&
+git -c user.name=check -c user.email=check@tourikos commit -q -S --allow-empty -m signed &&
+git -c gpg.ssh.allowedSignersFile="$PWD/../allowed" log -1 --format=%G?
+'
+if [[ -e /etc/foblet/signing-key.pub || $clean == yes ]]; then
+  assert_match "git signs a commit through the signer, from a shell" '^G$' as_user bash -c "$SIGNED" _ "$tmp/shell"
+  assert_match "git signs a commit through the signer, in a world" '^G$' in_world bash -c "$SIGNED" _ "$tmp/world"
+else
+  skip "git signs a commit through the signer" "foblet status reports a problem, and foblet apply wrote no signing key"
+fi
+
+finish

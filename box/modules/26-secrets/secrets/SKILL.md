@@ -52,9 +52,14 @@ A connection to a port with no rule is reset at once. A name off the list resolv
 
 ## SSH
 
-`ssh`, `scp`, and `git` over SSH use the human's keys: those in `~/.ssh`, and those the human
-loaded with `ssh-add` (`ssh-add -l` lists them). A key with a passphrase works only once the human
-has loaded it.
+When `/etc/ssh/ssh_config.d/50-foblet.conf` exists, `ssh`, `scp`, `git` over SSH, and commit
+signing use a key that foblet holds: you can use it and can't read it. `foblet status` names it,
+and `ssh-add -l` doesn't list it. `foblet status` also names the local addresses that stand for
+git servers over HTTPS. The port of a local address is taken in every session.
+
+Without that file, `ssh` uses the human's keys: those in `~/.ssh`, and those the human loaded with
+`ssh-add` (`ssh-add -l` lists them). A key with a passphrase works only once the human has loaded
+it.
 
 With the gate in enforce, a server needs a `tcp` rule, or `ssh` fails with `Connection reset by
 peer`.

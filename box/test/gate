@@ -48,6 +48,8 @@ CHECK_USER = "tourikos-gate-flow"
 INTERFACE = "tourikos-gf0"
 SERVER = "192.0.2.23"
 SSH_RULE = f"tcp {SERVER}:22"
+AGENT = f"/run/user/{sessions.UID}/openssh_agent"
+FOBLET_SSH = Path("/etc/ssh/ssh_config.d/50-foblet.conf")
 UPLINK_UNIT = "tourikos-exit-uplink.service"
 DEVICE_UNIT = "tourikos-exit-device.service"
 INNER_PORT = 3000
@@ -248,7 +250,7 @@ class Gate(sessions.Threads):
         hosts = [word for host in GITHUB_HOSTS for word in ("--host", host)]
         self.github = self.setup("github-secret", ["tourikos-secret", "rm", GITHUB_SECRET], "tourikos-secret", "set",
                                  GITHUB_SECRET, *hosts, input=self.token)
-        server = ("_", CHECK_USER, KEY, INTERFACE, SERVER, sessions.USER, f"/run/user/{sessions.UID}/openssh_agent")
+        server = ("_", CHECK_USER, KEY, INTERFACE, SERVER, sessions.USER, AGENT)
         self.setup("ssh", ["bash", "-c", SSH_DOWN, *server], "bash", "-c", SSH_UP, *server)
         self.say(f"outside: up; rules {', '.join(RULES)}; secrets {SECRET} for secret.test and {GITHUB_SECRET} for "
                  f"{', '.join(GITHUB_HOSTS)}; key {KEY} for {CHECK_USER}@{SERVER}")
@@ -338,7 +340,9 @@ class Gate(sessions.Threads):
         fill = f"printf 'protocol=https\\nhost=github.com\\npath={OWNER}/gate.git\\n\\n' | git credential fill"
         remote = f"@git.test/{OWNER}/{name}.git"
         bearer = f'curl -sS -m 10 -H "Authorization: Bearer {self.placeholder}"'
-        ssh = (f"ssh -o UserKnownHostsFile={results}/known-hosts-{name} {CHECK_USER}@{SERVER} "
+        # where foblet is wired in, ssh asks only its signer, which doesn't hold this check's key
+        agent = f"-o IdentityAgent={AGENT} " if FOBLET_SSH.exists() else ""
+        ssh = (f"ssh {agent}-o UserKnownHostsFile={results}/known-hosts-{name} {CHECK_USER}@{SERVER} "
                "'echo logged in as $(whoami)'")
         found = [("mark", f"{script} mark {results}"),
                  ("allowed", f"curl -sS -m 10 https://open.test/echo | {script} arrived"),
