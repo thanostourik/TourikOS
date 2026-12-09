@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from claims import VARIANTS as TUNING_VARIANTS
 from repos import LAKEBED, PLAYWRIGHT, REPOS
 
-REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
+REPO_ORDER = tuple(REPOS)
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone", "hook")
 VARIANTS = ("stock", "eatmydata", "pg-nosync", "tmpfs-out", *TUNING_VARIANTS)
@@ -47,7 +47,7 @@ CHECKS_LIMIT = 900
 POLL = 0.1
 PORT_WAIT = 60
 APT_WAIT = 900
-QUICK_REPOS = ("site",)
+QUICK_REPOS = REPO_ORDER[:1]
 BASE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MIRRORS = Path("/srv/mirrors")
 ROOT = "/bench/{fs}/rig"

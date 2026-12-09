@@ -8,8 +8,9 @@ from collections import defaultdict
 from pathlib import Path
 
 from claims import CHANGES
+from repos import REPOS, STAND_IN, TARGET_REPO
 
-REPO_ORDER = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
+REPO_ORDER = tuple(REPOS)
 FILESYSTEMS = ("ext4", "xfs", "zfs")
 STRATEGIES = ("plain", "reflink", "overlay", "zfs-clone")
 BASELINE_TASKS = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
@@ -21,7 +22,6 @@ NOISY_SHARE = 0.25
 NOISY_SECONDS = 0.05
 COMPARE_SHARE = 0.20
 MB = 1 << 20
-STAND_IN = "monorepo"
 COST_ORDER = ("plain", "reflink", "zfs-clone", "overlay")
 HALF = 0.5
 NO_LOSS = 1.25
@@ -451,7 +451,7 @@ def worktree_cell(run, repo, fs, strategy, variant="stock"):
 
 
 def reference_ok(cell, strategy):
-    # plain is the reference strategy, so it must be correct; another one's stock cell may not be, like overlay on monorepo
+    # plain is the reference strategy, so it must be correct; another one's stock cell may not be, like overlay on the stand-in repo
     return passed(cell) and (strategy != "plain" or correct(cell))
 
 
@@ -885,7 +885,7 @@ def verdict_hook(runs, fs):
 
 def verdict_browser(runs, fs):
     fs = only_filesystem(runs, fs)
-    found = [run["cells"].get(("site", fs, "browser", None, "stock")) for run in runs]
+    found = [run["cells"].get((TARGET_REPO, fs, "browser", None, "stock")) for run in runs]
     steps = [browser_steps([row for row in cell["rows"] if row.get("ok")]) if passed(cell) else {} for cell in found]
     names = list(dict.fromkeys(name for each in steps for name in each)) or ["drive"]
     labels = [f"{'box' if run['env']['args'].get('box') else 'stock'} {n}" for n, run in enumerate(runs, 1)]
@@ -963,21 +963,21 @@ def verdict_preview(runs, fs):
         times = {field: [edit_times(each, field) for each in found] for field, _ in PREVIEW_TIMES}
         rows.append([f"`{repo}`", *[millis_text(spread) for field, _ in PREVIEW_TIMES for spread in times[field]],
                      ", ".join(dict.fromkeys(preview_urls(each) for each in found))])
-        if repo == "site" and all(found):
+        if repo == TARGET_REPO and all(found):
             for field, title in PREVIEW_TIMES[:2]:
                 largest = max(spread["median"] for spread in times[field]) * 1000
-                targets.append(f"- {title.removesuffix(' ms')} target < {round_up(largest):g} ms: `site`'s median in the "
+                targets.append(f"- {title.removesuffix(' ms')} target < {round_up(largest):g} ms: `{TARGET_REPO}`'s median in the "
                                f"larger run, {largest:.0f} ms, rounded up.")
     return "\n\n".join([
         f"# Verdict: previews on {fs}", runs_text(runs),
         table(["Repo", *[f"{title} (min to max), run {i}" for _, title in PREVIEW_TIMES for i in n], "URL without its port"], rows),
-        "\n".join(targets or ["- no target: `site` has no run where every rep passed."])]) + "\n"
+        "\n".join(targets or [f"- no target: `{TARGET_REPO}` has no run where every rep passed."])]) + "\n"
 
 
 def verdict_gate(runs, fs):
     fs = only_filesystem(runs, fs)
-    found = [cell["rows"] if passed(cell) else [] for cell in (run["cells"].get(("site", fs, "gate", None, "stock")) for run in runs)]
-    lines = ["- no target: `site` has no run where every rep passed."]
+    found = [cell["rows"] if passed(cell) else [] for cell in (run["cells"].get((TARGET_REPO, fs, "gate", None, "stock")) for run in runs)]
+    lines = [f"- no target: `{TARGET_REPO}` has no run where every rep passed."]
     if all(found):
         median = lambda field, pick: pick(edit_times(each, field)["median"] for each in found)
         added = lambda field: max(edit_times(each, field)["median"] - edit_times(each, "gate_direct_seconds")["median"]
@@ -1017,7 +1017,7 @@ def verdict_main(argv):
     box.add_argument("--stock", nargs="+", required=True)
     box.add_argument("--box", nargs="+", required=True)
     box.add_argument("--fs")
-    hook = modes.add_parser("hook", help="Phase 2: the hook strategy's correctness and monorepo' ready median against 5 s")
+    hook = modes.add_parser("hook", help="Phase 2: the hook strategy's correctness and the stand-in repo's ready median against 5 s")
     hook.add_argument("runs", nargs="+")
     hook.add_argument("--fs")
     browser = modes.add_parser("browser", help="Phase 3: the browser drive's median per step, stock and box runs")

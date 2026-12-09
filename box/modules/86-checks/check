@@ -5,7 +5,7 @@ LIB=/usr/local/lib/tourikos
 HOOK=$LIB/hooks/check-edit
 TELL=$LIB/hooks/tell
 NOTES=/run/user/$TOURIKOS_UID/tourikos/notes
-RIG_REPOS=(site desktop-app next-web spring-api monorepo)
+RIG_REPOS_FILE=$(dirname "$BOX_DIR")/rig/repos.py
 SYNTAX_TYPES=(json yaml toml xml py sh js ts tsx)
 TYPE_ERROR="TS2322: Type 'string' is not assignable to type 'number'."
 STRING_ERROR="TS2322: Type 'number' is not assignable to type 'string'."
@@ -1362,15 +1362,18 @@ installed_and_ran() {
   ! grep -q 'failed' "$tmp/rig/$1.out" && rig_checks "$tmp/rig/$1" "$tmp/rig/$1-wt" || { cat "$tmp/rig/$1.out"; return 1; }
 }
 
-declare -A RIG_CHECKS=(
-  [site]="typecheck lint"
-  [desktop-app]="test"
-  [next-web]="typecheck"
-  [spring-api]="compile test"
-  [monorepo]="typecheck-mobile test-mobile typecheck-web lint-web typecheck-convex typecheck-shared test-shared"
-)
-if [[ ! -d /srv/mirrors/site.git ]]; then
-  skip "profiles and baselines of the five rig repos" "needs the rig mirrors in /srv/mirrors"
+RIG_REPOS=()
+declare -A RIG_CHECKS=()
+if [[ -f $RIG_REPOS_FILE ]]; then
+  while read -r repo checks; do
+    RIG_REPOS+=("$repo")
+    RIG_CHECKS[$repo]=$checks
+  done < <(python3 -I -c 'import runpy, sys
+for name, spec in runpy.run_path(sys.argv[1])["REPOS"].items():
+    print(name, spec["profile_checks"])' "$RIG_REPOS_FILE")
+fi
+if [[ ${#RIG_REPOS[@]} -eq 0 || ! -d /srv/mirrors/${RIG_REPOS[0]}.git ]]; then
+  skip "profiles and baselines of the rig repos" "needs the rig's repos in rig/repos.py and their mirrors in /srv/mirrors"
 else
   as_user mkdir "$tmp/rig"
   for repo in "${RIG_REPOS[@]}"; do
@@ -1378,7 +1381,7 @@ else
     as_user git clone -q "/srv/mirrors/$repo.git" "$clone"
     assert_match "tourikos-profile init writes $repo's profile: ${RIG_CHECKS[$repo]}" "^${RIG_CHECKS[$repo]}\$" \
       detected "$clone"
-    # next-web's first yarn install needs more than the 3 GB that a 6 GB box gives a worktree's install
+    # a yarn repo's first install can need more than the 3 GB that a 6 GB box gives a worktree's install
     in_user_manager env -C "$clone" TOURIKOS_WORLD_MEMORY_MAX=5G git worktree add -q "$clone-wt" -b "check-$$" \
       >"$tmp/rig/$repo.out" 2>&1 || true
     wait_for_runner "$clone-wt" 280 >/dev/null || true

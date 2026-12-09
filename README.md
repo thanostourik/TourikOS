@@ -63,13 +63,16 @@ out, run `sudo tailscale login`.
 ## Repository layout
 
 - `box/`: the installer, the checks, and one folder per module.
-- `rig/`: the benchmark rig, which times real tasks on real repos under each configuration.
+- `rig/`: the benchmark rig, which times real tasks on real repos under each configuration. The
+  repos are your own: define them in `rig/repos.py` and their mirrors in `vm/mirrors.tsv`, which
+  git ignores. `box/test/sessions` runs its agent sessions in the repo that `TARGET_REPO` names
+  there.
 - `miner/`: the transcript miner, which reads agent transcripts and ranks where agents lose time
   and which errors cause retries.
 - `meter/`: measures the RAM and CPU of each agent session.
 - `vm/`: a Vagrant VM for developing and testing the modules.
-- `.plans/`: the roadmap, phase plans, and step plans, with the measured results of each step.
-  Start with the [roadmap](.plans/2026-10-28-roadmap.md).
+- `.plans/`: the [roadmap](.plans/2026-10-28-roadmap.md), with the goals, principles, measured
+  targets, and each phase, plus the plans of the work in progress.
 
 TourikOS is developed by coding agents. [AGENTS.md](AGENTS.md) holds the rules they follow.
 

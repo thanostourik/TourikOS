@@ -1,7 +1,10 @@
+from repos import REPOS, STAND_IN
+
 EVERY_TASK = ("clone", "install-cold", "install-warm", "build", "typecheck", "test", "git-status", "start",
               "start-desktop", "db-clone", "merge", "worktree")
-ALL_REPOS = ("site", "desktop-app", "next-web", "spring-api", "monorepo")
-PNPM_REPOS = ("site", "desktop-app", "monorepo")
+ALL_REPOS = tuple(REPOS)
+PNPM_REPOS = tuple(name for name, spec in REPOS.items() if "pnpm install" in spec["install"])
+POSTGRES_REPOS = tuple(name for name, spec in REPOS.items() if "postgres" in spec)
 
 VARIANTS = {
     "cpu-performance": {"module": "51-cpu", "file": "tmpfiles.conf", "kind": "tmpfiles", "tasks": EVERY_TASK},
@@ -23,13 +26,13 @@ CHANGES = {
     "52-git": {"variant": "git-untracked-cache", "claims": cells("git-status", ALL_REPOS)},
     "53-package-caches": {
         "variant": "package-caches",
-        "claims": cells("worktree", ("monorepo",), "overlay", "correct")
-        + cells("worktree", ("monorepo",), "zfs-clone", "correct", fs="zfs"),
+        "claims": cells("worktree", (STAND_IN,), "overlay", "correct")
+        + cells("worktree", (STAND_IN,), "zfs-clone", "correct", fs="zfs"),
         "skip_slower_on": {"zfs": [(task, strategy, repo) for task, strategy in (("install-warm", None), ("worktree", "plain"))
                                    for repo in PNPM_REPOS]},
     },
-    "54-build-caches": {"variant": "build-cache", "claims": cells("worktree", ("monorepo",), "plain", "check")},
+    "54-build-caches": {"variant": "build-cache", "claims": cells("worktree", (STAND_IN,), "plain", "check")},
     "55-eatmydata": {"variant": "eatmydata-all", "claims": cells("install-warm", ALL_REPOS)},
-    "pg-nosync": {"variant": "pg-nosync", "claims": cells("db-clone", ("spring-api",)), "phase": 2},
+    "pg-nosync": {"variant": "pg-nosync", "claims": cells("db-clone", POSTGRES_REPOS), "phase": 2},
     "tmpfs-out": {"variant": "tmpfs-out", "claims": cells("build", ALL_REPOS), "phase": 2},
 }

@@ -1,2 +1,9 @@
 __pycache__/
 node_modules/
+rig/repos.py
+vm/mirrors.tsv
+box/test/flows
+box/test/loop
+box/test/previews
+.benchmarks.git/
+box/test/rebuild

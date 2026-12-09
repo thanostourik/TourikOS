@@ -46,7 +46,7 @@ as_user env -C "$tmp" bash -c '
 umask 077
 mkdir -p gh-config outside beta-repo push-repo
 git init -q -b main beta-repo
-git -C beta-repo remote add origin https://github.com/tourikos-check-beta/next-web.git
+git -C beta-repo remote add origin https://github.com/tourikos-check-beta/web.git
 git init -q -b main push-repo
 git -C push-repo remote add origin https://github.com/octocat/hello-world.git
 git -C push-repo -c user.name=tourikos -c user.email=tourikos@localhost commit -q --allow-empty -m check
@@ -206,12 +206,12 @@ default=
 if [[ -f $SECRETS/github-default.json ]]; then default=$(placeholder_of github-default); fi
 log_lines=$(wc -l <"$LOG")
 
-assert_match "git gives $ALPHA/monorepo the $ALPHA placeholder" "password=$alpha\$" \
-  credential_for "$ALPHA/monorepo.git"
-assert_match "git gives $BETA/next-web the $BETA placeholder" "password=$beta\$" \
-  credential_for "$BETA/next-web.git"
+assert_match "git gives $ALPHA/app the $ALPHA placeholder" "password=$alpha\$" \
+  credential_for "$ALPHA/app.git"
+assert_match "git gives $BETA/web the $BETA placeholder" "password=$beta\$" \
+  credential_for "$BETA/web.git"
 assert_match "git reads the owner in lowercase" "password=$beta\$" \
-  credential_for Tourikos-Check-Beta/spring-api.git
+  credential_for Tourikos-Check-Beta/api.git
 assert "git gets no credential for an owner without a secret, and fails at once" refused octocat/hello-world.git
 assert "git gets no credential for a path that climbs out of the store" refused ../../etc/x
 assert_match "an SSH remote stays an SSH remote" "^git@github\.com:$BETA/x\.git\$" \
@@ -223,19 +223,19 @@ gh_probe gh-config gh alias set --shell tokenecho 'echo "token=$GH_TOKEN"' >/dev
 assert_match "gh in a $BETA repo gets the $BETA placeholder" "^token=$beta\$" \
   gh_probe beta-repo gh tokenecho
 assert_match "gh -R names the owner" "^token=$alpha\$" \
-  gh_probe beta-repo gh tokenecho -R "$ALPHA/monorepo"
+  gh_probe beta-repo gh tokenecho -R "$ALPHA/app"
 assert_match "gh --repo= names the owner" "^token=$alpha\$" \
-  gh_probe beta-repo gh tokenecho "--repo=$ALPHA/monorepo"
+  gh_probe beta-repo gh tokenecho "--repo=$ALPHA/app"
 assert_match "gh reads GH_REPO outside any repo" "^token=$alpha\$" \
   gh_probe outside env GH_REPO="$ALPHA/site" gh tokenecho
 assert_match "gh reads the owner from an API path" "^token=$beta\$" \
-  gh_probe outside gh tokenecho "repos/$BETA/next-web/pulls"
+  gh_probe outside gh tokenecho "repos/$BETA/web/pulls"
 assert_match "gh ignores an argument whose owner has no secret" "^token=$beta\$" \
   gh_probe beta-repo gh tokenecho feature/x
 assert_match "gh outside any repo gets github-default's placeholder, or none without it" "^token=$default\$" \
   gh_probe outside gh tokenecho
 assert_match "gh keeps a token the caller already set" '^token=caller-token$' \
-  gh_probe beta-repo env GH_TOKEN=caller-token gh tokenecho -R "$ALPHA/monorepo"
+  gh_probe beta-repo env GH_TOKEN=caller-token gh tokenecho -R "$ALPHA/app"
 assert_match "gh auth token prints the chosen placeholder" "^$beta\$" \
   gh_probe beta-repo gh auth token
 

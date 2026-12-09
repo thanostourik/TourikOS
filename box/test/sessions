@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import runpy
 import shlex
 import shutil
 import socket
@@ -28,7 +29,7 @@ T3 = HOME / ".local/bin/t3"
 LIB = Path("/usr/local/lib/tourikos")
 WORLD_BIN = "/usr/local/lib/tourikos/world/bin/"
 PER_THREAD = {"name": "TOURIKOS_WORLD_PER_THREAD", "value": "1"}
-MIRROR = "file:///srv/mirrors/site.git"
+REPOS_FILE = CHECKOUT / "rig/repos.py"
 SETTINGS = HOME / ".t3/userdata/settings.json"
 USER_SERVICE = Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service")
 AGENT_SLICE = USER_SERVICE / "app.slice/app-t3code.slice/app-t3code-agents.slice"
@@ -40,12 +41,18 @@ OOM_RUNS = 10
 OOM_SPACING = 5
 BLOCK = 4096
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
-REQUIRED = (Path("/srv/mirrors/site.git"), T3, LIB / "world/enter", LIB / "worktree-ready", LIB / "dev-postgres",
+REQUIRED = (T3, LIB / "world/enter", LIB / "worktree-ready", LIB / "dev-postgres",
             LIB / "checkpoint")
 
 
 class Refused(Exception):
     pass
+
+
+def mirror():
+    if not REPOS_FILE.exists():
+        raise Refused(f"missing: {REPOS_FILE}, whose TARGET_REPO names the repo the sessions work in")
+    return Path(f"/srv/mirrors/{runpy.run_path(str(REPOS_FILE))['TARGET_REPO']}.git")
 
 
 def sh(command, timeout=None, check=False, **kwargs):
@@ -284,7 +291,7 @@ class Exit:
         self.dir = HOME / ".cache/tourikos-exit" / self.name
         self.results = self.dir / "results"
         self.logs = self.dir / "logs"
-        self.repo = self.dir / "site"
+        self.repo = self.dir / "repo"
         self.t3_home = self.dir / "t3"
         self.numbers = list(range(1, count + 1))
         self.sessions = {n: {"n": n, "instance": "codex" if n % 3 == 0 else "claudeAgent", "calls": []}
@@ -333,7 +340,7 @@ class Exit:
                 raise Refused(f"port {PORT} is taken")
         if sh(["sudo", "-n", "true"]).returncode != 0:
             raise Refused("sudo -n true fails; the script needs it for journalctl")
-        missing = [str(path) for path in REQUIRED if not path.exists()]
+        missing = [str(path) for path in (mirror(), *REQUIRED) if not path.exists()]
         if missing:
             raise Refused(f"missing: {', '.join(missing)}")
         if sh(["docker", "image", "inspect", IMAGE]).returncode != 0:
@@ -350,7 +357,7 @@ class Exit:
         self.say(f"preflight: ok, run folder {self.dir}")
 
     def prepare_repo(self):
-        out(["git", "clone", "-q", MIRROR, str(self.repo)])
+        out(["git", "clone", "-q", mirror().as_uri(), str(self.repo)])
         install = sh(["pnpm", "install", "--frozen-lockfile"], cwd=self.repo)
         self.log("pnpm-install", install)
         if install.returncode:
@@ -903,7 +910,7 @@ class Threads(Exit):
         self.say(f"preflight: ok, run folder {self.dir}")
 
     def prepare_repo(self):
-        out(["git", "clone", "-q", MIRROR, str(self.repo)])
+        out(["git", "clone", "-q", mirror().as_uri(), str(self.repo)])
         for label, command in (("pnpm-install", ["pnpm", "install", "--frozen-lockfile"]),
                                ("profile-init", ["tourikos-profile", "init"])):
             result = sh(command, cwd=self.repo, timeout=900)

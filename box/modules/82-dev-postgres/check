@@ -206,25 +206,35 @@ queued_restore() {
 }
 assert "a restore to a point still queued exits 0" queued_restore
 
-if [[ ! -d /srv/mirrors/spring-api.git ]]; then
-  skip "spring-api's dump and worktree" "needs the rig mirror"
+rig_repos=$(dirname "$BOX_DIR")/rig/repos.py
+repo=
+if [[ -f $rig_repos ]]; then
+  read -r repo database dump rows probe < <(python3 -I -c 'import runpy, sys
+for name, spec in runpy.run_path(sys.argv[1])["REPOS"].items():
+    postgres = spec.get("postgres", {})
+    if "probe" in postgres:
+        print(name, postgres["database"], postgres["dump"], postgres["rows"], postgres["probe"])
+        break' "$rig_repos") || true
+fi
+if [[ -z $repo || ! -d /srv/mirrors/$repo.git ]]; then
+  skip "a rig repo's dump and worktree" "needs a rig repo with a Postgres probe in rig/repos.py, and its mirror"
   finish
 fi
 
-spring=$dir/spring-api
-as_user git clone -q /srv/mirrors/spring-api.git "$spring"
-assert_match "spring-api's dump loads into PostgreSQL 18" '(^|'$'\n'')104$' \
-  in_world -C "$spring" bash -c "$LISTENER createdb spring && psql -Xq -v ON_ERROR_STOP=1 -d spring \
-    -f dev_setup/postgresql/spring.sql >/dev/null && psql -XAt -d spring -c 'select count(*) from app_table'"
+clone=$dir/$repo
+as_user git clone -q "/srv/mirrors/$repo.git" "$clone"
+assert_match "$repo's dump loads into PostgreSQL 18" "(^|"$'\n'")$rows\$" \
+  in_world -C "$clone" bash -c "$LISTENER createdb $database && psql -Xq -v ON_ERROR_STOP=1 -d $database \
+    -f $dump >/dev/null && psql -XAt -d $database -c '$probe'"
 
-start_world s "$spring" 'psql -XAtc "select 1"'
+start_world s "$clone" 'psql -XAtc "select 1"'
 started=$(_now)
-as_user git -C "$spring" worktree add -q ../spring-wt 2>/dev/null
-output=$(in_world -C "$dir/spring-wt" bash -c "$LISTENER psql -XAt -d spring -c 'select count(*) from app_table'" 2>&1) || true
+as_user git -C "$clone" worktree add -q "../$repo-wt" 2>/dev/null
+output=$(in_world -C "$dir/$repo-wt" bash -c "$LISTENER psql -XAt -d $database -c '$probe'" 2>&1) || true
 seconds=$(_seconds_since "$started")
 end_world s
-wt_state=$(state_of "$dir/spring-wt")
-assert_match "a new spring-api worktree answers its first query with the main worktree's rows in $seconds s (limit 5 s; pg_basebackup $(seconds_in_log "$wt_state" "cloned the main worktree's cluster with pg_basebackup") s, start $(seconds_in_log "$wt_state" "started the server") s)" \
-  '^104 yes$' bash -c 'echo "$1 $(awk -v s="$2" "BEGIN { print s <= 5.0 ? \"yes\" : \"no\" }")"' _ "$output" "$seconds"
+wt_state=$(state_of "$dir/$repo-wt")
+assert_match "a new $repo worktree answers its first query with the main worktree's rows in $seconds s (limit 5 s; pg_basebackup $(seconds_in_log "$wt_state" "cloned the main worktree's cluster with pg_basebackup") s, start $(seconds_in_log "$wt_state" "started the server") s)" \
+  "^$rows yes\$" bash -c 'echo "$1 $(awk -v s="$2" "BEGIN { print s <= 5.0 ? \"yes\" : \"no\" }")"' _ "$output" "$seconds"
 
 finish

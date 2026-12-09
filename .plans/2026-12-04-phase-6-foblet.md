@@ -137,7 +137,7 @@ What foblet's thread should know about this box:
 - **Ubuntu 26.04 sets `SSH_AUTH_SOCK` in the user's systemd manager at every start.** Its user unit
   `ssh-agent.socket` runs `systemctl --user set-environment SSH_AUTH_SOCK=%t/openssh_agent`. That
   replaces a value from `/etc/environment` for everything the manager starts, T3 and its sessions
-  included ([SSH keys plan](2026-11-21-phase-6-ssh-keys.md), Results, `ssh` after a reboot). So
+  included (SSH keys plan, Results, `ssh` after a reboot). So
   `foblet apply` must mask that unit, or not rely on the variable. `ssh` and `git` over SSH can use
   `IdentityAgent` in `ssh`'s config. Commit signing can't: git runs `ssh-keygen -Y sign`, which
   finds the signer only through `SSH_AUTH_SOCK`.
@@ -597,8 +597,7 @@ Not run: the module on the coding machine, which keeps its `88b1d28` service unt
 
 The three release files came in one `curl` call, which reports only the last transfer's result.
 A missing program or `SHA256SUMS` went unnoticed, and a later check stopped the install with the
-wrong reason. `curl --fail-early` now stops at the first failed transfer, as the desktop repo's
-install does. And the config was written before the download, so a failed install left
+wrong reason. `curl --fail-early` now stops at the first failed transfer. And the config was written before the download, so a failed install left
 `/etc/foblet/foblet.toml` on a box without foblet. It is now written right before `foblet install`.
 
 Proof in a throwaway systemd container (Ubuntu 26.04) with a copy of `apply` pointed at a local

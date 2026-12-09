@@ -1,14 +1,14 @@
 # Phase 6: Egress gate and secrets
 
-Status: in progress. Steps 1 to 6 were done on 2026-12-02; step 7, foblet, was added on 2026-12-04. What the coding machine and real sessions proved is in [2026-11-23-coding-machine.md](2026-11-23-coding-machine.md). Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
-worlds ([phase file](2026-11-02-phase-2-worktrees-worlds.md)), Phase 1's GitHub tokens
-(`23-github`), and Phase 5's tunnel ([phase file](2026-11-20-phase-5-human-previews.md)). There is
+Status: in progress. Steps 1 to 6 were done on 2026-12-02; step 7, foblet, was added on 2026-12-04. What the coding machine and real sessions proved is in 2026-11-23-coding-machine.md. Roadmap: [2026-10-28-roadmap.md](2026-10-28-roadmap.md). Depends on Phase 2's
+worlds (phase file), Phase 1's GitHub tokens
+(`23-github`), and Phase 5's tunnel (phase file). There is
 no coding machine, so every step is built and checked in test VMs (Running the steps in parallel,
 below). Everything that needs real hardware, real tokens, a real tailnet, or real sessions waits
 (see Blocked).
 
 All seven exit criteria are met in the test VMs, on 2026-11-22
-([exit plan](2026-11-21-phase-6-exit.md), Results). The phase stays in progress until the Blocked
+(exit plan, Results). The phase stays in progress until the Blocked
 items are done: the coding machine, its sudo, real tokens, a real tailnet, and your servers.
 
 ## Decision, 2026-11-29: the internet stays open
@@ -31,7 +31,7 @@ user decided against that:
 - **UDP is open in audit too** (2026-11-29). The table still dropped every UDP packet but DNS in
   audit, so T3 Connect's tunnel lost about 3 minutes on each start trying QUIC. In audit the table
   now lets UDP out; DNS still goes to the gate. Enforce refuses it as before, and
-  `tourikos-gate mode` reloads the table ([coding-machine plan](2026-11-23-coding-machine.md),
+  `tourikos-gate mode` reloads the table (coding-machine plan,
   step 18).
 
 ## Decision, 2026-11-30: the box is set up like any other machine
@@ -47,7 +47,7 @@ same steps as any Linux machine, so that anyone can follow a project's own instr
 - **`ssh` uses the user's own keys**: those in `~/.ssh`, and those loaded with plain `ssh-add` into
   Ubuntu's own key agent. `27-ssh-keys` no longer has a key agent, a relay, or `tourikos-ssh-key`
   of its own; its agent forgot a key loaded with `ssh-add` whenever its check or an install
-  restarted it ([SSH keys plan](2026-11-21-phase-6-ssh-keys.md), Results, 2026-11-30).
+  restarted it (SSH keys plan, Results, 2026-11-30).
 - **Project keys live in each project's `.env` file**, as on the user's other machines. The hooks
   of the 2026-11-29 decision guard them.
 - **`tourikos-secret`, the swap, and the `github-<owner>` secrets stay installed and unused.** An
@@ -780,7 +780,7 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
      connection: 0.04 ms passed through, 1.69 ms decrypted. Downloads: 3616 MiB/s passed through,
      1321 MiB/s decrypted. Idle memory: 74 MB in the larger run, against the VM's 41 MB. A real
      install and clone are within their spread. These replace the VM's numbers in the roadmap.
-   - The same runs found a host the default list lacked: `monorepo`' Convex backend asks
+   - The same runs found a host the default list lacked: a repo's Convex backend asks
      `version.convex.dev` before it starts. It is on the default list since 2026-11-29 (the gate
      plan's last section).
 
@@ -789,23 +789,23 @@ The roadmap names no exit for this phase. These are its bullets, each with its m
 - **Sudo on the real box.** Done on 2026-11-29: the box user has no passwordless sudo, and
   `25-gate`'s check passes in full, its line on the box's own host name on a tailnet included.
   After a reboot, in audit mode, all 29 modules' checks pass
-  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15).
+  (exit plan, Results, section 15).
 - **Real tokens.** Dropped on 2026-11-30 (Decision): git uses the user's SSH key, `gh` the user's
   login, and project keys live in `.env` files. A push and `gh pr create` with that setup work
-  ([coding-machine plan](2026-11-23-coding-machine.md), step 16).
+  (coding-machine plan, step 16).
 - **A real tailnet and your devices.** Done on 2026-11-29 for the phone: the preview's URL opened
   there with no operator, and a world's attempt to reach the laptop failed
-  ([exit plan](2026-11-21-phase-6-exit.md), Results, section 15). The laptop opened a preview's
+  (exit plan, Results, section 15). The laptop opened a preview's
   URL, the desktop screen stream's, on 2026-11-30
-  ([coding-machine plan](2026-11-23-coding-machine.md), step 20).
+  (coding-machine plan, step 20).
 - **Your servers.** Done on 2026-11-30: nothing to set up per server. Agents use the user's own
   keys and `~/.ssh/config`, as on any machine, and in audit mode a server needs no `tcp` rule. The
   user named no server. `ssh` from a world logs in to `github.com` with the user's key loaded by
-  `ssh-add` ([coding-machine plan](2026-11-23-coding-machine.md), step 17).
+  `ssh-add` (coding-machine plan, step 17).
 - **Real sessions.** The box runs in audit mode (Decision, 2026-11-29). The log shows which hosts
   the agents reach; the miner's `refused by the gate` cause stays near zero unless enforce is
   turned on. Done on 2026-12-02: the after-set's 68 sessions have 0 calls of `refused by the
-  gate` ([before-and-after plan](2026-10-31-phase-1-before-after.md), Results, Comparison). The
+  gate` (before-and-after plan, Results, Comparison). The
   open questions below that wait for real use stay open: the window was too short to answer them.
 
 ## Open questions
