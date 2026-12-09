@@ -41,8 +41,7 @@ OOM_RUNS = 10
 OOM_SPACING = 5
 BLOCK = 4096
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
-REQUIRED = (T3, LIB / "world/enter", LIB / "worktree-ready", LIB / "dev-postgres",
-            LIB / "checkpoint")
+REQUIRED = (T3, LIB / "world/enter", LIB / "worktree-ready", LIB / "checkpoint")
 
 
 class Refused(Exception):
@@ -109,31 +108,9 @@ def uptime():
     return float(read("/proc/uptime").split()[0])
 
 
-def psql(sql):
-    return out(["psql", "-h", "127.0.0.1", "-U", "postgres", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql])
-
-
-def wait_for_database():
-    started = time.monotonic()
-    while True:
-        try:
-            psql("select 1")
-            return round(time.monotonic() - started, 2)
-        except subprocess.CalledProcessError:
-            if time.monotonic() - started > 30:
-                raise
-            time.sleep(0.2)
-
-
 def marker():
     result = sh(["curl", "-s", "--max-time", "1", "http://127.0.0.1:3000/marker"])
     return result.stdout.strip() if result.returncode == 0 else None
-
-
-def main_db():
-    wait_for_database()
-    psql("CREATE TABLE exit_rows (name text PRIMARY KEY); INSERT INTO exit_rows VALUES ('main'); "
-         "CREATE TABLE exit_bulk (n int, pad text);")
 
 
 def start_server(tmp, name, record):
@@ -172,17 +149,10 @@ def step(turn, results):
             start_server(tmp, name, record)
         pid = read(tmp / "www.pid")
         record.update(marker=marker(), server_pid=pid and int(pid), server_start=pid and start_time(int(pid)))
-        if turn == 1:
-            record["db_wait"] = wait_for_database()
-            psql(f"INSERT INTO exit_rows VALUES ('{name}') ON CONFLICT DO NOTHING")
-            record["wal_segment_size"] = psql("SHOW wal_segment_size")
-            record["data_directory"] = psql("SHOW data_directory")
-        record["rows"] = psql("SELECT string_agg(name, ',' ORDER BY name) FROM exit_rows")
         if turn in (1, 2):
             with open("README.md", "a") as readme:
                 readme.write(f"{name} turn {turn}\n")
             Path(f"exit-turn-{turn}.bin").write_bytes(os.urandom(64 << 10))
-            psql("INSERT INTO exit_bulk SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g")
             record["wrote"] = True
     except (subprocess.CalledProcessError, OSError) as error:
         record["error"] = f"{error} {getattr(error, 'stderr', '') or ''}".strip()
@@ -362,12 +332,8 @@ class Exit:
         self.log("pnpm-install", install)
         if install.returncode:
             raise RuntimeError("pnpm install in the main worktree failed")
-        main_db = sh(["tourikos-world", "python3", "-I", str(SCRIPT), "main-db"], cwd=self.repo, timeout=120)
-        self.log("main-db", main_db)
-        if main_db.returncode:
-            raise RuntimeError("the main worktree's database failed")
         self.head = out(["git", "-C", str(self.repo), "rev-parse", "HEAD"])
-        self.say(f"repo: {self.repo} at {self.head[:12]}, main database made")
+        self.say(f"repo: {self.repo} at {self.head[:12]}")
 
     def start_stubs(self):
         session_turns = [[f"python3 -I {SCRIPT} step 1 {self.results}",
@@ -669,11 +635,9 @@ class Exit:
                     sizes = out([*git, "cat-file", "--batch-check=%(objectsize:disk)"], input="\n".join(added) + "\n")
                     objects += sum(math.ceil(int(size) / BLOCK) * BLOCK for size in sizes.split())
                 known.append(ref)
-            sizes = {}
-            for key, path in (("checkpoint", state / "checkpoint"), ("wal", state / "postgres/wal"),
-                              ("base", state / "postgres/base"), ("data", state / "postgres/data")):
-                sizes[key] = int(out(["du", "-sB1", str(path)]).split()[0]) if path.exists() else 0
-            self.disk.append({"n": n, "turn": turn, "refs": len(refs), "objects": objects, **sizes})
+            checkpoint = state / "checkpoint"
+            size = int(out(["du", "-sB1", str(checkpoint)]).split()[0]) if checkpoint.exists() else 0
+            self.disk.append({"n": n, "turn": turn, "refs": len(refs), "objects": objects, "checkpoint": size})
 
     def teardown(self):
         throwaway_peak = user_show("tourikos-exit-t3.service", "MemoryPeak")
@@ -757,8 +721,6 @@ class Exit:
             for record in (first, second, third):
                 if record.get("marker") != f"exit-{n}":
                     problems.append(f"turn {record.get('turn', '?')} marker {record.get('marker')}")
-                if record.get("rows") != f"exit-{n},main":
-                    problems.append(f"turn {record.get('turn', '?')} rows {record.get('rows')}")
                 if record.get("error"):
                     problems.append(f"turn {record.get('turn', '?')} error {record['error']}")
             for record in (second, third):
@@ -767,16 +729,13 @@ class Exit:
                                     f"started {record.get('server_start')}, turn 1's {first.get('server_pid')}")
             if not first.get("world_id"):
                 problems.append("no TOURIKOS_WORLD_ID")
-            if first.get("data_directory") != f"{session.get('git_dir')}/tourikos/postgres/data":
-                problems.append(f"its database is {first.get('data_directory')}, not its worktree's")
             seen = self.environment_seen(n)
             if not seen:
                 problems.append("the T3 tool's result isn't in the stub log")
             rows.append({"n": n, "harness": session["instance"], "world_id": first.get("world_id"),
                          "net": first.get("net"), "world_cgroup": first.get("world_cgroup"),
-                         "start_folder": first.get("start_folder"), "data_directory": first.get("data_directory"),
-                         "markers": [r.get("marker") for r in (first, second, third)], "rows": first.get("rows"),
-                         "db_wait": first.get("db_wait"), "tool_result": seen, "exit_codes": session["calls"],
+                         "start_folder": first.get("start_folder"),
+                         "markers": [r.get("marker") for r in (first, second, third)], "tool_result": seen, "exit_codes": session["calls"],
                          "problems": problems})
         for row in rows:
             if not row["net"] or row["net"] == box_net or list(nets.values()).count(row["net"]) > 1:
@@ -817,11 +776,11 @@ class Exit:
         lines = [f"# Exit run {self.name}", "", f"{self.count} sessions. Failure: {self.summary.get('failure') or 'none'}.",
                  "", "## Stages", "", *[f"- {stage}" for stage in self.summary["stages"]], "",
                  f"## Criterion 1: {'PASS' if self.summary['criterion_1'] else 'FAIL'}", "",
-                 "| Session | Harness | World | Network | Markers 1, 2, 3 | Rows | DB wait s | T3 tool result | Exit codes | Problems |",
-                 "|---|---|---|---|---|---|---|---|---|---|"]
+                 "| Session | Harness | World | Network | Markers 1, 2, 3 | T3 tool result | Exit codes | Problems |",
+                 "|---|---|---|---|---|---|---|---|"]
         for row in self.summary.get("criterion_1_rows", []):
             lines.append(f"| exit-{row['n']} | {row['harness']} | {row['world_id']} | {row['net']} | "
-                         f"{', '.join(map(str, row['markers']))} | {row['rows']} | {row['db_wait']} | "
+                         f"{', '.join(map(str, row['markers']))} | "
                          f"{'found' if row['tool_result'] else 'missing'} | {row['exit_codes']} | "
                          f"{'; '.join(row['problems']) or '-'} |")
         lines += ["", *[f"- Box checks {label}: {'pass' if check['pass'] else 'FAIL'}, ss `{check['listening'] or 'nothing'}`, "
@@ -837,11 +796,10 @@ class Exit:
         unnamed = sorted({line for run in self.oom_runs for line in run["unnamed"]})
         lines += ["", "Journal lines matching `oom` that name no unit:", "", "```", *unnamed, "```", "",
                   "## Disk per worktree, after each turn", "",
-                  "| Session | Turn | Checkpoint refs | New objects B | checkpoint/ B | WAL archive B | Base backup B | Live cluster B |",
-                  "|---|---|---|---|---|---|---|---|"]
+                  "| Session | Turn | Checkpoint refs | New objects B | checkpoint/ B |",
+                  "|---|---|---|---|---|"]
         for row in self.disk:
-            lines.append(f"| exit-{row['n']} | {row['turn']} | {row['refs']} | {row['objects']:,} | {row['checkpoint']:,} | "
-                         f"{row['wal']:,} | {row['base']:,} | {row['data']:,} |")
+            lines.append(f"| exit-{row['n']} | {row['turn']} | {row['refs']} | {row['objects']:,} | {row['checkpoint']:,} |")
         lines += ["", "## Memory", "", f"- Before: {json.dumps(self.before)}",
                   f"- Agent slice after criterion 1: {json.dumps(self.summary.get('agent_slice_after_criterion_1'))}",
                   f"- Throwaway T3 MemoryPeak: {self.summary.get('throwaway_memory_peak')}",
@@ -1053,7 +1011,7 @@ class Threads(Exit):
 
 
 def main():
-    inside = {"main-db": main_db, "step": step, "oom-record": oom_record}
+    inside = {"step": step, "oom-record": oom_record}
     if len(sys.argv) > 1 and sys.argv[1] in inside:
         inside[sys.argv[1]](*sys.argv[2:])
         return 0

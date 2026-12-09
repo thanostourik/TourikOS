@@ -284,9 +284,7 @@ if [[ ! -x $bin/t3 ]]; then
 fi
 
 worlds=no
-database=no
 if [[ -x $LIB/world/enter ]]; then worlds=yes; fi
-if [[ $worlds == yes && -x $LIB/dev-postgres ]]; then database=yes; fi
 
 free_port() {
   python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
@@ -338,21 +336,17 @@ codex_base=$(ugit "$codex_repo" rev-parse HEAD)
 turn_script() {
   python3 -I -c '
 import json, sys
-out, database = sys.argv[1], sys.argv[2] == "yes"
-db = lambda command: [command] if database else []
+out = sys.argv[1]
 undo = (f"tourikos-undo \"$(tourikos-undo | grep \" turn-two$\" | cut -d\" \" -f1)\" > {out}/undo.out 2>&1; "
         f"echo $? > {out}/undo.code")
 json.dump([
-    ["sleep 1", "echo t1 > a.txt", "echo u1 > untracked.txt", "echo secret-1 > .env.local",
-     *db("psql -qc \"create table t (n int); insert into t values (1)\"")],
-    ["sleep 1", "echo t2 > a.txt", "rm untracked.txt", "echo u2 > new2.txt", "echo secret-2 > .env.local", "echo b2 > build/out",
-     *db("psql -qc \"insert into t values (2)\"")],
+    ["sleep 1", "echo t1 > a.txt", "echo u1 > untracked.txt", "echo secret-1 > .env.local"],
+    ["sleep 1", "echo t2 > a.txt", "rm untracked.txt", "echo u2 > new2.txt", "echo secret-2 > .env.local", "echo b2 > build/out"],
     ["sleep 1", "npm pkg set version=1.0.0 && npm install --package-lock-only --offline", "git add -A && git commit -qm three",
-     "echo t3 > a.txt && git add a.txt", *db("psql -qc \"insert into t values (3)\"")],
-    ["sleep 1", undo, f"tourikos-undo > {out}/list.out",
-     *db(f"psql -tAc \"select string_agg(n::text, \x27,\x27 order by n) from t\" > {out}/db.out")],
+     "echo t3 > a.txt && git add a.txt"],
+    ["sleep 1", undo, f"tourikos-undo > {out}/list.out"],
 ], sys.stdout)
-' "$1" "$database"
+' "$1"
 }
 
 claude_out=$tmp/claude-out
@@ -482,11 +476,6 @@ for harness in claude codex; do
   assert "undo reports the changed lockfile [$harness]" undo_lockfile "$repo" "$out" "$base"
   assert "undo unstages what it restored [$harness]" undo_unstages "$repo"
   assert "undo deletes the later checkpoints [$harness]" undo_deletes_later "$out"
-  if [[ $database == yes ]]; then
-    assert_match "the database is back to turn two's start [$harness]" '^1$' cat "$out/db.out"
-  else
-    skip "the database is back to turn two's start [$harness]" "needs 80-worlds and 82-dev-postgres"
-  fi
 done
 
 codex_kept() {

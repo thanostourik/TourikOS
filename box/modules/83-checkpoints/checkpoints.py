@@ -6,7 +6,6 @@ import subprocess
 import sys
 import time
 
-DEV_POSTGRES = "/usr/local/lib/tourikos/dev-postgres"
 WORKTREE_READY = "/usr/local/lib/tourikos/worktree-ready"
 PREFIX = "refs/worktree/tourikos/checkpoints/"
 IDENTITY = {"GIT_AUTHOR_NAME": "TourikOS", "GIT_AUTHOR_EMAIL": "tourikos@localhost",
@@ -105,24 +104,12 @@ def capture(harness):
     with open(os.path.join(state, "log"), "a") as log, lock(state):
         seconds, nanos = divmod(time.time_ns(), 10**9)
         cid = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(seconds)) + "-%04x" % (nanos * 65536 // 10**9)
-        database = None
-        if os.access(DEV_POSTGRES, os.X_OK):
-            database = subprocess.Popen([DEV_POSTGRES, "restore-point", cid], cwd=top,
-                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             tree, _ = snapshot(top, git_dir, state, log)
             parent = head(top)
             message = f"{harness} {data.get('session_id', '')}: {first_line(str(data.get('prompt') or ''))}\n"
             commit = out(git(top, "commit-tree", tree, *(["-p", parent] if parent else []),
                              stdin=message.encode()))
-            if database:
-                try:
-                    if database.wait(timeout=10):
-                        log.write(f"{utc_now()} {harness} error: dev-postgres restore-point {cid} exited "
-                                  f"{database.returncode}\n")
-                except subprocess.TimeoutExpired:
-                    database.kill()
-                    log.write(f"{utc_now()} {harness} error: dev-postgres restore-point {cid} ran over 10 s; killed\n")
             git(top, "update-ref", "--create-reflog", "-m", "tourikos checkpoint", PREFIX + cid, commit)
         except GitError as error:
             log.write(f"{utc_now()} {harness} error: {error}\n")
@@ -180,12 +167,9 @@ def restore(top, git_dir, state, cid):
             unstage = ["reset", "-q"] if current else ["rm", "-q", "--cached", "--ignore-unmatch"]
             git(top, *unstage, "--pathspec-from-file=-", "--pathspec-file-nul",
                 stdin=b"\0".join(path for _, path in changes), literal=True)
-        database = 0
-        if os.access(DEV_POSTGRES, os.X_OK):
-            database = subprocess.run([DEV_POSTGRES, "restore", cid], cwd=top, stdin=subprocess.DEVNULL).returncode
         entries = checkpoints(top)
         later = [entry[0] for entry in entries if entry[0] > cid]
-        if later and not database:
+        if later:
             git(top, "update-ref", "--stdin", stdin="".join(f"delete {PREFIX}{c}\n" for c in later).encode())
         harness, text = next((entry[1:] for entry in entries if entry[0] == cid), ("", ""))
         print(f"tourikos-undo: back to {cid} ({harness}: {text}): "
@@ -200,9 +184,6 @@ def restore(top, git_dir, state, cid):
             if name in REINSTALL:
                 where = f"cd {folder} && " if folder else ""
                 print(f"tourikos-undo: {path} changed; reinstall: {where}{REINSTALL[name]}")
-        if database:
-            print("tourikos-undo: the database was not restored, so the later checkpoints stay")
-            return 1
         if later:
             print(f"tourikos-undo: deleted {count(len(later), 'later checkpoint')}")
         return 0

@@ -12,8 +12,9 @@ of stock Ubuntu, and each change is kept only if a benchmark shows it helps.
 - **Speed.** Tuned disks, caches, and toolchains. `git worktree add` returns a worktree with
   dependencies installed in under 2 seconds.
 - **Its own world.** Each agent session runs in an isolated environment: its own memory limit,
-  its own network namespace (so every session has its own `localhost:3000`), its own Docker and
-  Postgres, and its own temp folders. Many agents run in parallel without colliding.
+  its own network namespace (so every session has its own `localhost:3000`), its own Docker (so a
+  repo's compose stack runs unchanged), and its own temp folders. Many agents run in parallel
+  without colliding.
 - **Computer use.** A headless desktop, a browser, and an Android emulator per world, so agents can
   drive what they build and record the evidence.
 - **A run and verify loop.** Long-running programs become jobs whose output can be queried later.
