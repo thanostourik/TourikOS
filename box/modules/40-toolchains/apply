@@ -87,6 +87,7 @@ for name in node npm npx corepack pnpm yarn; do
 done
 ensure_link /usr/local/bin/mvn /opt/maven-3/bin/mvn
 ensure_link /usr/local/bin/ant /opt/ant-1/bin/ant
+ensure_file /etc/profile.d/tourikos-cargo.sh 644 root <"$MODULE_DIR/cargo-path.sh"
 
 ensure_environment COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0
 

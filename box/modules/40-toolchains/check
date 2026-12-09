@@ -59,6 +59,9 @@ E
 everywhere "ant compiles with a javac target" '^Apache Ant\(TM\) version 1\.10\.18 ' \
   "$ant_project; ant -q >/dev/null && test -f out/Hello.class && ant -version"
 
+agents_only "a login shell puts ~/.cargo/bin on PATH when it exists" '^/.+/\.cache/tourikos-check/[^/]+/\.cargo/bin/cargo$' \
+  "install -D -m 755 /dev/null .cargo/bin/cargo && HOME=\$PWD bash -lc 'command -v cargo'"
+
 everywhere "python3 makes a virtual environment with pip" '^pip [0-9]+' \
   'python3 -m venv v && v/bin/pip --version | cut -d" " -f1,2'
 
