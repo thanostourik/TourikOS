@@ -7,6 +7,9 @@ example from [T3 Code](https://github.com/pingdotgg/t3code).
 It is not a new distribution. It is a set of modules that one re-runnable installer applies on top
 of stock Ubuntu, and each change is kept only if a benchmark shows it helps.
 
+Status: Phases 0 to 5 of the [roadmap](.plans/2026-10-28-roadmap.md) are done. Phase 6, the egress
+gate and secrets, is in progress.
+
 ## What a session gets
 
 - **Speed.** Tuned disks, caches, and toolchains. `git worktree add` returns a worktree with
@@ -28,6 +31,8 @@ of stock Ubuntu, and each change is kept only if a benchmark shows it helps.
 ## Install
 
 You need a machine with a fresh Ubuntu 26.04 LTS server install and a user account for the agents.
+That user needs an SSH key in `~/.ssh/authorized_keys`, because the installer turns off password
+login and stops if there is no key. To add your GitHub keys, run `ssh-import-id gh:<your-login>`.
 
 1. Log in as that user and clone the repo:
 
@@ -58,20 +63,35 @@ You need a machine with a fresh Ubuntu 26.04 LTS server install and a user accou
 Running the installer again changes nothing on a box that is already up to date. Both commands
 accept module names to run only some modules, for example `sudo box/check 80-worlds`.
 
-Previews need the box on a Tailscale tailnet. If the installer reports that Tailscale is logged
-out, run `sudo tailscale login`.
+## After the install
+
+The installer sets up the tools but no accounts. Set these up as the agents' user, as you would on
+any machine:
+
+1. **Tailscale**, for previews. If the installer reports that Tailscale is logged out, run
+   `sudo tailscale login`.
+2. **The harnesses.** Run `claude` and `codex` once each and log in.
+3. **GitHub.** `git` uses your SSH key: load it with `ssh-add`. Then run `gh auth login`.
+4. **T3 Code.** Its server already runs as the user service `t3code.service`. Connect your T3 Code
+   app to it as its documentation describes for a remote machine.
+5. **foblet**, optional. The installer installs [foblet](https://github.com/thanostourik/foblet),
+   which holds your SSH key and service logins so agents can use them but can't read them. Store
+   your key in it as foblet's documentation describes, then run `sudo foblet apply`. Until then,
+   `ssh` uses the keys you loaded with `ssh-add`.
 
 ## Repository layout
 
 - `box/`: the installer, the checks, and one folder per module.
+- `box/test/`: the module tests. `box/test/run` installs modules twice on a VirtualBox VM from a
+  clean snapshot and runs their checks. `box/test/sessions`, run on a box, starts parallel agent
+  sessions through T3 Code in the repo that `TARGET_REPO` in `rig/repos.py` names.
 - `rig/`: the benchmark rig, which times real tasks on real repos under each configuration. The
   repos are your own: define them in `rig/repos.py` and their mirrors in `vm/mirrors.tsv`, which
-  git ignores. `box/test/sessions` runs its agent sessions in the repo that `TARGET_REPO` names
-  there.
+  git ignores.
 - `miner/`: the transcript miner, which reads agent transcripts and ranks where agents lose time
   and which errors cause retries.
 - `meter/`: measures the RAM and CPU of each agent session.
-- `vm/`: a Vagrant VM for developing and testing the modules.
+- `vm/`: the Vagrant VM the rig ran in during Phase 0, with mirrors of the rig's repos.
 - `.plans/`: the [roadmap](.plans/2026-10-28-roadmap.md), with the goals, principles, measured
   targets, and each phase, plus the plans of the work in progress.
 
