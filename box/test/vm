@@ -72,8 +72,10 @@ take_lock() {
 }
 
 create() {
+  local vms
   refuse_if_vboxsvc_in_session
-  if [[ $(in_scope create VBoxManage list vms) == *"\"$VM_NAME\""* ]]; then
+  vms=$(in_scope create VBoxManage list vms) || exit
+  if [[ $vms == *"\"$VM_NAME\""* ]]; then
     echo "A VirtualBox VM named $VM_NAME exists already. Use reset, or destroy it from the checkout that created it." >&2
     exit 1
   fi

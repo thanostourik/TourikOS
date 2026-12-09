@@ -26,3 +26,13 @@ Rules:
 - A phase is done only when its exit criteria are met, measured by the benchmark rig or the
   transcript miner.
 - Plans are flat files in `.plans/`. Temporary notes go in `.plans/scratch/`, which git ignores.
+
+## Verifying the box
+
+- A change to modules: `box/test/run <module>...` installs them twice on the test VM `tourikos-box`
+  from its snapshot `stock`, then runs their checks.
+- A change that could break a new machine, such as a version pin, a new module, or the desktop
+  playbook's TourikOS roles: `box/test/rebuild`. It builds a new VM from the base image, installs
+  every module and runs the desktop playbook, runs both again with no change, and runs every check.
+  It takes about 30 minutes. Run it before a phase is marked done. It uses the desktop repo's
+  `main`; for an unmerged desktop change, set `BOX_TEST_DESKTOP_REF=<branch>`.
