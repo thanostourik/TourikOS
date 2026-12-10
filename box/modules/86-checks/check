@@ -37,6 +37,7 @@ trap cleanup EXIT
 
 as_user tee "$tmp/hook.py" >/dev/null <<'PY'
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -47,7 +48,9 @@ HOOK = "/usr/local/lib/tourikos/hooks/check-edit"
 
 def payload(harness, event, session, path, failed=""):
     data = {"session_id": session, "cwd": "/", "hook_event_name": event, "tool_use_id": "call_1"}
-    if harness == "claude":
+    if os.path.isdir(path):
+        data.update(cwd=path, tool_name="Bash", tool_input={"command": "true"}, tool_response="")
+    elif harness == "claude":
         data.update(tool_name="Edit", tool_input={"file_path": path, "old_string": "a", "new_string": "b"})
         if event == "PostToolUse":
             data["tool_response"] = "Error: String to replace not found in file." if failed else {"filePath": path}
@@ -328,6 +331,17 @@ assert_match "fixing it gives clean again" \
   hook codex PostToolUse "$session" "$wt/src/a.ts"
 assert_match "an edit that changes nothing in the findings gets no answer" '^exit 0 in [01]\.[0-9]+ s$' \
   hook claude PostToolUse "$session" "$wt/src/a.ts"
+hook claude PostToolUse "$session" "$wt" >/dev/null
+echo 'export const one: number = "one";' | as_user tee "$wt/src/a.ts" >/dev/null
+assert_match "a shell command that adds a type error gets that error as well: the hook finds the files the command changed" \
+  $'^exit 0 in [01]\\.[0-9]+ s\nChecks after your last edit \\(tourikos-check\\):\n1 new error in typecheck:\n  src/a\\.ts:1:14: TS2322: Type \'string\' is not assignable to type \'number\'\\.$' \
+  hook claude PostToolUse "$session" "$wt"
+assert_match "a shell command that changed no file gets no answer" '^exit 0 in 0\.[0-9]+ s$' \
+  hook codex PostToolUse "$session" "$wt"
+ugit "$wt" checkout -q -- src/a.ts
+assert_match "a failed shell command that took the change back with git gets clean again" \
+  $'^exit 0 in [01]\\.[0-9]+ s\nChecks after your last edit \\(tourikos-check\\):\ntypecheck: clean again$' \
+  hook claude PostToolUseFailure "$session" "$wt"
 echo 'export const more: number = "more";' | as_user tee -a "$wt/src/old.ts" >/dev/null
 assert_match "a second error with an old error's text in the same file is new, shown with both lines" \
   $'\n1 new error in typecheck:\n  src/old\\.ts:1:14,3:14: TS2322: .* \\(2 now, 1 before you started\\)$' \
@@ -894,6 +908,9 @@ assert "on a file with no checker the hook costs under 20 ms and prints nothing,
   awk -v a="$md_post" -v b="$md_pre" -v o="$((md_outputs + md_pre_outputs))" 'BEGIN { exit !(a < 20 && b < 20 && o == 0) }'
 assert "PreToolUse on a file the checks cover costs under 20 ms, median of 100 runs: $txt_pre ms (max $txt_pre_max)" \
   awk -v a="$txt_pre" -v o="$txt_pre_outputs" 'BEGIN { exit !(a < 20 && o == 0) }'
+read -r shell_post shell_post_max shell_outputs < <(box python3 -I "$tmp/hook.py" time claude PostToolUse 100 "$slow")
+assert "after a shell command that changed no file the hook costs under 20 ms and prints nothing, median of 100 runs: $shell_post ms (max $shell_post_max)" \
+  awk -v a="$shell_post" -v o="$shell_outputs" 'BEGIN { exit !(a < 20 && o == 0) }'
 hook claude PostToolUse check-timing "$slow/src/a.txt" failed >/dev/null
 edit claude ONE >/dev/null
 

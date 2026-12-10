@@ -23,6 +23,7 @@ CHECK_SECONDS = 600
 WHOLE_FILE = "the file failed"
 SENT_FINDINGS = 20
 SENT_CHARS = 8000
+SYNTAX_FILES = 20
 LOCKFILES = {"pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "package-lock.json": "npm"}
 TS_FILES = ("*.ts", "*.tsx")
 JS_FILES = ("*.js", "*.jsx")
@@ -538,7 +539,7 @@ def run_check(tree, check, files, stale):
 
 
 def changed_files(tree):
-    status = tree.git("status", "--porcelain", "-z", "--untracked-files=all")
+    status = tree.git("--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
     return {entry[3:] for entry in status.split("\0") if entry}
 
 
@@ -913,6 +914,44 @@ def edited_paths(harness, data):
     return ([path] if path else []), isinstance(response, str) and response.startswith("Error")
 
 
+def stat_of(tree, path):
+    try:
+        found = os.lstat(os.path.join(tree.top, path))
+    except OSError:
+        return None
+    return [found.st_mtime_ns, found.st_size]
+
+
+# What a shell command changed is what differs from the worktree the hook saw last. A file that git calls
+# changed only now counts when it was written since then: a reset makes files differ from HEAD and writes
+# none. A file that no longer differs was reverted, unless HEAD moved: a commit changes no file.
+def shell_edits(tree):
+    ensure_state(tree)
+    taken = time.time_ns()
+    head = subprocess.run(["git", "-C", tree.top, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    now = {"taken": taken, "head": head, "files": {path: stat_of(tree, path) for path in changed_files(tree)}}
+    with locked(tree):
+        before = read_json(tree.path("seen.json"))
+        write(tree.path("seen.json"), json.dumps(now) + "\n")
+    if not before:
+        return []
+    old, new = before["files"], now["files"]
+    edited = {path for path, stat in new.items()
+              if (stat != old[path] if path in old else stat is None or stat[0] > before["taken"])}
+    if head == before["head"]:
+        edited |= old.keys() - new.keys()
+    return [os.path.join(tree.top, path) for path in sorted(edited)]
+
+
+# The next shell command must not take a file that an edit tool wrote for its own change
+def mark_seen(tree, files):
+    with locked(tree):
+        seen = read_json(tree.path("seen.json"))
+        if seen:
+            seen["files"].update((path, stat_of(tree, path)) for path in files)
+            write(tree.path("seen.json"), json.dumps(seen) + "\n")
+
+
 def wait_for_result(tree, session, epoch, deadline):
     note = os.path.join(note_folder(session), note_name(tree))
     taken = os.path.join(note_folder(session), f".taken-{os.getpid()}")
@@ -946,10 +985,16 @@ def wait_for_result(tree, session, epoch, deadline):
 def edit(harness):
     started = time.monotonic()
     data = json.load(sys.stdin)
-    paths, failed = edited_paths(harness, data)
+    by_shell = data.get("tool_name") == "Bash"
+    if by_shell:
+        tree = worktree_of(data["cwd"])
+        paths, failed = shell_edits(tree) if tree else [], False
+    else:
+        paths, failed = edited_paths(harness, data)
+        tree = worktree_of(os.path.dirname(paths[0])) if paths else None
     if not paths:
         return
-    texts, files, tree = [], [], worktree_of(os.path.dirname(paths[0]))
+    texts, files = [], []
     if tree:
         ensure_state(tree)
         try:
@@ -963,10 +1008,13 @@ def edit(harness):
             inside = [os.path.relpath(path, tree.top) for path in map(os.path.realpath, paths)
                       if path.startswith(tree.top + "/")]
             files = [path for path in inside if any(matches(check, path) for check in after)]
+            if not by_shell:
+                mark_seen(tree, inside)
         epoch = record_edit(tree, data["session_id"], files)
         if epoch:
             start_runner(tree)
-    if not failed:
+    # more files than that came from a formatter or a generator, and a syntax check of each would hold the hook
+    if not failed and len(paths) <= SYNTAX_FILES:
         for path in paths:
             error = syntax_error(path)
             if error:
