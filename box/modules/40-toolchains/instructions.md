@@ -1,7 +1,7 @@
 ## Toolchains
 
-- `node`, `npm`, `pnpm`, `yarn`, `java`, `mvn`, `ant`, `php`, `psql`, `jq`, and `python3` are on
-  `PATH`. Don't install version managers.
+- `node`, `npm`, `pnpm`, `yarn`, `java`, `mvn`, `ant`, `php`, `psql`, `jq`, and `python3` (also as
+  `python`) are on `PATH`. Don't install version managers.
 - A repo that pins another Node (`.nvmrc`, `.node-version`, `engines.node`, the CI file) runs with
   that Node first on `PATH`: `PATH=/opt/node-22/bin:$PATH pnpm install`. Shipped: `/opt/node-20`,
   `/opt/node-22`, and `/opt/node-24`, the default. Use the nearest one.
