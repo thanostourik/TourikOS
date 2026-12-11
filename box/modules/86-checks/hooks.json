@@ -6,6 +6,12 @@
     ],
     "PostToolUse": [
       {"matcher": "Edit|Write|NotebookEdit",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit claude"}]},
+      {"matcher": "Bash",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit claude"}]}
+    ],
+    "PostToolUseFailure": [
+      {"matcher": "Bash",
        "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit claude"}]}
     ]
   },
@@ -16,6 +22,8 @@
     ],
     "PostToolUse": [
       {"matcher": "apply_patch",
+       "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit codex"}]},
+      {"matcher": "Bash",
        "hooks": [{"type": "command", "command": "/usr/local/lib/tourikos/hooks/check-edit codex"}]}
     ]
   }
