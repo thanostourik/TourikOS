@@ -129,6 +129,7 @@ mkdir "$dir" "$dir/tmp" "$dir/log" "$dir/at-spi" "$dir/avd" "$dir/playwright" "$
 mkdir -p -m 700 "/run/user/$UID/at-spi" "/run/user/$UID/avd" "$HOME/.cache/ms-playwright/daemon" \
   "$HOME/.cache/ms-playwright/b" "$TOURIKOS_EVIDENCE_DIR"
 export TMPDIR=$dir/tmp TMP=$dir/tmp TEMP=$dir/tmp CLAUDE_CODE_TMPDIR=$dir/tmp ANDROID_TMP=$dir/tmp
+export CLAUDE_CODE_SHELL_PREFIX=/usr/local/lib/tourikos/world/command
 
 dns=169.254.1.1
 host_loopback=169.254.1.2
