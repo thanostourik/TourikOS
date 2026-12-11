@@ -147,9 +147,7 @@ if sorted(instances) != ["claudeAgent", "codex", "codexNoWorld", "mine"] or inst
 ' "$tmp/settings.json"
 }
 
-memory_kb=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
-memory_gib=$(((memory_kb + 1048576) / 2097152))
-memory_gib=$((memory_gib > 10 ? 10 : memory_gib < 1 ? 1 : memory_gib))
+memory_gib=$(agent_memory_gib)
 host_net=$(in_user_manager readlink /proc/self/ns/net)
 
 assert_match "passt, xvfb, dbus-daemon, and gnu-coreutils are installed" $'^(install ok installed\n){3}install ok installed$' \
@@ -163,8 +161,8 @@ assert_match "Ubuntu's restriction on user namespaces stays on" '^1$' \
   sysctl -n kernel.apparmor_restrict_unprivileged_userns
 assert "/usr/bin/unshare can't use a user namespace's capabilities" refused userns_lo_up unshare
 assert "the unshare copy can" userns_lo_up "$LIB/unshare"
-assert_match "the launcher, the Claude shim, codex-hook, and thread belong to root, mode 755" $'^(755 root\n){3}755 root$' \
-  stat -c '%a %U' "$LIB/world/enter" "$LIB/world/bin/claude" "$LIB/world/codex-hook" "$LIB/world/thread"
+assert_match "the launcher, the Claude shim, codex-hook, thread, and command belong to root, mode 755" $'^(755 root\n){4}755 root$' \
+  stat -c '%a %U' "$LIB/world/enter" "$LIB/world/bin/claude" "$LIB/world/codex-hook" "$LIB/world/thread" "$LIB/world/command"
 assert "managed_config.toml is the module's file, and Codex's PreToolUse command is codex-hook" bash -c '
 cmp "$1" /etc/codex/managed_config.toml && python3 -I -c "
 import sys, tomllib
@@ -776,6 +774,22 @@ assert_match "a command past its world's limit is killed with 137, and the world
   in_user_manager env TOURIKOS_WORLD_MEMORY_MAX=256M /usr/local/bin/tourikos-world \
   sh -c 'python3 -c "b = bytearray(512 * 2**20)"; echo after=$?'
 
+assert_match "in a world out of memory, commands die and a process twice their size at the agent's level lives" \
+  $'(^|\n)agent=alive commands=(1?[0-9])$' \
+  in_user_manager env TOURIKOS_WORLD_MEMORY_MAX=2G /usr/local/bin/tourikos-world bash -c '
+python3 -c "import time; b = bytearray(200 << 20); time.sleep(60)" &
+agent=$!
+for _ in $(seq 20); do
+  "$CLAUDE_CODE_SHELL_PREFIX" "exec python3 -c \"import time; b = bytearray(100 << 20); time.sleep(60)\"" &
+done
+for _ in $(seq 100); do
+  [[ $(jobs -rp | wc -l) -eq 21 ]] || break
+  sleep 0.1
+done
+sleep 1
+if kill -0 $agent 2> /dev/null; then echo "agent=alive commands=$(($(jobs -rp | wc -l) - 1))"; else echo agent=dead; fi
+kill $(jobs -p) 2> /dev/null'
+
 if [[ ! -x $bin/t3 ]]; then
   skip "Claude Code and Codex run in worlds through T3's instances" "needs 22-t3"
   finish
@@ -801,7 +815,9 @@ probe_command() {
   printf '{ echo "world=${TOURIKOS_WORLD_ID:-none}"; echo "net=$(readlink /proc/self/ns/net)"; '
   printf 'echo "cg=$(cut -d: -f3 /proc/self/cgroup)"; '
   printf 'echo "t3=$(curl -s -o /dev/null -w %%{http_code} http://127.0.0.1:%s/)"; ' "$t3_port"
-  printf 'echo "display=$DISPLAY"; echo "bus=$DBUS_SESSION_BUS_ADDRESS"; } '
+  printf 'echo "display=$DISPLAY"; echo "bus=$DBUS_SESSION_BUS_ADDRESS"; '
+  printf 'echo "score=$(cat /proc/self/oom_score_adj) $(for pid in $(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup | '
+  printf 'sed "s|/[^/]*$||")/main/cgroup.procs"); do cat "/proc/$pid/oom_score_adj"; done 2> /dev/null | sort -n | head -n 1)"; } '
 
   printf '> "$TOURIKOS_CHECK_OUT/$TOURIKOS_CHECK_LABEL-%s"' "$1"
 }
@@ -912,6 +928,8 @@ turns_in_world() {
       $(probe_fact "$instance-$turn" t3) == 200 && $(probe_fact "$instance-$turn" display) == :0 &&
       $(probe_fact "$instance-$turn" bus) == "unix:path=/tmp/tourikos-worlds/$world/bus" ]] ||
       { echo "turn $turn: $(cat "$out/$instance-$turn" 2>/dev/null)"; echo "turn 1's world: $world"; return 1; }
+    [[ $(probe_fact "$instance-$turn" score) =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] == BASH_REMATCH[2] + 100)) ||
+      { echo "turn $turn: the command's kill score and the lowest in main: $(probe_fact "$instance-$turn" score)"; return 1; }
   done
 }
 
@@ -922,9 +940,9 @@ serve_second=$(turn start --provider codexServe --model tourikos-stub --wait --j
 serve_turns=$(printf '%s\n%s\n' "$serve_first" "$serve_second"
   turn send --wait --json "${serve_first%%$'\t'*}" 'Read it again.'
   turn send --wait --json "${serve_second%%$'\t'*}" 'Read it again.')
-assert "Claude Code runs both turns of a T3 thread in one world in T3's agent slice, its commands in claude-code-bash, with its display and bus" \
+assert "Claude Code runs both turns of a T3 thread in one world in T3's agent slice, its commands in claude-code-bash, with its display and bus, 100 points sooner killed for memory than the agent" \
   turns_in_world claudeAgent "$claude_turns" claude-code-bash
-assert "Codex runs both turns of a T3 thread in one world in T3's agent slice, with its display and bus" \
+assert "Codex runs both turns of a T3 thread in one world in T3's agent slice, with its display and bus, its commands 100 points sooner killed for memory than the world's own processes" \
   turns_in_world codex "$codex_turns" main
 serve_threads() {
   local threads thread world worlds=()

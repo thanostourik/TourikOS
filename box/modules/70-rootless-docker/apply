@@ -54,8 +54,11 @@ reload=no
 restart=no
 ensure_file "$CONFIG/systemd/user/docker.service" 644 "$TOURIKOS_USER" <"$MODULE_DIR/docker.service"
 if [[ $CHANGED == yes ]]; then reload=yes restart=yes; fi
-ensure_file "$CONFIG/systemd/user/tourikos-containers.slice" 644 "$TOURIKOS_USER" \
-  <"$MODULE_DIR/tourikos-containers.slice"
+ensure_file "$CONFIG/systemd/user/tourikos-containers.slice" 644 "$TOURIKOS_USER" <<EOF
+[Slice]
+MemoryMax=$(agent_memory_gib)G
+MemorySwapMax=0
+EOF
 if [[ $CHANGED == yes ]]; then reload=yes; fi
 ensure_file "$CONFIG/docker/daemon.json" 644 "$TOURIKOS_USER" <"$MODULE_DIR/daemon.json"
 if [[ $CHANGED == yes ]]; then restart=yes; fi

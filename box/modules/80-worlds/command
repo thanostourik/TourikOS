@@ -1,0 +1,6 @@
+#!/bin/bash
+# Out of memory, the kernel kills the process with the most memory, and 100 points here count as a tenth of
+# all there is: a command dies before the agent that ran it. Claude Code runs every command through this.
+read -r score < /proc/self/oom_score_adj
+{ echo $((score + 100)) > /proc/self/oom_score_adj; } 2> /dev/null || :
+exec bash -c "$1"
