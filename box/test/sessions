@@ -145,7 +145,7 @@ def step(turn, results):
                           world_dir=os.environ.get("TOURIKOS_WORLD_DIR", ""), tmpdir=str(tmp),
                           net=os.readlink("/proc/self/ns/net"), cgroup=cgroup, world_cgroup=world,
                           memory_max=world and read(f"/sys/fs/cgroup{world}/memory.max"),
-                          start_folder=os.readlink(f"/proc/{read(Path(os.environ.get('TOURIKOS_WORLD_DIR', ''), 'pid'))}/cwd"))
+                          start_folder=os.readlink(f"/proc/{read('/proc/1/task/1/children').split()[0]}/cwd"))
             start_server(tmp, name, record)
         pid = read(tmp / "www.pid")
         record.update(marker=marker(), server_pid=pid and int(pid), server_start=pid and start_time(int(pid)))
@@ -184,7 +184,6 @@ def oom_record(results):
         harness = parent(harness)
     record = {"time": time.time(), "world_id": os.environ.get("TOURIKOS_WORLD_ID", ""), "cgroup": cgroup,
               "world_cgroup": world, "memory_max": world and read(f"/sys/fs/cgroup{world}/memory.max"),
-              "harness_pid": harness if harness and harness > 1 else None,
               "harness_start": start_time(harness) if harness and harness > 1 else None}
     with open(Path(results, "oom.jsonl"), "a") as log:
         log.write(json.dumps(record) + "\n")
@@ -552,9 +551,11 @@ class Exit:
         if not world:
             problems.append("no oom.jsonl record for this run")
         problems += self.survivors(anchors, world_kills, pids)
-        harness_kept = alive(record.get("harness_pid"), record.get("harness_start"))
+        procs = read(f"/sys/fs/cgroup{world}/main/cgroup.procs") if world else None
+        harness_kept = any(process_name(pid) == "claude" and alive(pid, record.get("harness_start"))
+                           for pid in (procs or "").split())
         if not harness_kept:
-            problems.append(f"the harness {record.get('harness_pid')} is gone")
+            problems.append("the harness is gone")
         if result["code"] != 0:
             problems.append(f"the turn exited {result['code']}")
             self.oom_thread = None

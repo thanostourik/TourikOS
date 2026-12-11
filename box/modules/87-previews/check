@@ -876,7 +876,7 @@ assert "a Claude Code tool call under T3 opens a preview of its world: the URL g
 assert "a Codex tool call under T3 opens a preview of its thread's world, the same way" thread_preview codex
 
 mapfile -t t3_slices < <(for harness in claudeAgent codex; do
-  pid=$(sed -n 's/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p' "$out/$harness" 2>/dev/null)
+  pid=$(world_pid "$(sed -n 's/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p' "$out/$harness" 2>/dev/null)")
   sed -n 's|.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "/proc/${pid:-0}/cgroup" 2>/dev/null
 done | sort -u)
 user_systemctl stop "$t3_unit" "${t3_slices[@]}" 2>/dev/null || true

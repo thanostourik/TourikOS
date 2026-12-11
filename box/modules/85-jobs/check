@@ -151,9 +151,8 @@ process_gone() {
 
 world_gone() {
   local id=$1 left
-  shift
   for _ in {1..50}; do
-    left=$(process_gone "$@" || true)
+    left=$(user_systemctl list-units --all --plain --no-legend "tourikos-world-$id.scope")
     if [[ -e /tmp/tourikos-worlds/$id ]]; then left+=" folder /tmp/tourikos-worlds/$id"; fi
     if [[ -z $left ]]; then return 0; fi
     sleep 0.1
@@ -192,7 +191,7 @@ full_output() {
 
 restart_stops_first() {
   [[ $(exit_of web-1) == 0 && $(exit_of web-2) == 0 && $(cat "$out/web-1-page") == first && $(cat "$out/web-2-page") == second ]] &&
-    holds web-2 "(web) stopped, exit code 143" && process_gone "$(job_pid web-1)" &&
+    holds web-2 "(web) stopped, exit code 143" &&
     grep -qE '^[0-9]+ +web +ended +143 ' "$out/list" && [[ $(grep -cE '^[0-9]+ +web +running +- ' "$out/list") == 1 ]] ||
     { cat "$out/web-1" "$out/web-2" "$out/list"; echo "pages: $(cat "$out/web-1-page" "$out/web-2-page")"; return 1; }
 }
@@ -516,7 +515,6 @@ run profile-broken tourikos-job start broken
 run profile-missing tourikos-job start nope
 
 run reactions python3 -I "$module/check-reactions.py" 5
-echo "left=$sleeper $(pid_of late) $(pid_of profile-again) $(pid_of profile-file)" >> "$out/facts"
 '
 
 SIDE='
@@ -539,7 +537,7 @@ side_fact() {
 }
 
 two_worlds() {
-  local launchers=() a b folders pids
+  local launchers=() a b folders
   as_user mkdir -p "$meet"
   in_world bash -c "$SIDE" side "$meet" a b >"$meet/out-a" 2>&1 &
   launchers+=($!)
@@ -552,7 +550,6 @@ two_worlds() {
   done
   as_user /usr/local/bin/tourikos-job list >/dev/null
   folders=$(ls "$JOBS" | paste -sd ' ')
-  pids="$(sed -n 's/^job 1 (web): pid \([0-9]*\),.*/\1/p' "$meet/out-a" "$meet/out-b" | paste -sd ' ')"
   as_user touch "$meet/host-done"
   wait "${launchers[@]}" || true
   a=$(side_fact a world)
@@ -561,7 +558,7 @@ two_worlds() {
     $(side_fact a read) == page-a && $(side_fact b read) == page-b &&
     $(side_fact a jobs) == '1 of 1' && $(side_fact b jobs) == '1 of 1' ]] ||
     { echo "a: $(cat "$meet/out-a")"; echo "b: $(cat "$meet/out-b")"; echo "folders while both ran: $folders"; return 1; }
-  world_gone "$a" $pids && world_gone "$b" || return 1
+  world_gone "$a" && world_gone "$b" || return 1
   as_user /usr/local/bin/tourikos-job list >/dev/null
   [[ ! -e $JOBS/$a && ! -e $JOBS/$b ]] || { echo "left in $JOBS: $(ls "$JOBS" | paste -sd ' ')"; return 1; }
 }
@@ -686,7 +683,7 @@ assert "tourikos-job start of a [run] entry whose job dies exits 1 with the log'
 reactions=$(for name in "${CONDITIONS[@]}"; do printf '%s %s, ' "${name//_/ }" "$(reaction "$name")"; done)
 assert "every condition returns within 100 ms of holding, and a wait with --job within 100 ms of the job's death (max of 5 runs in ms: ${reactions%, })" \
   reactions_within 100 "${CONDITIONS[@]}"
-assert "a job left running ends with its world" world_gone "$world" $(fact left)
+assert "a job left running ends with its world" world_gone "$world"
 assert "the next tourikos-job removes the jobs folder of the world that ended" jobs_folder_removed
 assert "a job started outside a world is in jobs/host/, runs on through the worlds' cleanups, and stops" host_job_kept
 assert "two worlds at once each list only their own job 1 and read their own page; a tourikos-job outside keeps both folders while the worlds run and removes them after" \
@@ -725,7 +722,7 @@ thread_fact() {
 
 job_keeps_thread_world() {
   [[ $(thread_fact keep-start world) =~ ^[0-9a-f]{8}$ && $(fact keep-idle) == kept && $(fact keep-stopped) == gone ]] &&
-    holds keep-stop "(keeper) stopped, exit code 143" && process_gone "$(job_pid keep-start)" ||
+    holds keep-stop "(keeper) stopped, exit code 143" ||
     { echo "idle with the job: $(fact keep-idle), after the stop: $(fact keep-stopped)"; cat "$out/keep-start" "$out/keep-stop"; return 1; }
 }
 
@@ -821,7 +818,7 @@ job_outlives_call() {
   done <<<"$turns"
   [[ $(ms_of "$harness") -lt 20000 ]] || { echo "the two turns took $(ms_of "$harness") ms"; return 1; }
   world=$(thread_fact "$harness-1" world)
-  pid=$(job_pid "$harness-1")
+  pid=$(world_pid "$(job_pid "$harness-1")")
   [[ $world =~ ^[0-9a-f]{8}$ && $(thread_fact "$harness-2" world) == "$world" && $pid =~ ^[0-9]+$ ]] &&
     grep -qE "^1 +beat +running +- +$JOBS/$world/1\\.log\$" "$out/$harness-2" ||
     { echo "turn 1: $(cat "$out/$harness-1" 2>&1)"; echo "turn 2: $(cat "$out/$harness-2" 2>&1)"; return 1; }
@@ -840,7 +837,7 @@ assert "a job started in a Codex tool call under T3 runs on after both turns ($(
   job_outlives_call codex "$codex_turns" main
 
 seen_worlds=("$(thread_fact claudeAgent-1 world)" "$(thread_fact codex-1 world)")
-seen_pids=("$(job_pid claudeAgent-1)" "$(job_pid codex-1)")
+seen_pids=("$(world_pid "$(job_pid claudeAgent-1)")" "$(world_pid "$(job_pid codex-1)")")
 mapfile -t t3_slices < <(for pid in "${seen_pids[@]}"; do
   sed -n 's|.*/\(app-t3code-agents-[^/]*\.slice\)/.*|\1|p' "/proc/$pid/cgroup" 2>/dev/null
 done | sort -u)
@@ -850,7 +847,7 @@ t3_slices=()
 harness_jobs_end() {
   local index
   for index in 0 1; do
-    world_gone "${seen_worlds[index]}" "${seen_pids[index]}" || return 1
+    world_gone "${seen_worlds[index]}" || return 1
   done
   as_user /usr/local/bin/tourikos-job list >/dev/null
   [[ ! -e $JOBS/${seen_worlds[0]} && ! -e $JOBS/${seen_worlds[1]} ]] || { echo "left in $JOBS: $(ls "$JOBS" | paste -sd ' ')"; return 1; }

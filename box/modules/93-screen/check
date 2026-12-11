@@ -786,10 +786,10 @@ go a-counted
 wait_for 60 a-done || true
 assert "scrcpy talks through the world's own adb server: it is the SDK's, with the pid it had before the stream, every adb process of the world is the SDK's, and emulator-5554 is still its device" \
   sdk_adb_serves
-processes_a=$(out_of a/pids)
+processes_a=$(world_processes "$(fact a/facts cgroup)")
 go a-end
 wait "$launcher" || true
-assert "when that world ends, no emulator, adb, scrcpy, x11vnc, or websockify of it is left, and its preview port refuses connections" \
+assert "when that world ends, no process of it is left, and its preview port refuses connections" \
   world_gone "$(fact a/facts world)" "$processes_a" "${port_a:-1}"
 
 finish

@@ -31,6 +31,25 @@ if [[ ${1:-} == --agent ]]; then
   exec "${drop[@]}" "$@"
 fi
 
+if [[ ${1:-} == --init ]]; then
+  uid=$2 gid=$3
+  shift 3
+  # programs keep files named by pid in the shared home, such as Claude Code's sessions, so two worlds
+  # must not number their processes alike
+  read -r pid_max < /proc/sys/kernel/pid_max
+  echo $((SRANDOM % pid_max)) > /proc/sys/kernel/ns_last_pid
+  # no exec: as the world's pid 1, this shell reaps the processes whose parents ended
+  (
+    # /proc is still the box's, so this is the pid that the box knows this process by
+    read -r pid _ < /proc/self/stat
+    echo "$pid" > "$TOURIKOS_WORLD_DIR/pid.new"
+    mv "$TOURIKOS_WORLD_DIR/pid.new" "$TOURIKOS_WORLD_DIR/pid"
+    mount -t proc proc /proc
+    exec /usr/local/lib/tourikos/unshare --user --map-user="$uid" --map-group="$gid" -- "$0" --agent "$@"
+  )
+  exit
+fi
+
 if [[ ${1:-} == --inside ]]; then
   uid=$2 gid=$3
   shift 3
@@ -67,7 +86,10 @@ if [[ ${1:-} == --inside ]]; then
     /usr/local/lib/tourikos/world/docker < /dev/null > "$dir/log/docker" 2>&1 &
   : > "$dir/ready"
   wait_for "$dir/go" "$PPID"
-  exec /usr/local/lib/tourikos/unshare --user --map-user="$uid" --map-group="$gid" -- "$0" --agent "$@"
+  # Docker stays outside the world's pids: runc gives systemd the pids of its containers, and systemd takes
+  # them for the box's
+  exec /usr/local/lib/tourikos/unshare --mount --propagation unchanged --pid --fork --kill-child \
+    -- "$0" --init "$uid" "$gid" "$@"
 fi
 
 if [[ $# -eq 0 || $1 == --help ]]; then
@@ -171,7 +193,6 @@ env --default-signal=INT,QUIT -- systemd-run --user --scope --quiet --collect --
   --map-groups="0:$(id -g):1" --map-groups="1:$subgid" --net --mount --propagation slave \
   -- "$0" --inside "$UID" "$(id -g)" "$@" 0<&0 &
 child=$!
-echo "$child" > "$dir/pid"
 if ! wait_for "$dir/ready" "$child" ||
   ! pasta --quiet --config-net --dns-forward "$dns" --map-host-loopback "$host_loopback" \
     -t none -u none -U none -T "${forwarded:-none}" "$child" < /dev/null >&2 ||
@@ -182,10 +203,15 @@ fi
 world_cgroup=${child_cgroup#0::}
 world_cgroup=${world_cgroup%/main}
 : > "$dir/go"
+if ! wait_for "$dir/pid" "$child"; then
+  cleanup
+  exit 1
+fi
+read -r command < "$dir/pid"
 
-trap 'kill -TERM "$child" 2> /dev/null || true' TERM
-trap 'kill -INT "$child" 2> /dev/null || true' INT
-trap 'kill -HUP "$child" 2> /dev/null || true' HUP
+trap 'kill -TERM "$command" 2> /dev/null || true' TERM
+trap 'kill -INT "$command" 2> /dev/null || true' INT
+trap 'kill -HUP "$command" 2> /dev/null || true' HUP
 while :; do
   code=0
   wait "$child" || code=$?
