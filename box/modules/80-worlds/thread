@@ -118,6 +118,9 @@ done < "/proc/$holder/environ"
 # as world/command does for Claude Code
 read -r score < /proc/self/oom_score_adj
 { echo $((score + 100)) > /proc/self/oom_score_adj; } 2> /dev/null || :
+pids=--pid
+# a world from before worlds had their own pids has the box's, and entering those again is refused
+if [[ /proc/$holder/ns/pid -ef /proc/self/ns/pid ]]; then pids=; fi
 # nsenter stays as the command's parent, and Codex may stop only it
-exec nsenter -t "$holder" --user --net --mount --pid --preserve-credentials --wd="$PWD" -- \
+exec nsenter -t "$holder" --user --net --mount $pids --preserve-credentials --wd="$PWD" -- \
   setpriv --pdeathsig KILL -- "$shell" -c "$command"
