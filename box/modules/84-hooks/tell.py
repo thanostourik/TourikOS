@@ -8,12 +8,29 @@ BUSY_SECONDS = 30
 event, folder = sys.argv[1:]
 
 
+# Codex's hooks run outside the world of its thread's commands, which numbers its processes for itself
+def in_a_world(pid):
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/status", encoding="utf-8", errors="replace") as file:
+                    numbers = next(line for line in file if line.startswith("NSpid:")).split()
+            except OSError:
+                continue
+            if numbers[2:3] == [str(pid)]:
+                return True
+    return False
+
+
 def alive(marker):
     try:
         with open(marker) as file:
-            os.kill(int(file.read()), 0)
+            pid = int(file.read())
+        os.kill(pid, 0)
     except PermissionError:
         return True
+    except ProcessLookupError:
+        return in_a_world(pid)
     except (OSError, ValueError):
         return False
     return True
