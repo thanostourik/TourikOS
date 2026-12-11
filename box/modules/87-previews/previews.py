@@ -728,7 +728,7 @@ def ask(request):
                     reply = file.readline()
         except OSError as error:
             raise Failure(f"can't reach the preview gateway at {SOCKET}: {error.strerror}; "
-                          "systemctl --user status tourikos-previews.socket shows its state")
+                          "journalctl --user -u tourikos-previews.socket shows its state")
         if reply:
             reply = json.loads(reply)
             if "error" in reply:

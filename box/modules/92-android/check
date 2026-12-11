@@ -50,6 +50,7 @@ finish() {
   ls "$TOURIKOS_WORLD_DIR/avd/running" >"$dir/a-discovery" 2>/dev/null
   cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
   echo $(($(cat "$cg/memory.peak") >> 20)) >"$dir/a-peak"
+  echo "$cg" >"$dir/a-cgroup"
   for pid in $(cat "$cg/cgroup.procs"); do
     exe=$(readlink "/proc/$pid/exe") && case $exe in /opt/android-sdk/*) echo "$pid $exe" ;; esac
   done >"$dir/a-pids" 2>/dev/null
@@ -127,6 +128,7 @@ cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
 for pid in $(cat "$cg/cgroup.procs"); do
   exe=$(readlink "/proc/$pid/exe") && case $exe in /opt/android-sdk/*) echo "$pid $exe" ;; esac
 done >"$dir/b-pids" 2>/dev/null
+echo "$cg" >"$dir/b-cgroup"
 SH
 
 contents() {
@@ -215,13 +217,13 @@ settings_flow() {
 }
 
 worlds_left_nothing() {
-  local pid exe left file
+  local left file
   grep -q '/platform-tools/adb$' "$dir/a-pids" && grep -q '/platform-tools/adb$' "$dir/b-pids" &&
     { [[ -n $blocked ]] || grep -q '/qemu-system-x86_64-headless$' "$dir/a-pids"; } ||
     { echo "a-pids: $(contents "$dir/a-pids")"; echo "b-pids: $(contents "$dir/b-pids")"; return 1; }
   for _ in {1..10}; do
-    left=$(cat "$dir/a-pids" "$dir/b-pids" | while read -r pid exe; do
-      if [[ $(readlink "/proc/$pid/exe" 2>/dev/null) == "$exe" ]]; then echo "$pid $exe"; fi
+    left=$(cat "$dir/a-cgroup" "$dir/b-cgroup" | while read -r cg; do
+      if [[ -e $cg ]]; then cat "$cg/cgroup.procs"; fi
     done)
     [[ -n $left ]] || break
     sleep 0.5

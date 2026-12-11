@@ -538,6 +538,10 @@ finish() {
 
 # Named after $$, which a $(user_tmpdir) subshell shares with its script, so the script's
 # EXIT trap finds and removes it.
+world_pid() {
+  { grep -hsE "^NSpid:[[:space:]][0-9]+[[:space:]]$1([[:space:]]|\$)" /proc/[0-9]*/status || true; } | cut -f 2
+}
+
 user_tmpdir() {
   as_user mkdir -p "$TOURIKOS_HOME/.cache/tourikos-check"
   as_user mktemp -d "$TOURIKOS_HOME/.cache/tourikos-check/$$.XXXXXX"

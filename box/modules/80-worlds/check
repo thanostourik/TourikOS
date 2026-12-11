@@ -75,13 +75,9 @@ world_bin_not_on_path() {
 }
 
 world_gone() {
-  local id=$1 pid left
-  shift
+  local id=$1 left
   for _ in {1..20}; do
     left=()
-    for pid in "$@"; do
-      if kill -0 "$pid" 2>/dev/null; then left+=("process $pid"); fi
-    done
     if [[ -e /tmp/tourikos-worlds/$id ]]; then left+=("folder /tmp/tourikos-worlds/$id"); fi
     if [[ -n $(user_systemctl list-units --all --plain --no-legend "tourikos-world-$id.scope") ]]; then
       left+=("unit tourikos-world-$id.scope")
@@ -184,6 +180,11 @@ fi
 
 facts=$(in_world sh -c '
 cgroup=$(cut -d: -f3 /proc/self/cgroup)
+# systemctl refuses the user manager'"'"'s own socket, whose process has no pid in a world, so it goes over the bus
+scope_property() {
+  env -u XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+    systemctl --user show "tourikos-world-$TOURIKOS_WORLD_ID.scope" -p "$1" --value
+}
 echo "id=$TOURIKOS_WORLD_ID dir=$TOURIKOS_WORLD_DIR"
 echo "tmp=$TMPDIR $TMP $TEMP $CLAUDE_CODE_TMPDIR"
 echo "cgroup=$cgroup"
@@ -192,8 +193,8 @@ echo "uid=$(id -u) cap=$(awk "/^CapEff/ { print \$2 }" /proc/self/status)"
 scope=/sys/fs/cgroup${cgroup%/main}
 echo "memory=$(cat $scope/memory.max) $(cat $scope/memory.swap.max)"
 echo "split=$(cat $scope/cgroup.subtree_control) $(cat $scope/cgroup.procs | wc -l) ${CLAUDE_CODE_TOOL_MEMORY_LIMIT:-unset}"
-echo "oom=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p OOMPolicy --value)"
-echo "binds=$(systemctl --user show tourikos-world-$TOURIKOS_WORLD_ID.scope -p BindsTo --value)"
+echo "oom=$(scope_property OOMPolicy)"
+echo "binds=$(scope_property BindsTo)"
 echo "display=$DISPLAY x11=$(ls -A /tmp/.X11-unix)"
 echo "xkb=$(findmnt -n -o FSTYPE /var/lib/xkb)"
 echo "bus=$DBUS_SESSION_BUS_ADDRESS"
@@ -269,23 +270,25 @@ assert_match "arguments pass unchanged" '^arg \$\{HOME\} \$HOME$' in_world print
 assert "the exit code passes through" exits_with 7 in_world sh -c 'exit 7'
 
 leftovers_end() {
-  local started id pid
+  local started id
   started=$(_now)
-  id=$(in_world sh -c "sleep 300 & echo \$! > $tmp/leftover.pid; echo \$TOURIKOS_WORLD_ID")
+  id=$(in_world sh -c 'sleep 300 & echo $TOURIKOS_WORLD_ID')
   [[ $(($(_now) - started)) -lt 2000000 ]] || { echo "took $(_seconds_since "$started") s"; return 1; }
-  pid=$(cat "$tmp/leftover.pid")
-  world_gone "$id" "$pid"
+  world_gone "$id"
 }
 assert "a process left behind ends with its world" leftovers_end
 
 signal_ends_world() {
-  local started output status=0 id pid
+  local started status=0
   started=$(_now)
-  output=$(in_world sh -c 'echo $TOURIKOS_WORLD_ID; sleep 5 & echo $!; kill -TERM $PPID; wait') || status=$?
+  in_user_manager bash -c '
+tourikos-world sh -c "echo \$TOURIKOS_WORLD_ID; sleep 5 & wait" > "$1" &
+until [[ -s $1 ]]; do sleep 0.01; done
+kill -TERM $!
+wait $!' _ "$tmp/signalled-world" || status=$?
   [[ $status -eq 143 && $(($(_now) - started)) -lt 2000000 ]] ||
     { echo "exit $status after $(_seconds_since "$started") s"; return 1; }
-  { read -r id; read -r pid; } <<<"$output"
-  world_gone "$id" "$pid"
+  world_gone "$(cat "$tmp/signalled-world")"
 }
 assert "a TERM to the launcher ends the world with 143 within 2 s" signal_ends_world
 
@@ -424,7 +427,7 @@ docker run --rm -v /var/run/docker.sock:/s $img test -S /s && echo socket=mounte
 echo "daemon=$(docker info -f {{.ID}})"
 pid=$(docker inspect -f {{.State.Pid}} tourikos-check-pc)
 echo "pid=$pid"
-echo "cgroup=$(cut -d: -f3 /proc/$pid/cgroup)"
+echo "cgroup=$(docker run --rm --cgroupns=host $img cut -d: -f3 /proc/self/cgroup)"
 echo "store=$(docker info -f {{.DockerRootDir}})"
 kill %1 %2
 '
@@ -528,7 +531,7 @@ done
 sleepers+=("$sleeper")
 pid_file_enters_world() {
   [[ -n $sleeper ]] || { echo "no world folder's pid names sleep 30"; return 1; }
-  [[ $(as_user nsenter -t "$sleeper" --user --net --mount --preserve-credentials readlink /proc/self/ns/net) == \
+  [[ $(as_user nsenter -t "$sleeper" --user --net --mount --pid --preserve-credentials readlink /proc/self/ns/net) == \
     "$(readlink "/proc/$sleeper/ns/net")" ]] || { echo "nsenter didn't reach the namespace of $sleeper"; return 1; }
 }
 assert "nsenter through a world's pid file enters its network" pid_file_enters_world
@@ -545,7 +548,6 @@ sleep 300 &
   readlink /proc/self/ns/net
   awk '/^CapEff/ { print $2 }' /proc/self/status
   readlink /proc/self/fd/0
-  echo $!
   echo "$DISPLAY $DBUS_SESSION_BUS_ADDRESS"
 } > "$TOURIKOS_CHECK_START_D.tmp"
 mv "$TOURIKOS_CHECK_START_D.tmp" "$TOURIKOS_CHECK_START_D"
@@ -563,14 +565,9 @@ start_d_runs() {
   mapfile -t lines <"$report"
   [[ $output == *existed=yes* && ${lines[0]} == "$folder" && $output == *"net=${lines[1]}"* &&
     ${lines[2]} == 0000000000000000 && ${lines[3]} == /dev/null && $output == *"logs=${start_program##*/}"* &&
-    ${lines[5]} == ":0 unix:path=$(sed -n 's/^dir=//p' <<<"$output")/bus" ]] ||
+    ${lines[4]} == ":0 unix:path=$(sed -n 's/^dir=//p' <<<"$output")/bus" ]] ||
     { echo "command: $output"; echo "program: ${lines[*]}"; return 1; }
-  for _ in {1..20}; do
-    if ! kill -0 "${lines[4]}" 2>/dev/null; then return 0; fi
-    sleep 0.1
-  done
-  echo "the start.d program's service ${lines[4]} outlived its world"
-  return 1
+  world_gone "$(sed -n 's|^dir=.*/||p' <<<"$output")"
 }
 assert "start.d programs run in the world, in its start folder, without capabilities, with its display and bus, and finish before the command; their services end with it" start_d_runs
 rm -f "$start_program"
@@ -968,7 +965,7 @@ pids() {
 }
 in_world bash -c "echo \$\$ > $tmp/sleeper.pid; exec sleep 600" >/dev/null 2>&1 &
 wait_for_file "$tmp/sleeper.pid" || true
-sleeper=$(cat "$tmp/sleeper.pid" 2>/dev/null)
+sleeper=$(world_pid "$(cat "$tmp/sleeper.pid" 2>/dev/null)")
 sleepers+=("$sleeper")
 pids_before=$(pids)
 oom_start=$(date +%s)
