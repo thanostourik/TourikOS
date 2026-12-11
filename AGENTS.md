@@ -34,3 +34,15 @@ Rules:
 - A change that could break a new machine, such as a version pin or a new module: `box/test/run`
   with no module names. It installs every module twice from `stock`, then runs every check. It
   takes about 25 minutes. Run it before a phase is marked done.
+
+## Benchmarks and measurements
+
+- The benchmark rig's inputs, `rig/repos.py` and `vm/mirrors.tsv`, and the personal tests in
+  `box/test/` are in the private repo `thanostourik/TourikOS-benchmarks`. Git ignores them here. The
+  main checkout has that repo's Git directory as `.benchmarks.git`. To get the files in a worktree,
+  run this from its root:
+  `git --git-dir="$(git rev-parse --git-common-dir)/../.benchmarks.git" archive HEAD | tar -x`
+- That repo has no measurements. The targets and the numbers behind them are in the
+  [roadmap](.plans/2026-10-28-roadmap.md). The rig copies each run's results to
+  `.plans/scratch/rig/` of the checkout it ran from, usually the main one. Git ignores that folder,
+  so a worktree doesn't have the main checkout's results.
