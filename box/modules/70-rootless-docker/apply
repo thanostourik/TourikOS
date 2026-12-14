@@ -20,6 +20,17 @@ ensure_subids() {
   fi
 }
 
+ensure_container_limits() {
+  local max_mib=$1 swap_mib=$(($1 / 8))
+  ensure_file "$2" 644 "$TOURIKOS_USER" <<EOF
+[Slice]
+MemoryHigh=$((max_mib * 7 / 8))M
+MemoryMax=${max_mib}M
+MemorySwapMax=$((swap_mib < 4096 ? swap_mib : 4096))M
+EOF
+  if [[ $CHANGED == yes ]]; then reload=yes; fi
+}
+
 ensure_packages docker.io docker-compose-v2 docker-buildx rootlesskit uidmap slirp4netns dbus-user-session
 
 for unit in "${ROOT_UNITS[@]}"; do
@@ -54,12 +65,12 @@ reload=no
 restart=no
 ensure_file "$CONFIG/systemd/user/docker.service" 644 "$TOURIKOS_USER" <"$MODULE_DIR/docker.service"
 if [[ $CHANGED == yes ]]; then reload=yes restart=yes; fi
-ensure_file "$CONFIG/systemd/user/tourikos-containers.slice" 644 "$TOURIKOS_USER" <<EOF
-[Slice]
-MemoryMax=$(agent_memory_gib)G
-MemorySwapMax=0
-EOF
-if [[ $CHANGED == yes ]]; then reload=yes; fi
+memory_mib=$(($(agent_memory_gib) << 10))
+ensure_container_limits "$memory_mib" "$CONFIG/systemd/user/tourikos-containers.slice"
+# The trailing dash makes this drop-in apply to every tourikos-containers-<id>.slice.
+world_slices=$CONFIG/systemd/user/tourikos-containers-.slice.d
+ensure_dir "$world_slices" 755 "$TOURIKOS_USER"
+ensure_container_limits "$((memory_mib / 2))" "$world_slices/90-tourikos.conf"
 ensure_file "$CONFIG/docker/daemon.json" 644 "$TOURIKOS_USER" <"$MODULE_DIR/daemon.json"
 if [[ $CHANGED == yes ]]; then restart=yes; fi
 

@@ -144,6 +144,9 @@ if sorted(instances) != ["claudeAgent", "codex", "codexNoWorld", "mine"] or inst
 }
 
 memory_gib=$(agent_memory_gib)
+memory=$((memory_gib << 30))
+swap=$((memory / 8))
+if ((swap > 4 << 30)); then swap=$((4 << 30)); fi
 host_net=$(in_user_manager readlink /proc/self/ns/net)
 
 assert_match "passt, xvfb, dbus-daemon, and gnu-coreutils are installed" $'^(install ok installed\n){3}install ok installed$' \
@@ -191,7 +194,7 @@ echo "cgroup=$cgroup"
 echo "net=$(readlink /proc/self/ns/net)"
 echo "uid=$(id -u) cap=$(awk "/^CapEff/ { print \$2 }" /proc/self/status)"
 scope=/sys/fs/cgroup${cgroup%/main}
-echo "memory=$(cat $scope/memory.max) $(cat $scope/memory.swap.max)"
+echo "memory=$(cat $scope/memory.high) $(cat $scope/memory.max) $(cat $scope/memory.swap.max)"
 echo "split=$(cat $scope/cgroup.subtree_control) $(cat $scope/cgroup.procs | wc -l) ${CLAUDE_CODE_TOOL_MEMORY_LIMIT:-unset}"
 echo "oom=$(scope_property OOMPolicy)"
 echo "binds=$(scope_property BindsTo)"
@@ -220,7 +223,8 @@ assert_match "it runs in its own scope in the caller's slice, in the scope's mai
   "/app\\.slice/tourikos-world-$id\\.scope/main\$" fact cgroup
 assert "it has its own network namespace" bash -c "[[ \$1 == net:* && \$1 != \"\$2\" ]]" _ "$(fact net)" "$host_net"
 assert_match "it runs as the box user with no capabilities" "^$TOURIKOS_UID cap=0000000000000000\$" fact uid
-assert_match "its memory limit is TOURIKOS_WORLD_MEMORY_MAX, without swap" "^$((memory_gib << 30)) 0\$" fact memory
+assert_match "its scope reclaims memory before TOURIKOS_WORLD_MEMORY_MAX and bounds swap" \
+  "^$((memory * 7 / 8)) $memory $swap\$" fact memory
 assert_match "its scope has the memory controller for its groups and no process of its own, and Claude Code's commands get the limit minus 512 MiB" \
   "^memory 0 $(((memory_gib << 30) - (512 << 20)))\$" fact split
 assert_match "its scope has OOMPolicy=continue" '^continue$' fact oom
@@ -427,7 +431,10 @@ docker run --rm -v /var/run/docker.sock:/s $img test -S /s && echo socket=mounte
 echo "daemon=$(docker info -f {{.ID}})"
 pid=$(docker inspect -f {{.State.Pid}} tourikos-check-pc)
 echo "pid=$pid"
-echo "cgroup=$(docker run --rm --cgroupns=host $img cut -d: -f3 /proc/self/cgroup)"
+cgroup=$(docker run --rm --cgroupns=host $img cut -d: -f3 /proc/self/cgroup)
+echo "cgroup=$cgroup"
+slice=/sys/fs/cgroup${cgroup%/*}
+echo "limits=$(cat $slice/memory.high) $(cat $slice/memory.max) $(cat $slice/memory.swap.max)"
 echo "store=$(docker info -f {{.DockerRootDir}})"
 kill %1 %2
 '
@@ -510,6 +517,11 @@ if user_systemctl is-active --quiet docker.service; then
   assert_match "its containers run in the world's slice, inside tourikos-containers.slice and its cap" \
     "/tourikos\\.slice/tourikos-containers\\.slice/tourikos-containers-$(world_docker_fact world)\\.slice/docker-[0-9a-f]{64}\\.scope\$" \
     world_docker_fact cgroup
+  container_max=$((memory / 2))
+  container_swap=$((container_max / 8))
+  if ((container_swap > 4 << 30)); then container_swap=$((4 << 30)); fi
+  assert_match "one world's containers have their own pressure, memory and swap limits" \
+    "^$((container_max * 7 / 8)) $container_max $container_swap\$" world_docker_fact limits
   assert "its containers stop when the world ends" containers_stop_with_world
   assert "the next world in the same folder gets the same store, with the image still in it" store_kept
   assert "two worlds in the same folder at once get two stores, and both publish 127.0.0.1:<port>" same_port_two_worlds
@@ -774,10 +786,10 @@ assert_match "a command past its world's limit is killed with 137, and the world
 assert_match "in a world out of memory, commands die and a process twice their size at the agent's level lives" \
   $'(^|\n)agent=alive commands=(1?[0-9])$' \
   in_user_manager env TOURIKOS_WORLD_MEMORY_MAX=2G /usr/local/bin/tourikos-world bash -c '
-python3 -c "import time; b = bytearray(200 << 20); time.sleep(60)" &
+python3 -c "import time; b = bytearray(240 << 20); time.sleep(60)" &
 agent=$!
 for _ in $(seq 20); do
-  "$CLAUDE_CODE_SHELL_PREFIX" "exec python3 -c \"import time; b = bytearray(100 << 20); time.sleep(60)\"" &
+  "$CLAUDE_CODE_SHELL_PREFIX" "exec python3 -c \"import time; b = bytearray(120 << 20); time.sleep(60)\"" &
 done
 for _ in $(seq 100); do
   [[ $(jobs -rp | wc -l) -eq 21 ]] || break

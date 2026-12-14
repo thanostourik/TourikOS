@@ -86,20 +86,25 @@ assert_match "R6: docker compose brings up a service whose port the box user rea
 assert "R6: docker compose takes it down" run_as_agent notty "cd $repo && docker compose -p tourikos-check down -t 1 2>&1"
 
 memory_gib=$(agent_memory_gib)
+memory=$((memory_gib << 30))
+swap=$((memory / 8))
+if ((swap > 4 << 30)); then swap=$((4 << 30)); fi
 # systemd nests a dashed slice name under its prefix: tourikos-containers.slice lives in tourikos.slice.
 containers_cgroup=/user.slice/user-$TOURIKOS_UID.slice/user@$TOURIKOS_UID.service/tourikos.slice/tourikos-containers.slice
 containers_capped() {
-  local pid cgroup max swap cap
+  local pid cgroup max high cap swap_max
   docker_user run -d -q --name tourikos-check-capped "$IMAGE" sleep 60 >/dev/null
   pid=$(docker_user inspect -f '{{.State.Pid}}' tourikos-check-capped)
   cgroup=$(cut -d: -f3 "/proc/$pid/cgroup")
   max=$(cat "/sys/fs/cgroup$containers_cgroup/memory.max")
-  swap=$(cat "/sys/fs/cgroup$containers_cgroup/memory.swap.max")
+  high=$(cat "/sys/fs/cgroup$containers_cgroup/memory.high")
+  swap_max=$(cat "/sys/fs/cgroup$containers_cgroup/memory.swap.max")
   cap=$(user_systemctl show tourikos-containers.slice -p MemoryMax --value)
-  [[ ${cgroup%/*} == "$containers_cgroup" && $max == "$cap" && $swap == 0 && $max -eq $((memory_gib << 30)) ]] ||
-    { echo "container cgroup $cgroup; memory.max $max, MemoryMax $cap, memory.swap.max $swap"; return 1; }
+  [[ ${cgroup%/*} == "$containers_cgroup" && $max == "$cap" && $max == "$memory" &&
+    $high == "$((memory * 7 / 8))" && $swap_max == "$swap" ]] ||
+    { echo "container cgroup $cgroup; memory.max $max, MemoryMax $cap, memory.high $high, memory.swap.max $swap_max"; return 1; }
 }
-assert "containers run in tourikos-containers.slice, capped at ${memory_gib}G as a world is, without swap" containers_capped
+assert "containers run in tourikos-containers.slice, capped at ${memory_gib}G with pressure before the cap and bounded swap" containers_capped
 docker_user rm -f tourikos-check-capped >/dev/null 2>&1 || true
 
 container_dies_in_cap() {
@@ -107,7 +112,7 @@ container_dies_in_cap() {
   start=$(date +%s)
   daemon=$(user_systemctl show docker.service -p MainPID --value)
   docker_user run --name tourikos-check-oom "$IMAGE" dd if=/dev/zero of=/dev/null \
-    bs="$(((memory_gib << 10) + 512))M" count=1 iflag=fullblock >/dev/null 2>&1 || status=$?
+    bs="$((((memory + swap) >> 20) + 512))M" count=1 iflag=fullblock >/dev/null 2>&1 || status=$?
   id=$(docker_user inspect -f '{{.Id}}' tourikos-check-oom)
   sleep 1
   kills=$(journalctl -k --since "@$start" --no-pager | grep 'oom-kill:' || true)

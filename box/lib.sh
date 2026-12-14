@@ -245,11 +245,10 @@ ensure_environment() {
 }
 
 agent_memory_gib() {
-  local kb all_but_t3s_reserve half
+  local kb half
   kb=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
-  all_but_t3s_reserve=$((kb / 1048576 - 4))
   half=$(((kb + 1048576) / 2097152))
-  echo $((all_but_t3s_reserve > half ? all_but_t3s_reserve : half < 1 ? 1 : half))
+  echo $((half < 1 ? 1 : half))
 }
 
 ensure_module_env() {

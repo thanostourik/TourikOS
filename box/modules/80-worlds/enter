@@ -176,8 +176,11 @@ if [[ -r /etc/foblet/foblet.toml ]]; then
 fi
 forwarded=$(IFS=,; echo "${!host_ports[*]}")
 
-scope=(--unit="tourikos-world-$id" -p OOMPolicy=continue -p "MemoryMax=$TOURIKOS_WORLD_MEMORY_MAX"
-  -p MemorySwapMax=0 -p TimeoutStopSec=10s -p Delegate=yes)
+memory=$(numfmt --from=iec "$TOURIKOS_WORLD_MEMORY_MAX")
+swap=$((memory / 8))
+if ((swap > 4 << 30)); then swap=$((4 << 30)); fi
+scope=(--unit="tourikos-world-$id" -p OOMPolicy=continue -p "MemoryMax=$memory" -p "MemoryHigh=$((memory * 7 / 8))"
+  -p "MemorySwapMax=$swap" -p TimeoutStopSec=10s -p Delegate=yes)
 read -r cgroup < /proc/self/cgroup
 cgroup=${cgroup#0::}
 if [[ $cgroup == */user@"$UID".service/* ]]; then
