@@ -15,6 +15,7 @@ REINSTALL = {"pnpm-lock.yaml": "pnpm install --frozen-lockfile --prefer-offline"
              "package-lock.json": "npm ci --prefer-offline"}
 USAGE = "usage: tourikos-undo [<id>]"
 SHOWN = 20
+RETAINED = 100
 
 
 class GitError(Exception):
@@ -111,6 +112,10 @@ def capture(harness):
             commit = out(git(top, "commit-tree", tree, *(["-p", parent] if parent else []),
                              stdin=message.encode()))
             git(top, "update-ref", "--create-reflog", "-m", "tourikos checkpoint", PREFIX + cid, commit)
+            refs = git(top, "for-each-ref", "--sort=refname", "--format=%(refname)", PREFIX).stdout.splitlines()
+            if len(refs) > RETAINED:
+                git(top, "update-ref", "--no-deref", "--stdin",
+                    stdin=b"".join(b"delete " + ref + b"\n" for ref in refs[:-RETAINED]))
         except GitError as error:
             log.write(f"{utc_now()} {harness} error: {error}\n")
             return

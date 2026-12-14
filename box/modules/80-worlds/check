@@ -165,7 +165,9 @@ assert_match "the launcher, the Claude shim, codex-hook, thread, and command bel
 assert "managed_config.toml is the module's file, and Codex's PreToolUse command is codex-hook" bash -c '
 cmp "$1" /etc/codex/managed_config.toml && python3 -I -c "
 import sys, tomllib
-command = tomllib.load(open(sys.argv[1], \"rb\"))[\"hooks\"][\"PreToolUse\"][0][\"hooks\"][0][\"command\"]
+group = tomllib.load(open(sys.argv[1], \"rb\"))[\"hooks\"][\"PreToolUse\"][0]
+assert group[\"matcher\"] == \"Bash\"
+command = group[\"hooks\"][0][\"command\"]
 sys.exit(command != \"/usr/local/lib/tourikos/world/codex-hook\" and command)" /etc/codex/managed_config.toml' \
   _ "$MODULE_DIR/managed_config.toml"
 assert_match "tourikos-world links to the launcher" "^$LIB/world/enter\$" readlink /usr/local/bin/tourikos-world
@@ -612,17 +614,25 @@ sys.exit(0 if first and lines[-1] == first.group(1) and "\n".join(lines[1:-1]) =
 ' "$output" "$ORIGINAL"
 }
 assert "codex-hook rewrites a full-access shell call into thread, with the command unchanged" hook_rewrites
-printf '%s\n' '{"type":"turn_context","payload":{"sandbox_policy":{"type":"danger-full-access"}}}' >"$tmp/transcript-full"
-printf '%s\n' '{"type":"turn_context","payload":{"sandbox_policy":{"type":"danger-full-access"}}}' \
-  '{"type":"turn_context","payload":{"sandbox_policy":{"type":"workspace-write"}}}' >"$tmp/transcript-sandboxed"
+printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"current","sandbox_policy":{"type":"danger-full-access"}}}' >"$tmp/transcript-full"
+printf '%s\n' '{"type":"turn_context","payload":{"turn_id":"current","sandbox_policy":{"type":"danger-full-access"}}}' \
+  '{"type":"turn_context","payload":{"turn_id":"current","sandbox_policy":{"type":"workspace-write"}}}' >"$tmp/transcript-sandboxed"
 rewrite_in_mode_default() {
-  hook_input check-hook true permission_mode=default transcript_path="$1" | codex_hook | rewrite_of
+  hook_input check-hook-$$ true turn_id=current permission_mode=default transcript_path="$1" |
+    as_user env TOURIKOS_WORLD_PER_THREAD=1 "$LIB/world/codex-hook" | rewrite_of
 }
 assert_match "codex-hook rewrites a shell call in mode default when the turn's sandbox is danger-full-access, as T3 0.1.13 runs it" \
-  '^exec /usr/local/lib/tourikos/world/thread check-hook ' rewrite_in_mode_default "$tmp/transcript-full"
+  '^exec /usr/local/lib/tourikos/world/thread check-hook-' rewrite_in_mode_default "$tmp/transcript-full"
+printf '%1048576s\n' "" >>"$tmp/transcript-full"
+assert_match "later calls of the same turn stay in the world after a megabyte of tool output" \
+  '^exec /usr/local/lib/tourikos/world/thread check-hook-' rewrite_in_mode_default "$tmp/transcript-full"
+assert "a new turn cannot reuse an earlier full-access decision" prints_nothing \
+  as_user env TOURIKOS_WORLD_PER_THREAD=1 "$LIB/world/codex-hook" \
+  < <(hook_input check-hook-$$ true turn_id=next permission_mode=default transcript_path="$tmp/transcript-full")
+rm -f "/run/user/$TOURIKOS_UID/tourikos/codex-check-hook-$$"
 hook_input check-hook true >"$tmp/hook-input"
 hook_input check-hook true permission_mode=default >"$tmp/hook-default"
-hook_input check-hook true permission_mode=default transcript_path="$tmp/transcript-sandboxed" >"$tmp/hook-sandboxed"
+hook_input check-hook true turn_id=current permission_mode=default transcript_path="$tmp/transcript-sandboxed" >"$tmp/hook-sandboxed"
 hook_input check-hook true tool_name=apply_patch >"$tmp/hook-patch"
 hook_leaves_alone() {
   local case output failed=()

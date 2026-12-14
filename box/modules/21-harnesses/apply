@@ -29,6 +29,10 @@ WRAPPER
 done
 
 ensure_packages bubblewrap socat
+# bwrap cannot create a missing bind target under read-only /etc before 40-toolchains runs.
+if [[ ! -e /etc/profile.d/tourikos-cargo.sh ]]; then
+  ensure_file /etc/profile.d/tourikos-cargo.sh 644 root <"$BOX_DIR/modules/40-toolchains/cargo-path.sh"
+fi
 
 ensure_dir "$LIB" 755 root
 ensure_copy /usr/bin/bwrap "$LIB/bwrap"

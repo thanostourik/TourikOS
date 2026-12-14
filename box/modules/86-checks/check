@@ -226,6 +226,26 @@ as_user bash -c 'mkdir "$1" && cd "$1" && git init -q -b main && echo "{\"script
   git add -A' _ "$tmp/build"
 assert_match "detection keeps plain tsc for a script that builds project references, tsc -b" \
   $'\\[checks\\.typecheck\\]\ncommand = "tsc -b --pretty false"\n' box env -C "$tmp/build" tourikos-profile init
+maven_compiler() {
+  local repo=$tmp/java
+  as_user git init -q "$repo" && as_user touch "$repo/pom.xml" "$repo/App.java" && ugit "$repo" add -A || return 1
+  as_user bash -ec '
+    cd "$1"
+    mkdir bin
+    ln -s /usr/bin/git bin/git
+    ln -s /usr/bin/true bin/mvn
+    export PATH="$PWD/bin"
+    /usr/local/bin/tourikos-profile init | /usr/bin/grep "^command = "
+    /usr/bin/ln -s /usr/bin/true bin/mvnd
+    /usr/local/bin/tourikos-profile init --force | /usr/bin/grep "^command = "
+    /usr/bin/touch mvnw
+    git add mvnw
+    /usr/local/bin/tourikos-profile init --force | /usr/bin/grep "^command = "
+  ' _ "$repo"
+}
+assert_match "Java detection prefers mvnd when installed and always respects a tracked Maven wrapper" \
+  $'^command = "mvn -B -q compile"\ncommand = "mvnd -B -q compile"\ncommand = "\./mvnw -B -q compile"$' maven_compiler
+
 printf '\n[checks.%s]\ncommand = "%s"\n' missing no-such-tool killed "sh -c 'kill -9 \$\$'; exit \$?" |
   as_user tee -a "$tmp/empty/.git/tourikos/profile.toml" >/dev/null
 never_old() {

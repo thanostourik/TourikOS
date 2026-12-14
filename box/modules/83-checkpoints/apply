@@ -10,6 +10,7 @@ ensure_file "$LIB/checkpoint" 755 root <"$MODULE_DIR/checkpoint"
 ensure_file "$LIB/checkpoints.py" 644 root <"$MODULE_DIR/checkpoints.py"
 ensure_file /usr/local/bin/tourikos-undo 755 root <"$MODULE_DIR/tourikos-undo"
 ensure_hooks
+# Git GC in the main worktree needs the linked worktrees' reflogs. Pruning a ref deletes its reflog too.
 ensure_git_config 'gc.*refs/worktree/tourikos/checkpoints/*.reflogExpire' never
 ensure_git_config 'gc.*refs/worktree/tourikos/checkpoints/*.reflogExpireUnreachable' never
 ensure_instructions

@@ -28,6 +28,29 @@ for entry in pnpm@11.26.0:pnpm:11.26.0 pnpm@12.4.1:pnpm:12.4.1 yarn@4.3.1:yarn:4
     "echo '$package_json' >package.json && $offline $manager --version && test \"\$(cat package.json)\" = '$package_json'"
 done
 
+sandbox_tools() {
+  local repo home version output
+  repo=$(user_tmpdir)
+  home=$(user_tmpdir)
+  for version in 10.34.9 11.26.0 12.4.1; do
+    printf '{"name":"sandbox","packageManager":"pnpm@%s"}\n' "$version" | as_user tee "$repo/package.json" >/dev/null
+    output=$(in_user_manager env -C "$repo" "$offline" CODEX_HOME="$home" "$TOURIKOS_HOME/.local/bin/codex" sandbox -- \
+      bash -ec 'test ! -w "$PWD" && test ! -w /tmp || exit 1
+        pnpm --version
+        pnpm store path
+        pnpm exec node -p process.version
+        mvn -v' 2>&1) || { echo "$output"; return 1; }
+    [[ $output == "$version"$'\n'*/pnpm/store/v[0-9][0-9]$'\n'v24.*$'\nApache Maven '* && $output != *"Read-only file system"* ]] ||
+      { echo "$output"; return 1; }
+  done
+}
+
+if [[ -x $TOURIKOS_HOME/.local/bin/codex ]]; then
+  assert "read-only Codex can inspect pinned pnpm stores, run node and start Maven without lockfile errors" sandbox_tools
+else
+  skip "toolchains in the read-only Codex sandbox" "needs 21-harnesses"
+fi
+
 java_program=$(
   cat <<'E'
 public class Hello { public static void main(String[] a) { System.out.println("hello from java"); } }

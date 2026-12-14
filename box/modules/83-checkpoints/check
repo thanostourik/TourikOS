@@ -97,7 +97,7 @@ missing = [f"{harness} {event}" for harness, events in json.load(open(sys.argv[1
            for event, groups in events.items() for group in groups if group not in built[harness].get(event, [])]
 sys.exit(", ".join(missing) or 0)
 ' "$MODULE_DIR/hooks.json"
-assert_match "checkpoint reflogs never expire" $'^never\nnever$' \
+assert_match "retained checkpoints keep their reflogs across git gc" $'^never\nnever$' \
   bash -c 'git config --system --get-all "$1.reflogExpire" && git config --system --get-all "$1.reflogExpireUnreachable"' _ "$P"
 
 quiet=$tmp/quiet
@@ -240,6 +240,22 @@ for harness in claude codex; do
   assert "every capture ends within 1 s of its hook [$harness] (median $end_median ms, max $end_max ms; problems: $problems)" \
     awk -v m="$end_max" -v p="$problems" 'BEGIN { exit !(m < 1000 && p == "none") }'
 done
+
+retention() {
+  local repo=$tmp/retention first second
+  fixture "$repo" || return 1
+  for i in {0..100}; do
+    printf 'create %s20000101T000000Z-%04x HEAD\n' "$REFS" "$i"
+  done | ugit "$repo" update-ref --create-reflog --stdin || return 1
+  run_hook codex "$repo" recent >/dev/null || return 1
+  first=${REFS}20000101T000000Z-0000
+  second=${REFS}20000101T000000Z-0001
+  [[ $(ugit "$repo" for-each-ref "$REFS" | wc -l) == 100 &&
+    ! -e $repo/.git/logs/$first && ! -e $repo/.git/logs/$second &&
+    -e $repo/.git/logs/${REFS}20000101T000000Z-0002 ]] &&
+    as_user env -C "$repo" tourikos-undo | tail -1 | grep -q ' recent$'
+}
+assert "a capture keeps the latest 100 checkpoints and drops older refs with their reflogs" retention
 
 undo_outside() {
   local output status=0

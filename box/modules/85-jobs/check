@@ -387,8 +387,11 @@ pid_of() { sed -n "s/^job [0-9]* .*pid \([0-9]*\), log .*/\1/p" "$out/$1" | tail
 log_of() { sed -n "s/^job [0-9]* .*, log //p" "$out/$1" | tail -n 1; }
 echo "world=$TOURIKOS_WORLD_ID" > "$out/facts"
 
-run sleeper tourikos-job start --name sleeper -- sleep 600
+high_fd=(bash -c "exec 4096< /dev/null; ulimit -Sn 256; exec \"\$@\"" _)
+run sleeper "${high_fd[@]}" tourikos-job start --name sleeper -- sleep 600
 sleeper=$(pid_of sleeper)
+supervisor=$(ps -o ppid= -p "$sleeper" | tr -d " ")
+if [[ -n $supervisor && ! -e /proc/$supervisor/fd/4096 ]]; then echo "supervisor-fd=closed" >> "$out/facts"; fi
 cp "$jobs/1.json" "$out/sleeper.json"
 echo "sleeper-running=$(cd "$jobs" && echo *.running)" >> "$out/facts"
 sed "s/\"id\": 1,/\"id\": 99,/; s/\"sleeper\"/\"reused\"/; s/\"pid_start\": [0-9]*/\"pid_start\": 1/" "$jobs/1.json" > "$jobs/99.json"
@@ -460,13 +463,15 @@ ended=$EPOCHREALTIME
 run silent-closed tourikos-wait --job silent --timeout 2 text "^closed 3 " "$(log_of silent)"
 echo "url-closed-early=$(awk -v ended="$ended" "/^closed 2 / { printf \"%d\", (ended - \$3) * 1000 }" "$(log_of silent)")" >> "$out/facts"
 echo "url-tries-left=$(pgrep -f "jobs[.]py wait .*:3003/" | wc -l)" >> "$out/facts"
-tourikos-wait --timeout 30 url http://127.0.0.1:3003/ > /dev/null 2>&1 &
+"${high_fd[@]}" tourikos-wait --timeout 30 url http://127.0.0.1:3003/ > /dev/null 2>&1 &
 waiter=$!
 for _ in $(seq 30); do
   if pgrep -P $waiter > /dev/null; then break; fi
   sleep 0.1
 done
 echo "url-try-of-killed=$(pgrep -P $waiter | wc -l)" >> "$out/facts"
+probe=$(pgrep -P "$waiter")
+if [[ -e /proc/$waiter/fd/4096 && -n $probe && ! -e /proc/$probe/fd/4096 ]]; then echo "probe-fd=closed" >> "$out/facts"; fi
 kill -9 $waiter
 for _ in $(seq 30); do
   if ! pgrep -f "jobs[.]py wait .*:3003/" > /dev/null; then break; fi
@@ -650,6 +655,8 @@ assert "a try that had finished when the wait noticed the job's end counts: the 
 assert "a command try that times out is killed with the processes it started: the sleep it left in the background is gone" \
   try_group_killed
 assert "a wait that times out exits 1 and prints one line (--timeout 0.5 took $(ms_of timeout) ms)" timeout_exits_1
+assert "the supervisor closes inherited descriptors above the current open file limit" test "$(fact supervisor-fd)" == closed
+assert "the URL probe closes them too while the waiting parent keeps its own" test "$(fact probe-fd)" == closed
 assert "a url wait holds on status 200 and not on 404" url_needs_status_under_400
 assert "a url wait on a server that accepts the connection and never answers ends at its timeout (--timeout 0.5 took $(ms_of url-silent) ms)" \
   url_try_ends_with_timeout

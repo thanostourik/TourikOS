@@ -1,16 +1,26 @@
 #!/bin/bash
 [[ -n ${TOURIKOS_WORLD_PER_THREAD:-} && -z ${TOURIKOS_WORLD_ID:-} ]] || exit 0
-input=$(< /dev/stdin)
+IFS= read -r -d '' input
 thread='"session_id":"([A-Za-z0-9._-]+)"'
 command='"tool_input":\{"command":"(([^"\\]|\\.)*)"\}'
+turn='"turn_id":"([A-Za-z0-9_-]+)"'
 transcript='"transcript_path":"([^"\\]+)"'
 [[ $input == *'"tool_name":"Bash"'* && $input =~ $thread ]] || exit 0
 thread=${BASH_REMATCH[1]}
 # T3 0.1.13 runs full-access threads with a granular approval policy, which Codex reports as "default"
 if [[ $input != *'"permission_mode":"bypassPermissions"'* ]]; then
+  [[ $input =~ $turn ]] || exit 0
+  turn=${BASH_REMATCH[1]}
   [[ $input =~ $transcript ]] || exit 0
-  tac "${BASH_REMATCH[1]}" 2>/dev/null | grep -m1 '"type":"turn_context"' |
-    grep -qF '"sandbox_policy":{"type":"danger-full-access"}' || exit 0
+  transcript=${BASH_REMATCH[1]}
+  cache=/run/user/$UID/tourikos/codex-$thread
+  if [[ ! -r $cache || $(< "$cache") != "$turn $transcript" ]]; then
+    context=$(tail -c 1048576 -- "$transcript" 2>/dev/null | LC_ALL=C grep -F '"type":"turn_context"' | tail -n 1)
+    [[ $context == *'"turn_id":"'"$turn"'"'* && $context == *'"sandbox_policy":{"type":"danger-full-access"}'* ]] || exit 0
+    if [[ -d /run/user/$UID ]]; then
+      mkdir -p "${cache%/*}" && printf '%s %s\n' "$turn" "$transcript" > "$cache.$$" && mv -f "$cache.$$" "$cache"
+    fi
+  fi
 fi
 [[ $input =~ $command ]] || exit 0
 delimiter=TOURIKOS_COMMAND_$SRANDOM$SRANDOM

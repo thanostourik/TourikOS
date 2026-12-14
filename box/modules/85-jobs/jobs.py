@@ -17,7 +17,7 @@ WORLDS = "/tmp/tourikos-worlds"
 FOLDER = os.path.join(JOBS, os.environ.get("TOURIKOS_WORLD_ID") or "host")
 NAME = re.compile(r"(?!\d+$)[A-Za-z0-9][A-Za-z0-9._-]*")
 POLL = 0.01
-GROWING_PAUSES = (0.01, 0.02, 0.03)
+GROWING_PAUSES = (POLL, 0.02, 0.04, 0.05)
 STOP_SECONDS = 5
 GROUP_GONE_SECONDS = 0.5
 LAST_TRY_SECONDS = 1
@@ -149,13 +149,19 @@ def alive_in_group(group):
     return alive
 
 
+def close_inherited(keep):
+    for fd in map(int, os.listdir("/proc/self/fd")):
+        if fd > 2 and fd != keep:
+            # listdir's own descriptor has already closed by the time we reach it.
+            os.closerange(fd, fd + 1)
+
+
 def supervise(number, name, command, shown, cwd, log, report):
     os.setsid()
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     os.dup2(log, 1)
     os.dup2(log, 2)
-    os.closerange(3, report)
-    os.closerange(report + 1, os.sysconf("SC_OPEN_MAX"))
+    close_inherited(report)
     try:
         process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
     except OSError as error:
@@ -349,7 +355,6 @@ def number_in(word, what, low, high):
 # poll gives the text of a condition that holds, or None, and doesn't wait.
 # watched is a descriptor that turns readable when the answer may have changed.
 class Condition:
-    pauses = (POLL,)
     trying = False
 
     def __init__(self, poll, missing, watched=None):
@@ -362,8 +367,6 @@ class Condition:
 # A condition that takes time to try. Each try is a child process that leads its own process group.
 # answer turns the child's exit code and output into the text of a condition that holds, or None.
 class Tries:
-    pauses = GROWING_PAUSES
-
     def __init__(self, start, answer, missing):
         self.start, self.answer, self.missing, self.current = start, answer, missing, None
 
@@ -435,8 +438,7 @@ def url_condition(url):
                 libc.prctl(1, signal.SIGKILL)
                 if os.getppid() != waiter:
                     os._exit(1)
-                os.closerange(3, output)
-                os.closerange(output + 1, os.sysconf("SC_OPEN_MAX"))
+                close_inherited(output)
                 with opener.open(url) as response:
                     os.write(output, str(response.status).encode())
                 code = 0
@@ -590,7 +592,7 @@ def wait_for(condition, timeout, job):
     started = time.monotonic()
     deadline = started + timeout
     job_watched = watch(job["pid"]) if job and running(job) else None
-    pauses = itertools.chain(condition.pauses, itertools.repeat(condition.pauses[-1]))
+    pauses = itertools.chain(GROWING_PAUSES, itertools.repeat(GROWING_PAUSES[-1]))
     while True:
         if job is not None and gone(job_watched):
             # after the job ended, one last try shows whether the condition held anyway
@@ -610,7 +612,7 @@ def wait_for(condition, timeout, job):
                 return held_after(held, started)
             return failed(f"{condition.missing} within {timeout:g} s", job)
         watching = [item for item in (condition.watched, job_watched) if item is not None]
-        select.select(watching, [], [], until - now if condition.trying else min(next(pauses), until - now))
+        select.select(watching, [], [], until - now if condition.watched is not None else min(next(pauses), until - now))
 
 
 def held_after(held, started):
