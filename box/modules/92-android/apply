@@ -129,17 +129,18 @@ path=$AVD
 path.rel=avd/tourikos.avd
 target=android-36
 INI
-ensure_file "$AVD/config.ini" 644 "$TOURIKOS_USER" <"$MODULE_DIR/config.ini"
+config=$("$MODULE_DIR/avd-config")
+ensure_file "$AVD/config.ini" 644 "$TOURIKOS_USER" <<<"$config"
 
 read -r emulator_folder emulator_revision _ <<<"${PACKAGES[2]}"
 read -r image_folder image_revision _ <<<"${PACKAGES[3]}"
-config=$(sha256sum <"$MODULE_DIR/config.ini")
+config=$(sha256sum <<<"$config")
 inputs="$emulator_folder $emulator_revision; $image_folder $image_revision; config ${config:0:16}; ${EMULATOR_FLAGS[*]}"
 if [[ $(systemd-detect-virt --vm || true) == oracle ]]; then
   note "VirtualBox's nested VT-x can't run the emulator's guest, so the AVD has no quickboot snapshot; run box/install 92-android again on a machine with KVM"
 elif ! [[ -f $STAMP && $(head -n 1 "$STAMP") == "$inputs" && -f $AVD/snapshots/default_boot/snapshot.pb ]]; then
   as_user rm -f "$STAMP"
-  in_user_manager -p RuntimeMaxSec=1200 env -C "$TOURIKOS_HOME" ANDROID_HOME="$SDK" TOURIKOS_WORLD_MEMORY_MAX=4G \
+  in_user_manager -p RuntimeMaxSec=1200 env -C "$TOURIKOS_HOME" ANDROID_HOME="$SDK" TOURIKOS_WORLD_MEMORY_MAX=5G \
     /usr/local/bin/tourikos-world bash -c "$COLD_BOOT" cold-boot "$STAMP" "$inputs" "${EMULATOR_FLAGS[@]}" ||
     die "the AVD's cold boot failed; see the lines above"
   changed "$AVD: $(sed -n 2p "$STAMP"), quickboot snapshot saved"

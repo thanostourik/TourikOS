@@ -1,1 +1,3 @@
 TURBO_CACHE_DIR=$HOME/.cache/turbo
+NODE_COMPILE_CACHE=$HOME/.cache/node-compile-cache
+NEXT_TELEMETRY_DISABLED=1

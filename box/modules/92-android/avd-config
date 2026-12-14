@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cores=2
+ram=2048
+if (( $(nproc) >= 8 && $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) >= 12 * 1048576 )); then
+  cores=4
+  ram=3072
+fi
+sed -e "s/@CORES@/$cores/" -e "s/@RAM@/$ram/" "$(dirname "$0")/config.ini"

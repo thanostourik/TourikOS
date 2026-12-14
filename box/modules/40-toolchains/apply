@@ -9,10 +9,14 @@ NODES=(
 DEFAULT_NODE=/opt/node-24
 MAVEN_VERSION=3.9.16
 MAVEN_SHA512=831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6
+MVND_VERSION=1.0.6
+MVND_SHA512=a758f66fff0d099f1e6b03d5d60cf133af26a2144f70b08ce1a1d816a667ae56eb4138bf10e1e78482f93db26519004bc7a7dfd9082cbf85d8089bf6fedda132
 ANT_VERSION=1.10.18
 ANT_SHA512=c510d744876d8da48dabc9495b023b6ec5284a0f18b40ee50d98ce099e791ca5c73e3cd4c80d3c90d3efc03f9620be43aad0a373ed47198284f7e3373e0db2c3
-PACKAGE_MANAGERS=(pnpm@11.26.0 pnpm@12.4.1 yarn@4.3.1 pnpm@10.34.9)
+PACKAGE_MANAGERS=(pnpm@11.26.0 pnpm@12.4.1 pnpm@12.26.0 yarn@1.22.22 yarn@4.3.1 pnpm@10.34.9)
 COREPACK_HOME=/opt/corepack
+COREPACK_ENV=(COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0
+  COREPACK_DEFAULT_TO_LATEST=0 YARN_ENABLE_TELEMETRY=0)
 DOWNLOADS=/var/tmp/tourikos-toolchains
 
 APT_PACKAGES=(
@@ -56,13 +60,15 @@ corepack_cache_complete() {
   for manager in "${PACKAGE_MANAGERS[@]}"; do
     name=${manager%@*}
     version=${manager#*@}
-    [[ -d $COREPACK_HOME/v1/$name/$version ]] || return 1
+    [[ -f $COREPACK_HOME/v1/$name/$version/.corepack ]] || return 1
+    if [[ $manager == pnpm@12.* ]]; then
+      [[ -x $COREPACK_HOME/v1/$name/$version/pnpm-native ]] || return 1
+    fi
     default[$name]=$version
   done
   for name in "${!default[@]}"; do
     grep -qF "\"$name\": \"${default[$name]}\"" "$COREPACK_HOME/lastKnownGood.json" 2>/dev/null || return 1
   done
-  [[ -f $COREPACK_HOME/v1/pnpm/12.4.1/pnpm-native ]]
 }
 
 ensure_packages "${APT_PACKAGES[@]}"
@@ -79,6 +85,9 @@ done
 ensure_tarball /opt/maven-3 mvn --version "Apache Maven $MAVEN_VERSION" \
   "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz" \
   sha512 "$MAVEN_SHA512"
+ensure_tarball /opt/mvnd-1 mvnd --version "Apache Maven Daemon (mvnd) $MVND_VERSION" \
+  "https://archive.apache.org/dist/maven/mvnd/$MVND_VERSION/maven-mvnd-$MVND_VERSION-linux-amd64.tar.gz" \
+  sha512 "$MVND_SHA512"
 ensure_tarball /opt/ant-1 ant -version "version $ANT_VERSION" \
   "https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz" sha512 "$ANT_SHA512"
 
@@ -86,18 +95,17 @@ for name in node npm npx corepack pnpm yarn; do
   ensure_link "/usr/local/bin/$name" "$DEFAULT_NODE/bin/$name"
 done
 ensure_link /usr/local/bin/mvn /opt/maven-3/bin/mvn
+ensure_link /usr/local/bin/mvnd /opt/mvnd-1/bin/mvnd
 ensure_link /usr/local/bin/ant /opt/ant-1/bin/ant
 ensure_file /etc/profile.d/tourikos-cargo.sh 644 root <"$MODULE_DIR/cargo-path.sh"
 
-ensure_environment COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0
+ensure_environment "${COREPACK_ENV[@]}"
 
 ensure_dir "$COREPACK_HOME" 755 "$TOURIKOS_USER"
 if ! corepack_cache_complete; then
   for manager in "${PACKAGE_MANAGERS[@]}"; do
-    as_user env COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-      "$DEFAULT_NODE/bin/corepack" install -g "$manager" >&2
-    as_user env COREPACK_HOME="$COREPACK_HOME" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-      "$DEFAULT_NODE/bin/corepack" "$manager" --version >&2
+    as_user env "${COREPACK_ENV[@]}" "$DEFAULT_NODE/bin/corepack" install -g "$manager" >&2
+    as_user env "${COREPACK_ENV[@]}" "$DEFAULT_NODE/bin/corepack" "$manager" --version >&2
   done
   changed "corepack cache: ${PACKAGE_MANAGERS[*]}"
 fi

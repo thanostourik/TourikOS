@@ -17,7 +17,7 @@ timeout 120 adb wait-for-device
 timeout 120 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 1; done'
 ```
 
-- `tourikos` is Android 16 (API 36) with Google APIs: x86_64, 2 GB of RAM, a 1080x1920 screen,
+- `tourikos` is Android 16 (API 36) with Google APIs: x86_64, 2 or 3 GB of RAM, a 1080x1920 screen,
   animations off, no Play Store. It resumes a saved state instead of booting.
 - `setsid -f` keeps the emulator running after the command that started it returns.
 - Keep every flag. `-read-only` lets every session run `tourikos` at once, and it drops your changes
@@ -25,7 +25,7 @@ timeout 120 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")
   minutes.
 - Changes that must outlive your session need your own AVD:
   `avdmanager create avd -n <name> -k 'system-images;android-36;google_apis;x86_64'`.
-- The emulator takes about 3.5 GB of memory. `adb emu kill` stops it. Its log
+- Allow up to 5 GB of memory for the emulator. `adb emu kill` stops it. Its log
   is `$TOURIKOS_WORLD_DIR/log/emulator`.
 
 ## Drive
