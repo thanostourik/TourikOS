@@ -224,7 +224,7 @@ assert_match "it runs in its own scope in the caller's slice, in the scope's mai
 assert "it has its own network namespace" bash -c "[[ \$1 == net:* && \$1 != \"\$2\" ]]" _ "$(fact net)" "$host_net"
 assert_match "it runs as the box user with no capabilities" "^$TOURIKOS_UID cap=0000000000000000\$" fact uid
 assert_match "its scope reclaims memory before TOURIKOS_WORLD_MEMORY_MAX and bounds swap" \
-  "^$((memory * 7 / 8)) $memory $swap\$" fact memory
+  "^$((memory * 31 / 32)) $memory $swap\$" fact memory
 assert_match "its scope has the memory controller for its groups and no process of its own, and Claude Code's commands get the limit minus 512 MiB" \
   "^memory 0 $(((memory_gib << 30) - (512 << 20)))\$" fact split
 assert_match "its scope has OOMPolicy=continue" '^continue$' fact oom
@@ -521,7 +521,7 @@ if user_systemctl is-active --quiet docker.service; then
   container_swap=$((container_max / 8))
   if ((container_swap > 4 << 30)); then container_swap=$((4 << 30)); fi
   assert_match "one world's containers have their own pressure, memory and swap limits" \
-    "^$((container_max * 7 / 8)) $container_max $container_swap\$" world_docker_fact limits
+    "^$((container_max * 31 / 32)) $container_max $container_swap\$" world_docker_fact limits
   assert "its containers stop when the world ends" containers_stop_with_world
   assert "the next world in the same folder gets the same store, with the image still in it" store_kept
   assert "two worlds in the same folder at once get two stores, and both publish 127.0.0.1:<port>" same_port_two_worlds

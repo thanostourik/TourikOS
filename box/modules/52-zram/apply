@@ -3,13 +3,13 @@ source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
 SYSCTL=/etc/sysctl.d/90-tourikos-zram.conf
 
+# The package reloads systemd on install and ships its own zram0 defaults.
+ensure_file /etc/systemd/zram-generator.conf 644 root <"$MODULE_DIR/zram.conf"
+if [[ $CHANGED == yes ]]; then systemctl daemon-reload; fi
 ensure_packages systemd-zram-generator
-ensure_dir /etc/systemd/zram-generator.conf.d 755 root
-ensure_file /etc/systemd/zram-generator.conf.d/90-tourikos.conf 644 root <"$MODULE_DIR/zram.conf"
-if [[ $CHANGED == yes ]] || ! systemctl is-active --quiet dev-zram0.swap; then
-  systemctl daemon-reload
+if ! systemctl is-active --quiet dev-zram0.swap; then
   systemctl start dev-zram0.swap
-  note "started dev-zram0.swap"
+  changed "started dev-zram0.swap"
 fi
 
 ensure_file "$SYSCTL" 644 root <"$MODULE_DIR/sysctl.conf"

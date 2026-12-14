@@ -101,7 +101,7 @@ containers_capped() {
   swap_max=$(cat "/sys/fs/cgroup$containers_cgroup/memory.swap.max")
   cap=$(user_systemctl show tourikos-containers.slice -p MemoryMax --value)
   [[ ${cgroup%/*} == "$containers_cgroup" && $max == "$cap" && $max == "$memory" &&
-    $high == "$((memory * 7 / 8))" && $swap_max == "$swap" ]] ||
+    $high == "$((memory * 31 / 32))" && $swap_max == "$swap" ]] ||
     { echo "container cgroup $cgroup; memory.max $max, MemoryMax $cap, memory.high $high, memory.swap.max $swap_max"; return 1; }
 }
 assert "containers run in tourikos-containers.slice, capped at ${memory_gib}G with pressure before the cap and bounded swap" containers_capped

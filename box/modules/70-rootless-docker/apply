@@ -24,7 +24,7 @@ ensure_container_limits() {
   local max_mib=$1 swap_mib=$(($1 / 8))
   ensure_file "$2" 644 "$TOURIKOS_USER" <<EOF
 [Slice]
-MemoryHigh=$((max_mib * 7 / 8))M
+MemoryHigh=$((max_mib * 31 / 32))M
 MemoryMax=${max_mib}M
 MemorySwapMax=$((swap_mib < 4096 ? swap_mib : 4096))M
 EOF
