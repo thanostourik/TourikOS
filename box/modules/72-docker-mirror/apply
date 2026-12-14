@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+UNITS=/etc/systemd/system
+LIB=/usr/local/lib/tourikos
+
+ensure_dir /etc/tourikos 755 root
+ensure_file /etc/tourikos/docker-mirror.yml 644 root <"$MODULE_DIR/registry.yml"
+restart=$CHANGED
+ensure_dir "$UNITS/docker-registry.service.d" 755 root
+ensure_file "$UNITS/docker-registry.service.d/tourikos.conf" 644 root <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/docker-registry serve /etc/tourikos/docker-mirror.yml
+Restart=on-failure
+UNIT
+if [[ $CHANGED == yes ]]; then restart=yes; fi
+ensure_packages docker-registry
+
+ensure_dir "$LIB" 755 root
+ensure_file "$LIB/prune-docker" 755 root <"$MODULE_DIR/prune-docker"
+ensure_file "$UNITS/tourikos-prune-docker.service" 644 root <<UNIT
+[Unit]
+Description=Remove Docker stores of deleted worktrees
+ConditionPathIsDirectory=$TOURIKOS_HOME/.local/share/tourikos/docker
+
+[Service]
+Type=oneshot
+User=$TOURIKOS_USER
+ExecStart=$LIB/unshare --map-subids --map-root-user -- $LIB/prune-docker
+UNIT
+reload=$CHANGED
+ensure_file "$UNITS/tourikos-prune-docker.timer" 644 root <<'UNIT'
+[Timer]
+OnCalendar=*-*-* 04:30
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+UNIT
+if [[ $CHANGED == yes || $reload == yes || $restart == yes ]]; then
+  systemctl daemon-reload
+fi
+for unit in docker-registry.service tourikos-prune-docker.timer; do
+  if ! systemctl is-enabled --quiet "$unit"; then
+    systemctl enable --quiet "$unit"
+    changed "enabled $unit"
+  fi
+  if ! systemctl is-active --quiet "$unit"; then
+    systemctl start "$unit"
+    changed "started $unit"
+  elif [[ $unit == docker-registry.service && $restart == yes ]]; then
+    systemctl restart "$unit"
+    note "restarted the Docker Hub mirror"
+  fi
+done
