@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ ! -w "$HOME" ]; then
+  export pnpm_config_verify_deps_before_run=false pnpm_config_pm_on_fail=ignore
+  export npm_config_store_dir="${npm_config_store_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/pnpm/store}"
+fi
+exec "${0%/*}/corepack" pnpm "$@"

@@ -80,6 +80,7 @@ for node in "${NODES[@]}"; do
   ensure_tarball "$dir" node --version "v$version" \
     "https://nodejs.org/dist/v$version/node-v$version-linux-x64.tar.xz" sha256 "$sha"
   ensure_corepack_shims "$dir"
+  ensure_file "$dir/bin/pnpm" 755 root <"$MODULE_DIR/pnpm"
 done
 
 ensure_tarball /opt/maven-3 mvn --version "Apache Maven $MAVEN_VERSION" \
@@ -90,6 +91,15 @@ ensure_tarball /opt/mvnd-1 mvnd --version "Apache Maven Daemon (mvnd) $MVND_VERS
   sha512 "$MVND_SHA512"
 ensure_tarball /opt/ant-1 ant -version "version $ANT_VERSION" \
   "https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz" sha512 "$ANT_SHA512"
+
+native=/opt/maven-3/lib/jansi-native
+ensure_dir "$native/Linux" 755 root
+ensure_dir "$native/Linux/x86_64" 755 root
+python3 -I -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as jar:
+    sys.stdout.buffer.write(jar.read("org/fusesource/jansi/internal/native/Linux/x86_64/libjansi.so"))
+' /opt/maven-3/lib/jansi-*.jar | ensure_file "$native/Linux/x86_64/libjansi.so" 755 root
 
 for name in node npm npx corepack pnpm yarn; do
   ensure_link "/usr/local/bin/$name" "$DEFAULT_NODE/bin/$name"
