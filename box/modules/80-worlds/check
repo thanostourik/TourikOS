@@ -784,7 +784,7 @@ assert_match "a command past its world's limit is killed with 137, and the world
   sh -c 'python3 -c "b = bytearray(512 * 2**20)"; echo after=$?'
 
 assert_match "in a world out of memory, commands die and a process twice their size at the agent's level lives" \
-  $'(^|\n)agent=alive commands=(1?[0-9])$' \
+  $'(^|\n)agent=alive commands=(1?[0-9])(\n|$)' \
   in_user_manager env TOURIKOS_WORLD_MEMORY_MAX=2G /usr/local/bin/tourikos-world bash -c '
 python3 -c "import time; b = bytearray(240 << 20); time.sleep(60)" &
 agent=$!
