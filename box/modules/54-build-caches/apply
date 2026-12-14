@@ -2,3 +2,20 @@
 source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
 
 ensure_module_env
+
+ensure_git_config core.fsmonitor true
+ensure_git_config core.untrackedCache true
+ensure_git_config core.commitGraph true
+ensure_git_config fetch.writeCommitGraph true
+ensure_git_config feature.manyFiles true
+
+properties=$TOURIKOS_HOME/.gradle/gradle.properties
+if [[ ! -e $properties && ! -L $properties ]]; then
+  as_user mkdir -p .gradle
+  as_user bash -C -c 'cat >.gradle/gradle.properties' <<'PROPERTIES'
+org.gradle.daemon=true
+org.gradle.parallel=true
+org.gradle.caching=true
+PROPERTIES
+  changed "$properties"
+fi
