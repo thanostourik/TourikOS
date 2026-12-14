@@ -139,6 +139,7 @@ stop_waits() {
   local session=check-$$-busy-$1 dir
   dir=$NOTES/$session
   as_user bash -c 'mkdir -p "$1" && echo 999999999 > "$1/.busy-dead" &&
+    exec 8> "$1/.busy-live" && flock 8 &&
     { setsid bash -c "sleep 2; echo late > \"\$1/.late\"; mv \"\$1/.late\" \"\$1/late\"" _ "$1" > /dev/null 2>&1 < /dev/null &
       echo $! > "$1/.busy-live"; }' _ "$dir" || return 1
   prints "$(block late)" tell "$1" "$session" Stop && prints_nothing ls -A "$dir"
@@ -147,9 +148,16 @@ stop_waits() {
 stop_finds_no_folder() {
   local session=check-$$-gone dir
   dir=$NOTES/$session
-  as_user bash -c 'mkdir -p "$1" && { setsid bash -c "sleep 1; rm -r \"\$1\"" _ "$1" > /dev/null 2>&1 < /dev/null &
+  as_user bash -c 'mkdir -p "$1" && exec 8> "$1/.busy-live" && flock 8 &&
+    { setsid bash -c "sleep 1; rm -r \"\$1\"" _ "$1" > /dev/null 2>&1 < /dev/null &
       echo $! > "$1/.busy-live"; }' _ "$dir" || return 1
   prints '' tell claude "$session" Stop && [[ ! -e $dir ]] || { ls -A "$dir"; return 1; }
+}
+
+stop_ignores_reused_pid() {
+  local session=check-$$-collision start=$SECONDS
+  write_note "$session" .busy-stale "$$" &&
+    prints '' tell codex "$session" Stop && [[ $((SECONDS - start)) -lt 5 && ! -e $NOTES/$session/.busy-stale ]]
 }
 
 result_doesnt_wait() {
@@ -162,6 +170,17 @@ stop_gave_up() {
   read -r seconds output <"$tmp/hold"
   [[ $seconds -ge 30 && $seconds -le 40 && $output == nothing && -e $NOTES/$hold/.busy-hold ]] ||
     { cat "$tmp/hold"; ls -A "$NOTES/$hold"; return 1; }
+}
+
+sleep_only_as_a_command() {
+  local session=check-$$-quoted-$1 command
+  for command in 'echo "sleep 30; sleep 6"' "printf '%s' 'sleep 10'" 'true # sleep 10' \
+    'docker run --rm image sleep 60' 'for i in 1 2; do docker exec app sleep 1; done' \
+    $'python3 - <<\'PY\'\n# sleep 30\nsleep 10\nPY' $'cat <<-EOF\n\tsleep 5\n\tEOF' \
+    $'echo "first line\nsleep 30\nlast line"' 'echo sleep 60'; do
+    prints '' tell "$1" "$session" PostToolUse "$command" || { echo "$command"; return 1; }
+  done
+  prints "$(context PostToolUse "$SLEEP_NOTE")" tell "$1" "$session" PostToolUse $'cat <<EOF\ntext\nEOF\nsleep 5'
 }
 
 sleep_5_not_1() {
@@ -236,7 +255,8 @@ assert "the hook fragment is installed" cmp "$MODULE_DIR/hooks.json" "/etc/touri
 assert "both box-wide hook files are what the fragments give, joined in file-name order" built_from_fragments
 
 hold=check-$$-hold
-as_user bash -c 'mkdir -p "$1" && { setsid sleep 45 > /dev/null 2>&1 < /dev/null & echo $! > "$1/.busy-hold"; }' \
+as_user bash -c 'mkdir -p "$1" && exec 8> "$1/.busy-hold" && flock 8 &&
+  { setsid sleep 45 > /dev/null 2>&1 < /dev/null & echo $! > "$1/.busy-hold"; }' \
   _ "$NOTES/$hold"
 background+=("$(cat "$NOTES/$hold/.busy-hold")")
 {
@@ -264,8 +284,10 @@ for harness in claude codex; do
 done
 assert "at Stop, tell prints nothing and exits 0 when the busy marker's process removes the marker and the folder" \
   stop_finds_no_folder
+assert "Stop ignores a stale marker even when its PID is live in another namespace" stop_ignores_reused_pid
 assert "a tool result doesn't wait for a busy marker" result_doesnt_wait
 for harness in claude codex; do
+  assert "only a shell sleep counts, outside strings, comments, containers and heredocs [$harness]" sleep_only_as_a_command "$harness"
   assert "a command with sleep 5 gets the sleep note, and one with sleep 1 doesn't [$harness]" sleep_5_not_1 "$harness"
   assert "a loop with sleep gets the sleep note [$harness]" sleep_in_a_loop "$harness"
   assert "a session gets the sleep note at most 3 times [$harness]" sleep_3_per_session "$harness"
@@ -362,6 +384,8 @@ write='sleep "$3"; echo "TOLD-$2" > "$1/.$2"; mv "$1/.$2" "$1/$2"'
 if [[ -z ${2:-} ]]; then
   bash -c "$write" _ "$dir" "$1" 0
 else
+  exec 8> "$dir/.busy-late"
+  flock 8
   setsid bash -c "$write" _ "$dir" "$1" "$2" > /dev/null 2>&1 < /dev/null &
   echo $! > "$dir/.busy-late"
 fi

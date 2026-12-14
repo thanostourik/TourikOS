@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -334,7 +335,8 @@ def detect(tree):
     for pom in sorted(path for path in tracked if os.path.basename(path) == "pom.xml" and path.count("/") <= 1):
         folder = os.path.dirname(pom) or "."
         maven = "./mvnw" if os.path.join(folder, "mvnw").removeprefix("./") in tracked else "mvn"
-        add("compile", folder, f"{maven} -B -q compile", in_folder(folder, ("*.java", "pom.xml")))
+        compiler = "mvnd" if maven == "mvn" and shutil.which("mvnd") else maven
+        add("compile", folder, f"{compiler} -B -q compile", in_folder(folder, ("*.java", "pom.xml")))
         if any(path.startswith(os.path.join(folder, "src/test/").removeprefix("./")) for path in tracked):
             add("test", folder, f"{maven} -B -q test", (), "test")
 
@@ -834,18 +836,21 @@ def run(top, baseline):
             paths = read(tree.path("pending"), "")
         marker = os.path.join(note_folder(edit.session), f".busy-{note_name(tree)}")
         os.makedirs(os.path.dirname(marker), mode=0o700, exist_ok=True)
-        write(marker, f"{os.getpid()}\n")
-        write(tree.path("taken"), f"{edit.epoch}\n")
-        try:
-            if run_pass(tree, edit, set(paths.splitlines())):
-                with locked(tree):
-                    write(tree.path("pending"), read(tree.path("pending"), "")[len(paths):])
-                done = edit.epoch
-            tell_late(tree, edit.session)
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(marker)
-                os.rmdir(os.path.dirname(marker))
+        staged = os.path.join(os.path.dirname(marker), f".{os.getpid()}.{note_name(tree)}")
+        with open(staged, "w") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            os.replace(staged, marker)
+            write(tree.path("taken"), f"{edit.epoch}\n")
+            try:
+                if run_pass(tree, edit, set(paths.splitlines())):
+                    with locked(tree):
+                        write(tree.path("pending"), read(tree.path("pending"), "")[len(paths):])
+                    done = edit.epoch
+                tell_late(tree, edit.session)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(marker)
+                    os.rmdir(os.path.dirname(marker))
 
 
 def syntax_error(path):
