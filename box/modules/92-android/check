@@ -175,7 +175,7 @@ kvm_from_rule() {
 
 avd_listed() {
   in_world -C "$dir" emulator -list-avds | grep -qx tourikos || { echo "emulator -list-avds has no tourikos"; return 1; }
-  cmp "$AVD/config.ini" "$MODULE_DIR/config.ini" && [[ $avd_mb -le 4096 ]]
+  cmp "$AVD/config.ini" <("$MODULE_DIR/avd-config") && [[ $avd_mb -le 4096 ]]
 }
 
 snapshot_saved() {
