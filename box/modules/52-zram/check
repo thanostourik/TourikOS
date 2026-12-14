@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+ram_mib=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+size_mib=$((ram_mib / 3 < 16384 ? ram_mib / 3 : 16384))
+
+assert "systemd sets up zram at boot" cmp "$MODULE_DIR/zram.conf" /etc/systemd/zram-generator.conf
+assert "zram swap is active at priority 100" grep -Eq '^/dev/zram0[[:space:]].*[[:space:]]100$' /proc/swaps
+assert_match "zram holds a third of RAM up to 16 GiB" "^$size_mib$" awk '{ print int($1 / 1048576) }' /sys/block/zram0/disksize
+assert_match "zram compresses with zstd" '\[zstd\]' cat /sys/block/zram0/comp_algorithm
+assert "the swap settings persist at boot" cmp "$MODULE_DIR/sysctl.conf" /etc/sysctl.d/90-tourikos-zram.conf
+assert_match "swappiness is 150 and swap readahead is off" $'^150\n0$' sysctl -n vm.swappiness vm.page-cluster
+
+finish
