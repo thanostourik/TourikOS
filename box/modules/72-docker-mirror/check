@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+source "$(dirname "$(readlink -f "$0")")/../../lib.sh"
+
+LIB=/usr/local/lib/tourikos
+TIMER=tourikos-prune-docker.timer
+BLOBS=/var/lib/docker-registry/docker/registry/v2/blobs/sha256
+tmp=$(user_tmpdir)
+
+assert "the Docker Hub mirror is enabled" systemctl is-enabled --quiet docker-registry.service
+assert_match "only loopback serves the registry" '^127\.0\.0\.1:15002$' bash -c 'ss -Hltn "sport = :15002" | awk "{print \$4}"'
+assert_match "the registry answers" '^200$' curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:15002/v2/
+assert "the nightly timer is enabled" systemctl is-enabled --quiet "$TIMER"
+assert_match "pruning runs in the quiet hour" '^04$' date -d "$(systemctl show -p NextElapseUSecRealtime --value "$TIMER")" +%H
+assert_match "pruning doesn't catch up at boot" '^no$' systemctl show -p Persistent --value "$TIMER"
+
+prune_stores() {
+  local stores=$tmp/.local/share/tourikos/docker n
+  for n in 1 2 3; do
+    as_user mkdir -p "$stores/$n/data" || return 1
+    as_user touch "$stores/$n/lock" || return 1
+    echo "$tmp/worktree-$n" >"$stores/$n/worktree"
+  done
+  as_user mkdir "$tmp/worktree-3" || return 1
+  (
+    flock -n 9 || exit 1
+    as_user env HOME="$tmp" "$LIB/prune-docker"
+  ) 9<"$stores/2/lock" || return 1
+  [[ ! -e $stores/1/data && ! -e $stores/1/worktree && -f $stores/1/lock &&
+    -d $stores/2/data && -f $stores/2/worktree && -d $stores/3/data && -f $stores/3/worktree ]]
+}
+
+pull_layer() {
+  local dir=$1 since digest layer blob
+  as_user mkdir "$dir" || return 1
+  since=$(date +%s.%6N)
+  layer=$(in_world -C "$dir" bash -ec '
+    store=$(docker info -f "{{.DockerRootDir}}")
+    if flock -n "${store%/data}/lock" true; then exit 1; fi
+    docker pull -q hello-world >/dev/null
+    docker create --name tourikos-check-mirror hello-world >/dev/null
+    docker image inspect -f "{{index .RootFS.Layers 0}}" hello-world') || return 1
+  for digest in $(journalctl -u docker-registry.service --since "@$since" -o cat --no-pager |
+    sed -nE 's|.*GET /v2/library/hello-world/blobs/sha256:([a-f0-9]{64}).* 200 .*|\1|p'); do
+    blob=$BLOBS/${digest:0:2}/$digest/data
+    if [[ -s $blob && $(gzip -dc "$blob" 2>/dev/null | sha256sum | cut -d" " -f1) == "${layer#sha256:}" ]]; then
+      return 0
+    fi
+  done
+  echo "no mirror response with layer $layer"
+  return 1
+}
+
+assert "pruning removes a dead worktree's data and keeps locked and live stores" prune_stores
+if [[ -x /usr/local/bin/tourikos-world ]] && user_systemctl is-active --quiet docker.service; then
+  assert "a world pulls a Docker Hub layer through the mirror and caches it" pull_layer "$tmp/first"
+  assert "another worktree gets the cached layer without inheriting the first container" pull_layer "$tmp/second"
+else
+  skip "world pulls" "needs 70-rootless-docker and 80-worlds"
+fi
+
+finish

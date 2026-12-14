@@ -1,0 +1,10 @@
+version: 0.1
+http:
+  addr: 127.0.0.1:15002
+storage:
+  filesystem:
+    rootdirectory: /var/lib/docker-registry
+  delete:
+    enabled: true
+proxy:
+  remoteurl: https://registry-1.docker.io

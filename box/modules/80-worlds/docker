@@ -11,20 +11,23 @@ take() {
   mkdir -p "$1"
   exec 9>> "$1/lock"
   if flock -n 9; then
-    store=$1
-  else
-    exec 9>&-
-    return 1
+    if [[ ! -e $1/worktree && ! -e $1/data ]] || [[ -f $1/worktree && $(< "$1/worktree") == "$worktree" ]]; then
+      store=$1
+      return 0
+    fi
   fi
+  exec 9>&-
+  return 1
 }
 
 store=
 for folder in "$stores"/*/; do
-  if [[ $(cat "$folder/worktree" 2> /dev/null) == "$worktree" ]] && take "${folder%/}"; then break; fi
+  if [[ -f $folder/worktree && $(< "$folder/worktree") == "$worktree" ]] && take "${folder%/}"; then break; fi
 done
 number=1
 until [[ -n $store ]]; do
-  take "$stores/$number" || number=$((number + 1))
+  if [[ ! -e $stores/$number/worktree ]] && take "$stores/$number"; then break; fi
+  number=$((number + 1))
 done
 printf '%s\n' "$worktree" > "$store/worktree"
 echo "tourikos: store $store, for $worktree"

@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -I
+import fcntl
+import os
+import shutil
+from pathlib import Path
+
+
+stores = Path.home() / ".local/share/tourikos/docker"
+for store in stores.iterdir():
+    if not store.name.isdecimal() or store.is_symlink() or not store.is_dir():
+        continue
+    lock = store / "lock"
+    if lock.is_symlink() or not lock.is_file():
+        continue
+    with lock.open() as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        owner = store / "worktree"
+        data = store / "data"
+        if owner.is_symlink() or not owner.is_file() or data.is_symlink():
+            continue
+        record = owner.read_bytes()
+        if not record.startswith(b"/") or not record.endswith(b"\n") or record.count(b"\n") != 1:
+            continue
+        worktree = Path(os.fsdecode(record[:-1]))
+        try:
+            worktree.stat()
+        except FileNotFoundError:
+            if data.is_dir():
+                shutil.rmtree(data)
+            # Keep the lock inode so a waiting launcher can't lock a different file for this slot.
+            owner.unlink()
+            print(f"Removed Docker store {store.name} for {worktree}")
