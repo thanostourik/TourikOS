@@ -6,10 +6,11 @@ SETTINGS=$TOURIKOS_HOME/.t3/userdata/settings.json
 
 ensure_packages passt xvfb dbus-daemon gnu-coreutils
 
-for dir in "$LIB" "$LIB/world" "$LIB/world/bin" "$LIB/world/start.d"; do
+for dir in "$LIB" "$LIB/world" "$LIB/world/bin" "$LIB/world/tools" "$LIB/world/start.d"; do
   ensure_dir "$dir" 755 root
 done
 ensure_copy /usr/bin/unshare "$LIB/unshare"
+ensure_link "$LIB/world/tools/unshare" "$LIB/unshare"
 ensure_file /etc/apparmor.d/tourikos-unshare 644 root <"$MODULE_DIR/apparmor"
 if [[ $CHANGED == yes ]] || ! grep -qx 'tourikos-unshare (unconfined)' /sys/kernel/security/apparmor/profiles; then
   apparmor_parser -r /etc/apparmor.d/tourikos-unshare

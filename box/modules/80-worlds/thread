@@ -121,6 +121,7 @@ read -r score < /proc/self/oom_score_adj
 pids=--pid
 # a world from before worlds had their own pids has the box's, and entering those again is refused
 if [[ /proc/$holder/ns/pid -ef /proc/self/ns/pid ]]; then pids=; fi
+export PATH=/usr/local/lib/tourikos/world/tools:$PATH
 # nsenter stays as the command's parent, and Codex may stop only it
 exec nsenter -t "$holder" --user --net --mount $pids --preserve-credentials --wd="$PWD" -- \
   setpriv --pdeathsig KILL -- "$shell" -c "$command"

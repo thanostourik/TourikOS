@@ -28,6 +28,7 @@ if [[ ${1:-} == --agent ]]; then
     # not plain timeout: Ubuntu's default, from uutils, polls its child every 100 ms
     "${drop[@]}" gnutimeout --foreground 10 "$program" < /dev/null > "$dir/log/${program##*/}" 2>&1 || true
   done
+  export PATH=/usr/local/lib/tourikos/world/tools:$PATH
   exec "${drop[@]}" "$@"
 fi
 
