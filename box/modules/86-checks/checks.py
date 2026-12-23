@@ -853,9 +853,15 @@ def run(top, baseline):
                     os.rmdir(os.path.dirname(marker))
 
 
-def syntax_error(path):
+def syntax_error(path, scripts):
     name = os.path.basename(path)
     kind = SYNTAX.get(os.path.splitext(name)[1].lower())
+    if kind == "script":
+        if os.path.isfile(path):
+            scripts.append(path)
+        return None
+    if kind is None and "." in name:
+        return None
     if kind == "json" and (any(fnmatch.fnmatchcase(name, pattern) for pattern in JSON_WITH_COMMENTS)
                            or {".vscode", ".devcontainer"} & set(path.split("/"))):
         return None
@@ -864,7 +870,7 @@ def syntax_error(path):
             source = file.read()
     except OSError:
         return None
-    if kind is None and "." not in name and source.startswith(b"#!"):
+    if kind is None and source.startswith(b"#!"):
         first = source.split(b"\n", 1)[0].decode(errors="replace")
         shebangs = (("bash", "shell"), ("/sh", "shell"), (" sh", "shell"), ("python", "python"), ("node", "script"))
         kind = next((kind for word, kind in shebangs if word in first), None)
@@ -893,11 +899,7 @@ def syntax_error(path):
             if checked.returncode:
                 return checked.stderr.strip().replace(f"{path}: ", "")
         elif kind == "script":
-            cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tourikos",
-                                 "node-compile-cache")
-            checked = subprocess.run([NODE, f"{LIB}/syntax.js", path], capture_output=True, text=True,
-                                     env=dict(os.environ, NODE_COMPILE_CACHE=cache))
-            return checked.stdout.strip() or None
+            scripts.append(path)
     except SyntaxError as error:
         return f"line {error.lineno}: {error.msg}"
     except (ValueError, UnicodeDecodeError) as error:
@@ -907,6 +909,19 @@ def syntax_error(path):
             raise
         return " ".join(str(error).split())
     return None
+
+
+def syntax_errors(paths):
+    scripts = []
+    errors = {path: syntax_error(path, scripts) for path in paths}
+    if scripts:
+        cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tourikos",
+                             "node-compile-cache")
+        checked = subprocess.run([NODE, f"{LIB}/syntax.js", *scripts], capture_output=True, text=True,
+                                 env=dict(os.environ, NODE_COMPILE_CACHE=cache))
+        if checked.stdout:
+            errors.update(json.loads(checked.stdout))
+    return [f"Syntax error in {path}: {error}" for path, error in errors.items() if error]
 
 
 def edited_paths(harness, data):
@@ -951,6 +966,9 @@ def shell_edits(tree):
 # The next shell command must not take a file that an edit tool wrote for its own change
 def mark_seen(tree, files):
     with locked(tree):
+        # A shell revert can now match the fingerprint from before the edit.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tree.path("seen"))
         seen = read_json(tree.path("seen.json"))
         if seen:
             seen["files"].update((path, stat_of(tree, path)) for path in files)
@@ -1020,10 +1038,7 @@ def edit(harness):
             start_runner(tree)
     # more files than that came from a formatter or a generator, and a syntax check of each would hold the hook
     if not failed and len(paths) <= SYNTAX_FILES:
-        for path in paths:
-            error = syntax_error(path)
-            if error:
-                texts.append(f"Syntax error in {path}: {error}")
+        texts.extend(syntax_errors(paths))
     if files:
         open_findings = read_json(tree.path("last.json")).get("checks", {})
         expected = sum(float(read(os.path.join(tree.seconds, file_name(check)), 0))
