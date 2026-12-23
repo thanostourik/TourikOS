@@ -1,10 +1,26 @@
 #!/bin/bash
-# not $(cat): its fork costs milliseconds. Not $(< /dev/stdin): Claude Code's stdin is a socket.
-read -r -N 16777216 input
 harness=$1
 event='"hook_event_name":"(PreToolUse|PostToolUseFailure|PostToolUse)"'
 session='"session_id":"([A-Za-z0-9_-]+)"'
 tool='"tool_name":"([A-Za-z_]+)"'
+folder='"cwd":"(([^"\\]|\\.)*)"'
+
+read_tail() {
+  local tail
+  LC_ALL=C read -r -N $((16777216 - 16384)) tail
+  input+=$tail
+}
+
+more=
+if LC_ALL=C read -r -N 16384 input; then
+  # A shell result can be megabytes. Keep its tail in the pipe until we know if Python needs it.
+  if [[ $input =~ $tool && ${BASH_REMATCH[1]} == Bash && $input =~ $event && $input =~ $session && $input =~ $folder ]]; then
+    more=yes
+    trap 'cat >/dev/null' EXIT
+  else
+    read_tail
+  fi
+fi
 [[ $input =~ $event ]] || exit 0
 event=${BASH_REMATCH[1]}
 [[ $input =~ $session ]] || exit 0
@@ -16,7 +32,6 @@ paths=()
 covered=
 if [[ $tool == Bash ]]; then
   # a shell command names no files: the worktree it ran in shows which ones it changed
-  folder='"cwd":"(([^"\\]|\\.)*)"'
   [[ $input =~ $folder ]] || exit 0
   folder=${BASH_REMATCH[1]}
   [[ $folder == /* && $folder != *\\* ]] || exit 0
@@ -68,11 +83,16 @@ if [[ $tool == Bash ]]; then
   if [[ $head == 'ref: '* && -r $common/${head#ref: } ]]; then read -r head < "$common/${head#ref: }"; fi
   # the changed files with their times and sizes, and a deleted one as stat's error: a command that left
   # all of it alone ends here
-  seen=$head$'\n'$(cd "$top" && git --no-optional-locks status --porcelain -z --no-renames --untracked-files=all 2>&1 |
-    cut -z -c4- | xargs -0 -r stat --printf '%n\t%y\t%s\n' 2>&1)
+  seen=$(
+    cd "$top" || exit
+    printf '%s\n' "$head"
+    git --no-optional-locks status --porcelain -z --no-renames --untracked-files=all 2>&1 |
+      cut -z -c4- | xargs -0 -r stat --printf '%n\t%y\t%s\n' -- 2>&1
+  )
   if [[ -r $state/seen && $seen == "$(< "$state/seen")" ]]; then exit 0; fi
   [[ -d $state ]] || mkdir -p "$state"
   printf '%s\n' "$seen" > "$state/seen"
+  if [[ $more ]]; then read_tail; fi
   exec /usr/bin/python3 -I /usr/local/lib/tourikos/checks.py edit "$harness" <<< "$input"
 fi
 
